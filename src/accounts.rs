@@ -389,7 +389,7 @@ impl Accounts {
     /// Deletes the account that a device is signed in to, with everything stored
     /// about its user (ACC-8). Signs out every device.
     pub async fn delete(&self, token: &Token, password: String) -> Result<(), Refusal> {
-        let Some(user) = self.user_of(token).await? else {
+        let Some(user) = self.resume(token).await? else {
             return Err(Refusal::SignedOut);
         };
 
@@ -432,13 +432,7 @@ impl Accounts {
 
     /// Tells whose device this is, if it is still signed in, and notes that it
     /// was used now (ACC-6).
-    pub async fn resume(&self, token: &Token) -> toasty::Result<Option<String>> {
-        let user = self.user_of(token).await?;
-        Ok(user.map(|user| user.username))
-    }
-
-    /// Does the work of [`Accounts::resume`], and returns the whole account.
-    async fn user_of(&self, token: &Token) -> toasty::Result<Option<User>> {
+    pub async fn resume(&self, token: &Token) -> toasty::Result<Option<User>> {
         let mut db = self.db.clone();
         let now = Timestamp::now();
         // The clean-up only runs once a day, so expired sign-ins can be there.

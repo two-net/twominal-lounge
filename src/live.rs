@@ -1,5 +1,6 @@
 //! The live connection between the service and one app: a WebSocket that stays
-//! open for as long as the app does. Only signed-in devices get one.
+//! open for as long as the user is in the lounge. Only signed-in devices get one,
+//! and only one device of each account at a time.
 //!
 //! The messages are JSON. The web app has the same types in
 //! `web/src/live.svelte.ts`, so change both together.
@@ -13,12 +14,14 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use tokio::sync::broadcast;
-use tokio::time::{Instant, MissedTickBehavior, interval, interval_at};
+use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, timeout};
 
 use crate::accounts::{Accounts, Refusal, Token, TokenHash};
 use crate::config::Config;
 use crate::database::reason;
+use crate::models::User;
 use crate::sign_in;
+use crate::visits::Visits;
 
 /// Proxies often close a connection that is quiet for 60 seconds.
 const PING_INTERVAL: Duration = Duration::from_secs(25);
@@ -26,6 +29,9 @@ const PING_INTERVAL: Duration = Duration::from_secs(25);
 /// How often a connected device is noted as used, so that its sign-in does not
 /// expire while the app is open.
 const RENEW_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// How long an app has to confirm that it got the last message.
+const GOODBYE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Far above what an app has to say, and too little to use up the memory.
 const MAX_MESSAGE_BYTES: usize = 4 * 1024;
@@ -40,6 +46,9 @@ enum ServiceMessage<'a> {
     },
     /// The device is not signed in, or not any more. Always the last message.
     SignedOut,
+    /// The account has entered the lounge from another device, which ends the
+    /// visit on this one (ACC-7). Always the last message.
+    EnteredElsewhere,
 }
 
 /// The settings that the apps need, since they have no config file (CFG-7).
@@ -67,6 +76,7 @@ struct ShareSettings {
 #[derive(Clone)]
 pub struct Live {
     accounts: Arc<Accounts>,
+    visits: Arc<Visits>,
     settings: AppSettings,
 }
 
@@ -81,13 +91,17 @@ impl Live {
                 fade_seconds: config.share.fade_seconds,
             },
         };
-        Self { accounts, settings }
+        Self {
+            accounts,
+            visits: Arc::default(),
+            settings,
+        }
     }
 
     /// Whether a sign-in has ended while its device was connected.
     async fn has_ended(&self, token: &Token) -> bool {
         match self.accounts.resume(token).await {
-            Ok(username) => username.is_none(),
+            Ok(user) => user.is_none(),
             Err(error) => {
                 tracing::error!("Cannot look up a sign-in: {}", reason(&error));
                 false
@@ -107,23 +121,23 @@ pub async fn connect(
     let sign_outs = live.accounts.sign_outs();
     let signed_in = match sign_in::token(&headers) {
         Some(token) => match live.accounts.resume(&token).await {
-            Ok(username) => username.map(|username| (token, username)),
+            Ok(user) => user.map(|user| (token, user)),
             Err(error) => return Refusal::from(error).into_response(),
         },
         None => None,
     };
 
     // In both cases, an error only means that the connection is gone.
-    let Some((token, username)) = signed_in else {
+    let Some((token, user)) = signed_in else {
         // Scripts cannot see why a browser failed to connect, so let it connect
         // and then say so.
         return upgrade.on_upgrade(|mut socket| async move {
-            let _ = say_signed_out(&mut socket).await;
+            let _ = say_goodbye(&mut socket, &ServiceMessage::SignedOut).await;
         });
     };
     let cookie = sign_in::keep(&token);
     let connection = upgrade.on_upgrade(|socket| async move {
-        let _ = run(socket, live, token, username, sign_outs).await;
+        let _ = run(socket, live, token, user, sign_outs).await;
     });
     ([cookie], connection).into_response()
 }
@@ -133,11 +147,12 @@ async fn run(
     mut socket: WebSocket,
     live: Live,
     token: Token,
-    username: String,
+    user: User,
     mut sign_outs: broadcast::Receiver<TokenHash>,
 ) -> Result<(), axum::Error> {
+    let visit = live.visits.enter(user.id);
     let welcome = ServiceMessage::Welcome {
-        username: &username,
+        username: &user.username,
         settings: live.settings,
     };
     send(&mut socket, &welcome).await?;
@@ -148,7 +163,7 @@ async fn run(
     let mut pings = interval(PING_INTERVAL);
     pings.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut has_answered = true;
-    loop {
+    let why = loop {
         let is_signed_out = tokio::select! {
             message = socket.recv() => match message {
                 Some(message) => {
@@ -172,11 +187,15 @@ async fn run(
                 Err(_) => live.has_ended(&token).await,
             },
             _ = renewals.tick() => live.has_ended(&token).await,
+            () = visit.ended() => break ServiceMessage::EnteredElsewhere,
         };
         if is_signed_out {
-            return say_signed_out(&mut socket).await;
+            break ServiceMessage::SignedOut;
         }
-    }
+    };
+    // Nobody stays in the lounge while the app takes its time to hang up.
+    drop(visit);
+    say_goodbye(&mut socket, &why).await
 }
 
 async fn send(socket: &mut WebSocket, message: &ServiceMessage<'_>) -> Result<(), axum::Error> {
@@ -184,8 +203,13 @@ async fn send(socket: &mut WebSocket, message: &ServiceMessage<'_>) -> Result<()
     socket.send(Message::Text(text.into())).await
 }
 
-/// Says that the device is not signed in, and hangs up.
-async fn say_signed_out(socket: &mut WebSocket) -> Result<(), axum::Error> {
-    send(socket, &ServiceMessage::SignedOut).await?;
-    socket.send(Message::Close(None)).await
+/// Says why the connection ends, and hangs up.
+async fn say_goodbye(socket: &mut WebSocket, why: &ServiceMessage<'_>) -> Result<(), axum::Error> {
+    send(socket, why).await?;
+    socket.send(Message::Close(None)).await?;
+    // Firefox forgets the message if the connection is cut before it has
+    // answered. After the answer, there is nothing left to receive.
+    let answer = async { while let Some(Ok(_)) = socket.recv().await {} };
+    let _ = timeout(GOODBYE_TIMEOUT, answer).await;
+    Ok(())
 }

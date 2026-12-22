@@ -8,4 +8,5 @@ pub mod live;
 pub mod log;
 pub mod models;
 pub mod sign_in;
+pub mod visits;
 pub mod web;

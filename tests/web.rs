@@ -3,9 +3,14 @@
 mod service;
 mod support;
 
+use std::time::Duration;
+
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Response, StatusCode};
-use service::{Service, assert_ends, next};
+use service::{LiveConnection, PASSWORD, Service, assert_ends, cookie, next};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 
 /// Every setting that apps get has a value that is not the starting value, and
@@ -96,6 +101,71 @@ async fn a_device_that_is_not_signed_in_learns_only_that() {
         assert_eq!(message.to_text().unwrap(), r#"{"type":"signed_out"}"#);
         assert_ends(&mut connection).await;
     }
+}
+
+/// Firefox shows nothing of the last message otherwise.
+#[tokio::test]
+async fn the_service_waits_for_the_answer_before_it_hangs_up() {
+    let service = Service::start("goodbye", CONFIG).await;
+    // Libraries answer by themselves, so this does without one.
+    let mut connection = TcpStream::connect(service.address).await.unwrap();
+    let request = "GET /live HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+        Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+        Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    connection.write_all(request.as_bytes()).await.unwrap();
+
+    let mut received = Vec::new();
+    let read = connection.read_to_end(&mut received);
+    let is_open = timeout(Duration::from_millis(500), read).await.is_err();
+    let text = String::from_utf8_lossy(&received);
+    assert!(text.contains(r#"{"type":"signed_out"}"#), "{text}");
+    assert!(is_open);
+
+    // An empty closing message, as every app has to encode it.
+    let answer = [0x88, 0x80, 0, 0, 0, 0];
+    connection.write_all(&answer).await.unwrap();
+    let read = connection.read_to_end(&mut received);
+    timeout(Duration::from_secs(2), read)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// Checks that the service still answers, and that it had nothing to say before.
+async fn assert_undisturbed(connection: &mut LiveConnection) {
+    let ping = Message::Ping("still here".into());
+    connection.send(ping).await.unwrap();
+    loop {
+        match connection.next().await.unwrap().unwrap() {
+            Message::Pong(_) => return,
+            Message::Ping(_) => {}
+            other => panic!("unexpected message: {other}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_account_is_in_the_lounge_from_one_device_at_a_time() {
+    let service = Service::start("one_device", "").await;
+    let laptop = service.new_user("someone").await;
+    let desktop = cookie(&service.sign_in("someone", PASSWORD).await);
+    let other = service.new_user("other").await;
+    let (mut on_other, _) = service.connect(&other).await;
+    assert_eq!(next(&mut on_other).await["type"], "welcome");
+    let (mut last, _) = service.connect(&laptop).await;
+    assert_eq!(next(&mut last).await["type"], "welcome");
+
+    // The device that has to leave stays signed in, so it can come back. Two
+    // tabs of one browser count as two devices.
+    for device in [&desktop, &laptop, &laptop] {
+        let (mut connection, _) = service.connect(device).await;
+        assert_eq!(next(&mut connection).await["type"], "welcome");
+        assert_eq!(next(&mut last).await["type"], "entered_elsewhere");
+        assert_ends(&mut last).await;
+        assert_undisturbed(&mut connection).await;
+        last = connection;
+    }
+    assert_undisturbed(&mut on_other).await;
 }
 
 #[tokio::test]

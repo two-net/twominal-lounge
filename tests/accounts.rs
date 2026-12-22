@@ -271,12 +271,8 @@ async fn signing_out_ends_the_sign_in_on_the_server_too() {
     let laptop = service.new_user("someone").await;
     let desktop = cookie(&service.sign_in("someone", PASSWORD).await);
 
-    let (mut tab, _) = service.connect(&laptop).await;
-    let (mut other_tab, _) = service.connect(&laptop).await;
-    let (mut other_device, _) = service.connect(&desktop).await;
-    for connection in [&mut tab, &mut other_tab, &mut other_device] {
-        assert_eq!(next(connection).await["type"], "welcome");
-    }
+    let (mut on_desktop, _) = service.connect(&desktop).await;
+    assert_eq!(next(&mut on_desktop).await["type"], "welcome");
 
     let response = service.sign_out(&laptop).await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
@@ -284,18 +280,20 @@ async fn signing_out_ends_the_sign_in_on_the_server_too() {
     assert!(removed.starts_with("__Host-sign_in=; "), "{removed}");
     assert!(removed.contains("Max-Age=0;"), "{removed}");
 
-    for connection in [&mut tab, &mut other_tab] {
-        assert_eq!(next(connection).await["type"], "signed_out");
-        assert_ends(connection).await;
-    }
     // Even someone who kept a copy of the cookie is out.
     assert_eq!(service.who_is(&laptop).await, None);
     assert_eq!(sign_ins(&mut service.db).await.len(), 1);
 
-    // The other device never noticed: its next message is the last of all.
-    assert!(service.who_is(&desktop).await.is_some());
+    // The other device never noticed: its next message is about entering again.
+    let (mut again, _) = service.connect(&desktop).await;
+    assert_eq!(next(&mut again).await["type"], "welcome");
+    assert_eq!(next(&mut on_desktop).await["type"], "entered_elsewhere");
+
+    let mut on_desktop = again;
     service.sign_out(&desktop).await;
-    assert_eq!(next(&mut other_device).await["type"], "signed_out");
+    assert_eq!(next(&mut on_desktop).await["type"], "signed_out");
+    assert_ends(&mut on_desktop).await;
+    assert_eq!(service.who_is(&desktop).await, None);
     assert!(sign_ins(&mut service.db).await.is_empty());
 }
 
@@ -408,10 +406,9 @@ async fn the_code_sets_a_new_password_and_signs_out_every_device() {
     let desktop = cookie(&service.sign_in("someone", PASSWORD).await);
     let bystander = service.new_user("bystander").await;
 
-    let (mut on_laptop, _) = service.connect(&laptop).await;
     let (mut on_desktop, _) = service.connect(&desktop).await;
     let (mut on_other, _) = service.connect(&bystander).await;
-    for connection in [&mut on_laptop, &mut on_desktop, &mut on_other] {
+    for connection in [&mut on_desktop, &mut on_other] {
         assert_eq!(next(connection).await["type"], "welcome");
     }
 
@@ -422,10 +419,8 @@ async fn the_code_sets_a_new_password_and_signs_out_every_device() {
     let new_code = recovery_code(response).await.unwrap();
     assert_ne!(new_code, code);
 
-    for connection in [&mut on_laptop, &mut on_desktop] {
-        assert_eq!(next(connection).await["type"], "signed_out");
-        assert_ends(connection).await;
-    }
+    assert_eq!(next(&mut on_desktop).await["type"], "signed_out");
+    assert_ends(&mut on_desktop).await;
     for old in [&laptop, &desktop] {
         assert_eq!(service.who_is(old).await, None);
     }
@@ -442,10 +437,9 @@ async fn the_code_sets_a_new_password_and_signs_out_every_device() {
     cookie(&service.recover("someone", &new_code, PASSWORD).await);
     cookie(&service.sign_in("someone", PASSWORD).await);
 
-    // Nobody else noticed: their next message is the last of all.
+    // Nobody else noticed: their next message is about entering again.
     assert!(service.who_is(&bystander).await.is_some());
-    service.sign_out(&bystander).await;
-    assert_eq!(next(&mut on_other).await["type"], "signed_out");
+    assert_eq!(next(&mut on_other).await["type"], "entered_elsewhere");
 }
 
 #[tokio::test]
@@ -474,10 +468,9 @@ async fn a_wrong_code_is_refused_and_changes_nothing() {
     assert_eq!(after.recovery_code_hash, before.recovery_code_hash);
     assert_eq!(sign_ins(&mut service.db).await.len(), 1);
     cookie(&service.sign_in("someone", PASSWORD).await);
-    // The device never noticed: its next message is the last of all.
+    // The device never noticed: its next message is about entering again.
     assert!(service.who_is(&device).await.is_some());
-    service.sign_out(&device).await;
-    assert_eq!(next(&mut connection).await["type"], "signed_out");
+    assert_eq!(next(&mut connection).await["type"], "entered_elsewhere");
     // The right code still works.
     cookie(&service.recover("someone", &code, NEW_PASSWORD).await);
 }
@@ -651,10 +644,9 @@ async fn deleting_an_account_removes_everything_about_its_user_and_nothing_else(
         .unwrap();
     }
 
-    let (mut on_laptop, _) = service.connect(&laptop).await;
     let (mut on_desktop, _) = service.connect(&desktop).await;
     let (mut on_other, _) = service.connect(&stayer_device).await;
-    for connection in [&mut on_laptop, &mut on_desktop, &mut on_other] {
+    for connection in [&mut on_desktop, &mut on_other] {
         assert_eq!(next(connection).await["type"], "welcome");
     }
 
@@ -664,10 +656,8 @@ async fn deleting_an_account_removes_everything_about_its_user_and_nothing_else(
     assert!(removed.starts_with("__Host-sign_in=; "), "{removed}");
     assert!(removed.contains("Max-Age=0;"), "{removed}");
 
-    for connection in [&mut on_laptop, &mut on_desktop] {
-        assert_eq!(next(connection).await["type"], "signed_out");
-        assert_ends(connection).await;
-    }
+    assert_eq!(next(&mut on_desktop).await["type"], "signed_out");
+    assert_ends(&mut on_desktop).await;
     for old in [&laptop, &desktop] {
         assert_eq!(service.who_is(old).await, None);
     }
@@ -722,10 +712,9 @@ async fn deleting_an_account_removes_everything_about_its_user_and_nothing_else(
     assert_eq!(service.who_is(&new).await.unwrap(), "leaver");
     assert_ne!(id_of(&mut service.db, "leaver").await, leaver);
 
-    // Nobody else noticed: their next message is the last of all.
+    // Nobody else noticed: their next message is about entering again.
     assert!(service.who_is(&stayer_device).await.is_some());
-    service.sign_out(&stayer_device).await;
-    assert_eq!(next(&mut on_other).await["type"], "signed_out");
+    assert_eq!(next(&mut on_other).await["type"], "entered_elsewhere");
 }
 
 #[tokio::test]
@@ -748,10 +737,9 @@ async fn a_wrong_password_deletes_nothing() {
     }
 
     assert_eq!(count_rows(&admin).await, before);
-    // The device never noticed: its next message is the last of all.
+    // The device never noticed: its next message is about entering again.
     assert!(service.who_is(&device).await.is_some());
-    service.sign_out(&device).await;
-    assert_eq!(next(&mut connection).await["type"], "signed_out");
+    assert_eq!(next(&mut connection).await["type"], "entered_elsewhere");
 }
 
 #[tokio::test]
@@ -786,11 +774,11 @@ async fn a_deletion_that_fails_partway_leaves_everything_in_place() {
         admin.batch_execute(&drop).await.unwrap();
     }
 
-    // The device never noticed: its next message is about the one that works.
+    // The device never noticed: its next message is about entering again.
     assert!(service.who_is(&device).await.is_some());
+    assert_eq!(next(&mut connection).await["type"], "entered_elsewhere");
     let response = service.delete_account(&device, PASSWORD).await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    assert_eq!(next(&mut connection).await["type"], "signed_out");
     assert_eq!(count_rows(&admin).await, [1, 1, 1, 0, 0, 0]);
 }
 

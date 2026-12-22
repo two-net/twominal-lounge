@@ -156,7 +156,8 @@ impl Service {
         connect_async(request).await.unwrap()
     }
 
-    /// The name that a device is signed in with, if it is.
+    /// The name that a device is signed in with, if it is. Enters the lounge to
+    /// find out, which ends the visit that the account has.
     pub async fn who_is(&self, cookie: &str) -> Option<String> {
         let (mut connection, _) = self.connect(cookie).await;
         let message = next(&mut connection).await;

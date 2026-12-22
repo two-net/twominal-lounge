@@ -16,7 +16,7 @@
     else isDeleting = false
   })
 
-  /** The live connection notices when it worked, here and in other tabs. */
+  /** The live connection notices when it worked. */
   async function signOut() {
     couldNotSignOut = false
     try {
@@ -40,6 +40,9 @@
         Signed in as {live.username}
       {:else if live.status === 'insecure'}
         This page is not encrypted. Open it at an address that starts with https.
+      {:else if live.status === 'entered_elsewhere'}
+        Your visit here has ended, because your account entered the lounge from another device or
+        tab.
       {:else}
         Cannot reach the lounge.
       {/if}
@@ -61,6 +64,8 @@
     </p>
   {:else if live.status === 'disconnected'}
     <button onclick={() => live.connect()}>Try again</button>
+  {:else if live.status === 'entered_elsewhere'}
+    <button onclick={() => live.connect()}>Enter here</button>
   {/if}
 </main>
 

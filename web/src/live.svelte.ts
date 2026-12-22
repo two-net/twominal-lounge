@@ -7,8 +7,19 @@ export interface AppSettings {
 type ServiceMessage =
   | { type: 'welcome'; username: string; settings: AppSettings }
   | { type: 'signed_out' }
+  | { type: 'entered_elsewhere' }
 
-type Status = 'connecting' | 'connected' | 'disconnected' | 'insecure' | 'signed_out'
+type Status =
+  | 'connecting'
+  | 'connected'
+  | 'disconnected'
+  | 'insecure'
+  | 'signed_out'
+  /**
+   * The account is in the lounge on another device. Only the user may connect
+   * again, or two devices would keep taking the visit from each other (ACC-7).
+   */
+  | 'entered_elsewhere'
 
 /** The live connection to the service. */
 class Live {
@@ -50,9 +61,10 @@ class Live {
         this.status = 'connected'
         break
       case 'signed_out':
+      case 'entered_elsewhere':
         // The service hangs up now, which is not a problem to report.
         this.#socket = undefined
-        this.status = 'signed_out'
+        this.status = message.type
         break
     }
   }

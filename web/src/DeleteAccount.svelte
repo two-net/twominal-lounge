@@ -10,7 +10,7 @@
   /** Why it did not work. */
   let problem = $state('')
 
-  /** The live connection notices when it worked, here and on other devices. */
+  /** The live connection notices when it worked. */
   async function submit(event: SubmitEvent) {
     event.preventDefault()
     if (isBusy) return
