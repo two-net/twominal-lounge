@@ -10,6 +10,7 @@ export default defineConfig({
     proxy: {
       '/live': { target: 'http://localhost:8080', ws: true },
       '/sign-': 'http://localhost:8080',
+      '/recover': 'http://localhost:8080',
     },
   },
 })

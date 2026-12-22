@@ -1,4 +1,5 @@
-//! How devices sign up, sign in and sign out.
+//! How devices sign up, sign in and sign out, and how people get back in to an
+//! account after they lost its password.
 //!
 //! A device keeps its token in a cookie that scripts cannot read, and that the
 //! browser never sends along when another site makes the request. This protects
@@ -9,12 +10,12 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{ConnectInfo, State};
-use axum::http::header::{COOKIE, SET_COOKIE, USER_AGENT};
+use axum::http::header::{CACHE_CONTROL, COOKIE, SET_COOKIE, USER_AGENT};
 use axum::http::{HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::accounts::{Accounts, Refusal, Token};
+use crate::accounts::{Accounts, RecoveryCode, Refusal, SignedIn, Token};
 use crate::database::reason;
 
 /// Browsers accept a name with this prefix only from this exact address, over
@@ -32,6 +33,21 @@ const FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 pub struct Credentials {
     username: String,
     password: String,
+}
+
+/// Cannot be printed, because of the code and the password.
+#[derive(Deserialize)]
+pub struct Recovery {
+    username: String,
+    recovery_code: String,
+    /// The new one.
+    password: String,
+}
+
+/// The body of an answer that comes with a new recovery code.
+#[derive(Serialize)]
+struct NewCode {
+    recovery_code: String,
 }
 
 pub async fn sign_up(
@@ -54,10 +70,40 @@ pub async fn sign_in(
     answer(accounts.sign_in(&username, password, device).await)
 }
 
-fn answer(result: Result<Token, Refusal>) -> Response {
-    match result {
-        Ok(token) => (StatusCode::NO_CONTENT, [keep(&token)]).into_response(),
-        Err(refusal) => refusal.into_response(),
+pub async fn recover(
+    State(accounts): State<Arc<Accounts>>,
+    headers: HeaderMap,
+    Json(recovery): Json<Recovery>,
+) -> Response {
+    let Recovery {
+        username,
+        recovery_code,
+        password,
+    } = recovery;
+    let code = RecoveryCode::received(&recovery_code);
+    let device = device_name(&headers);
+    answer(accounts.recover(&username, code, password, device).await)
+}
+
+fn answer(result: Result<SignedIn, Refusal>) -> Response {
+    let SignedIn {
+        token,
+        recovery_code,
+    } = match result {
+        Ok(signed_in) => signed_in,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let cookie = keep(&token);
+    match recovery_code {
+        Some(code) => {
+            let code = NewCode {
+                recovery_code: code.expose(),
+            };
+            // No copy may stay on the device, since the code is shown only once.
+            let headers = [cookie, (CACHE_CONTROL, "no-store".to_owned())];
+            (headers, Json(code)).into_response()
+        }
+        None => (StatusCode::NO_CONTENT, [cookie]).into_response(),
     }
 }
 
@@ -78,8 +124,10 @@ impl IntoResponse for Refusal {
         let status = match &self {
             Self::InvalidUsername | Self::InvalidPassword => StatusCode::UNPROCESSABLE_ENTITY,
             Self::UsernameTaken => StatusCode::CONFLICT,
-            Self::WrongPassword => StatusCode::UNAUTHORIZED,
-            Self::TooManyFailedSignIns | Self::TooManySignUps => StatusCode::TOO_MANY_REQUESTS,
+            Self::WrongPassword | Self::WrongRecoveryCode => StatusCode::UNAUTHORIZED,
+            Self::TooManyFailedSignIns | Self::TooManyWrongCodes | Self::TooManySignUps => {
+                StatusCode::TOO_MANY_REQUESTS
+            }
             Self::Database(error) => {
                 tracing::error!("Cannot sign anyone in or out: {}", reason(error));
                 StatusCode::SERVICE_UNAVAILABLE

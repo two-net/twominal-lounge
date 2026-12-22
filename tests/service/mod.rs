@@ -115,6 +115,25 @@ impl Service {
         cookie(&self.sign_up(username, PASSWORD).await)
     }
 
+    /// Creates an account, and returns the cookie of the device and the
+    /// recovery code.
+    pub async fn new_user_with_code(&self, username: &str) -> (String, String) {
+        let response = self.sign_up(username, PASSWORD).await;
+        let cookie = cookie(&response);
+        (cookie, recovery_code(response).await.unwrap())
+    }
+
+    /// Sets a new password with a recovery code.
+    pub async fn recover(&self, username: &str, code: &str, new_password: &str) -> Response {
+        let headers = [("content-type", "application/json")];
+        let body = json!({
+            "username": username,
+            "recovery_code": code,
+            "password": new_password,
+        });
+        self.post("/recover", &headers, body.to_string()).await
+    }
+
     pub async fn sign_out(&self, cookie: &str) -> Response {
         let headers = [("cookie", cookie)];
         self.post("/sign-out", &headers, String::new()).await
@@ -144,12 +163,24 @@ impl Service {
     }
 }
 
-/// The cookie that a device gets when it signs up or signs in, as it sends it
-/// back.
+/// The cookie that a device gets when it is signed in, as it sends it back.
 pub fn cookie(response: &Response) -> String {
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(response.status().is_success(), "{}", response.status());
     let cookie = response.headers()["set-cookie"].to_str().unwrap();
     cookie.split_once(';').unwrap().0.to_owned()
+}
+
+/// The recovery code that a device is told to show, if there is one.
+pub async fn recovery_code(response: Response) -> Option<String> {
+    if response.status() == StatusCode::NO_CONTENT {
+        return None;
+    }
+    assert_eq!(response.status(), StatusCode::OK);
+    // Or the device could keep a copy.
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    assert_eq!(body.as_object().unwrap().len(), 1, "{body}");
+    Some(body["recovery_code"].as_str().unwrap().to_owned())
 }
 
 /// The next message from the service.

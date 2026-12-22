@@ -119,6 +119,7 @@ fn router(config: &Config, db: Db, is_up: watch::Receiver<bool>) -> Router {
         .route("/sign-up", post(sign_in::sign_up))
         .route("/sign-in", post(sign_in::sign_in))
         .route("/sign-out", post(sign_in::sign_out))
+        .route("/recover", post(sign_in::recover))
         .with_state(accounts)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .fallback(get(file))

@@ -1,7 +1,8 @@
 //! The service's log: starts, migrations, errors and, later, admin actions
 //! (REL-6). Each entry is one line on standard error that starts with the time.
 //!
-//! The log must never contain a password, a sign-in token or message text:
+//! The log must never contain a password, a recovery code, a sign-in token or
+//! message text:
 //!
 //! - Write database errors with [`crate::database::reason`], never directly.
 //! - Never write anything that a user typed, apart from usernames.

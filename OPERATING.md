@@ -68,7 +68,7 @@ sudo journalctl -t twominal-lounge-lounge-1
 sudo journalctl -t twominal-lounge-lounge-1 --since yesterday --grep ERROR
 ```
 
-The log has the starts, the migrations and the errors, each with its time in UTC. It never contains passwords, sign-in tokens or message text.
+The log has the starts, the migrations and the errors, each with its time in UTC. It never contains passwords, recovery codes, sign-in tokens or message text.
 
 For the other two containers, use `twominal-lounge-database-1` and `twominal-lounge-backup-1`.
 

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
-use toasty::Db;
+use toasty::{Db, Transaction};
 use tokio::sync::{Semaphore, broadcast};
 use tokio::task::spawn_blocking;
 use tokio_postgres::error::SqlState;
@@ -26,6 +26,10 @@ const MIN_PASSWORD_CHARS: usize = 12;
 
 /// Failed sign-ins for each account in a minute (SEC-5).
 const MAX_FAILED_SIGN_INS: usize = 5;
+
+/// Wrong recovery codes for each account in a minute. They are counted apart from
+/// failed sign-ins, or the code would not work right after five wrong passwords.
+const MAX_WRONG_CODES: usize = 5;
 
 /// New accounts for each network address in an hour (SEC-5).
 const MAX_SIGN_UPS: usize = 20;
@@ -65,6 +69,60 @@ impl Token {
     }
 }
 
+/// The digits of a recovery code: Crockford's base 32, which has no letters that
+/// look like a digit or like each other.
+const CODE_DIGITS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// 100 random bits, which nobody can guess.
+const CODE_LENGTH: usize = 20;
+
+/// Digits between two dashes, when a code is shown.
+const CODE_GROUP: usize = 5;
+
+/// The way back in to an account after its password is lost (ACC-4). It is shown
+/// once, and it cannot be printed by accident.
+///
+/// Holds the digits only, without the dashes.
+pub struct RecoveryCode(String);
+
+impl RecoveryCode {
+    fn random() -> Self {
+        let mut bytes = [0; CODE_LENGTH];
+        getrandom::fill(&mut bytes).expect("the system has random numbers");
+        // 256 is a multiple of 32, so every digit is equally likely.
+        let digits = bytes.map(|byte| CODE_DIGITS[usize::from(byte) % CODE_DIGITS.len()]);
+        Self(digits.map(char::from).iter().collect())
+    }
+
+    /// A code as someone typed it, which can be anything. Capitals, spaces and
+    /// dashes make no difference, and neither do letters that look like a digit.
+    pub fn received(text: &str) -> Self {
+        let digits = text.chars().filter(char::is_ascii_alphanumeric);
+        let digits = digits.map(|digit| match digit.to_ascii_uppercase() {
+            'O' => '0',
+            'I' | 'L' => '1',
+            digit => digit,
+        });
+        Self(digits.collect())
+    }
+
+    /// The code as its owner sees it. Never log it or put it in an error
+    /// message.
+    pub fn expose(&self) -> String {
+        let digits: Vec<char> = self.0.chars().collect();
+        let groups = digits.chunks(CODE_GROUP).map(String::from_iter);
+        groups.collect::<Vec<_>>().join("-")
+    }
+}
+
+/// What a device gets once it is signed in.
+pub struct SignedIn {
+    pub token: Token,
+    /// Set if the account has just got a new code. This is the only chance to
+    /// show it.
+    pub recovery_code: Option<RecoveryCode>,
+}
+
 /// Why someone was not signed up or signed in, ready to show to them.
 #[derive(Debug)]
 pub enum Refusal {
@@ -72,7 +130,9 @@ pub enum Refusal {
     InvalidPassword,
     UsernameTaken,
     WrongPassword,
+    WrongRecoveryCode,
     TooManyFailedSignIns,
+    TooManyWrongCodes,
     TooManySignUps,
     /// Not their fault. The reason is only for the log.
     Database(toasty::Error),
@@ -88,8 +148,14 @@ impl Display for Refusal {
             Self::UsernameTaken => "This username is taken. Choose another one.",
             // The same for a name that nobody has.
             Self::WrongPassword => "The username or the password is wrong.",
+            // The same for a name that nobody has, and for an account that has no
+            // code.
+            Self::WrongRecoveryCode => "The username or the recovery code is wrong.",
             Self::TooManyFailedSignIns => {
                 "Too many failed sign-ins for this account. Try again in a minute."
+            }
+            Self::TooManyWrongCodes => {
+                "Too many wrong recovery codes for this account. Try again in a minute."
             }
             Self::TooManySignUps => {
                 "Too many new accounts from your network. Try again in an hour."
@@ -112,6 +178,8 @@ pub struct Accounts {
     session_days: u32,
     /// By user ID.
     failed_sign_ins: Limit<u64>,
+    /// By user ID.
+    wrong_codes: Limit<u64>,
     sign_ups: Limit<IpAddr>,
     /// Hashing one password takes 19 MiB of memory, so only a few can be hashed
     /// at the same time.
@@ -126,6 +194,7 @@ impl Accounts {
             db,
             session_days: config.session.days,
             failed_sign_ins: Limit::new(MAX_FAILED_SIGN_INS, Duration::from_secs(60)),
+            wrong_codes: Limit::new(MAX_WRONG_CODES, Duration::from_secs(60)),
             sign_ups: Limit::new(MAX_SIGN_UPS, Duration::from_secs(60 * 60)),
             hashing: Arc::new(Semaphore::new(cores)),
             sign_outs: broadcast::Sender::new(SIGN_OUT_BACKLOG),
@@ -139,13 +208,11 @@ impl Accounts {
         password: String,
         address: IpAddr,
         device_name: String,
-    ) -> Result<Token, Refusal> {
+    ) -> Result<SignedIn, Refusal> {
         if !is_username(username) {
             return Err(Refusal::InvalidUsername);
         }
-        if password.chars().count() < MIN_PASSWORD_CHARS {
-            return Err(Refusal::InvalidPassword);
-        }
+        check_password(&password)?;
         if self.find(username).await?.is_some() {
             return Err(Refusal::UsernameTaken);
         }
@@ -166,13 +233,9 @@ impl Accounts {
         username: &str,
         password: String,
         device_name: String,
-    ) -> Result<Token, Refusal> {
-        let password_hash = self
-            .hash_slowly(move || {
-                let hash = Argon2::default().hash_password(password.as_bytes());
-                hash.expect("the standard settings are valid").to_string()
-            })
-            .await;
+    ) -> Result<SignedIn, Refusal> {
+        let recovery_code = RecoveryCode::random();
+        let (password_hash, code_hash) = self.hash_both(password, &recovery_code).await;
 
         let mut db = self.db.clone();
         let mut transaction = db.transaction().await?;
@@ -180,6 +243,7 @@ impl Accounts {
             username: username,
             username_lower: username.to_ascii_lowercase(),
             password_hash: password_hash,
+            recovery_code_hash: Some(code_hash),
         })
         .exec(&mut transaction)
         .await
@@ -190,16 +254,12 @@ impl Accounts {
                 false => error.into(),
             },
         )?;
-        let token = Token::random();
-        toasty::create!(SignIn {
-            user_id: user.id,
-            token_hash: token.hash().to_vec(),
-            device_name: device_name,
-        })
-        .exec(&mut transaction)
-        .await?;
+        let token = add_sign_in(&mut transaction, user.id, device_name).await?;
         transaction.commit().await?;
-        Ok(token)
+        Ok(SignedIn {
+            token,
+            recovery_code: Some(recovery_code),
+        })
     }
 
     /// Signs a device in to an account that exists.
@@ -208,7 +268,7 @@ impl Accounts {
         username: &str,
         password: String,
         device_name: String,
-    ) -> Result<Token, Refusal> {
+    ) -> Result<SignedIn, Refusal> {
         let Some(user) = self.find(username).await? else {
             return Err(Refusal::WrongPassword);
         };
@@ -219,27 +279,108 @@ impl Accounts {
         if !self.failed_sign_ins.take(user.id, now) {
             return Err(Refusal::TooManyFailedSignIns);
         }
-        let is_right = self
-            .hash_slowly(move || {
-                Argon2::default()
-                    .verify_password(password.as_bytes(), user.password_hash.as_str())
-                    .is_ok()
-            })
-            .await;
-        if !is_right {
+        if !self.is_right(password, user.password_hash.clone()).await {
             return Err(Refusal::WrongPassword);
         }
         self.failed_sign_ins.give_back(&user.id, now);
 
-        let token = Token::random();
-        toasty::create!(SignIn {
-            user_id: user.id,
-            token_hash: token.hash().to_vec(),
-            device_name: device_name,
+        // Accounts from before there were recovery codes get one now.
+        let mut new_code = None;
+        if user.recovery_code_hash.is_none() {
+            let code = RecoveryCode::random();
+            let hash = self.hash(code.0.clone()).await;
+            new_code = Some((code, hash));
+        }
+
+        let mut db = self.db.clone();
+        let mut transaction = db.transaction().await?;
+        // The password can have been replaced while it was being checked. Then
+        // every device has just been signed out, and this one must not slip in.
+        let current = lock(&mut transaction, user.id).await?;
+        let Some(current) = current.filter(|now| now.password_hash == user.password_hash) else {
+            return Err(Refusal::WrongPassword);
+        };
+        // Another device can have been faster, and shown a code already.
+        let mut recovery_code = None;
+        if let Some((code, hash)) = new_code
+            && current.recovery_code_hash.is_none()
+        {
+            User::filter_by_id(user.id)
+                .update()
+                .recovery_code_hash(Some(hash))
+                .exec(&mut transaction)
+                .await?;
+            recovery_code = Some(code);
+        }
+        let token = add_sign_in(&mut transaction, user.id, device_name).await?;
+        transaction.commit().await?;
+        Ok(SignedIn {
+            token,
+            recovery_code,
         })
-        .exec(&mut self.db.clone())
-        .await?;
-        Ok(token)
+    }
+
+    /// Sets a new password with the recovery code, which is used up by this.
+    /// Signs out every device, and then signs this one in (ACC-4).
+    pub async fn recover(
+        &self,
+        username: &str,
+        code: RecoveryCode,
+        new_password: String,
+        device_name: String,
+    ) -> Result<SignedIn, Refusal> {
+        check_password(&new_password)?;
+        let Some(user) = self.find(username).await? else {
+            return Err(Refusal::WrongRecoveryCode);
+        };
+        let Some(old_code_hash) = user.recovery_code_hash else {
+            return Err(Refusal::WrongRecoveryCode);
+        };
+
+        // As for passwords, not even the right code works after too many.
+        let now = Instant::now();
+        if !self.wrong_codes.take(user.id, now) {
+            return Err(Refusal::TooManyWrongCodes);
+        }
+        if !self.is_right(code.0, old_code_hash.clone()).await {
+            return Err(Refusal::WrongRecoveryCode);
+        }
+        self.wrong_codes.give_back(&user.id, now);
+
+        let new_code = RecoveryCode::random();
+        let (password_hash, code_hash) = self.hash_both(new_password, &new_code).await;
+
+        let mut db = self.db.clone();
+        let mut transaction = db.transaction().await?;
+        // Someone else can have used the same code in the meantime.
+        let current = lock(&mut transaction, user.id).await?;
+        if current.and_then(|now| now.recovery_code_hash) != Some(old_code_hash) {
+            return Err(Refusal::WrongRecoveryCode);
+        }
+        User::filter_by_id(user.id)
+            .update()
+            .password_hash(password_hash)
+            .recovery_code_hash(Some(code_hash))
+            .exec(&mut transaction)
+            .await?;
+        let ended = SignIn::filter_by_user_id(user.id)
+            .exec(&mut transaction)
+            .await?;
+        SignIn::filter_by_user_id(user.id)
+            .delete()
+            .exec(&mut transaction)
+            .await?;
+        let token = add_sign_in(&mut transaction, user.id, device_name).await?;
+        transaction.commit().await?;
+
+        for sign_in in ended {
+            let hash = sign_in.token_hash.try_into();
+            self.announce_sign_out(hash.expect("every stored hash has the same length"));
+        }
+        Ok(SignedIn {
+            token,
+            recovery_code: Some(new_code),
+        })
     }
 
     /// Tells whose device this is, if it is still signed in, and notes that it
@@ -269,9 +410,14 @@ impl Accounts {
             .delete()
             .exec(&mut self.db.clone())
             .await?;
+        self.announce_sign_out(hash);
+        Ok(())
+    }
+
+    /// Ends every connection that uses a sign-in. Delete the sign-in first.
+    fn announce_sign_out(&self, hash: TokenHash) {
         // An error only means that nobody is connected.
         let _ = self.sign_outs.send(hash);
-        Ok(())
     }
 
     /// Reports every sign-out from now on.
@@ -286,7 +432,31 @@ impl Accounts {
             .await
     }
 
-    /// Does slow work with a password, away from everything else that runs.
+    /// What to store instead of a password or a recovery code (SEC-4).
+    async fn hash(&self, secret: String) -> String {
+        self.hash_slowly(move || {
+            let hash = Argon2::default().hash_password(secret.as_bytes());
+            hash.expect("the standard settings are valid").to_string()
+        })
+        .await
+    }
+
+    async fn hash_both(&self, password: String, code: &RecoveryCode) -> (String, String) {
+        let password_hash = self.hash(password).await;
+        (password_hash, self.hash(code.0.clone()).await)
+    }
+
+    /// Whether a password or a recovery code is the one that a hash was made of.
+    async fn is_right(&self, secret: String, hash: String) -> bool {
+        self.hash_slowly(move || {
+            Argon2::default()
+                .verify_password(secret.as_bytes(), hash.as_str())
+                .is_ok()
+        })
+        .await
+    }
+
+    /// Does slow work with a secret, away from everything else that runs.
     async fn hash_slowly<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> T {
         let permit = self.hashing.clone().acquire_owned().await;
         let permit = permit.expect("the semaphore is never closed");
@@ -297,5 +467,76 @@ impl Accounts {
         })
         .await
         .expect("hashing does not fail")
+    }
+}
+
+fn check_password(password: &str) -> Result<(), Refusal> {
+    match password.chars().count() < MIN_PASSWORD_CHARS {
+        true => Err(Refusal::InvalidPassword),
+        false => Ok(()),
+    }
+}
+
+/// Reads an account as it is now, and keeps others from changing it until the
+/// transaction ends.
+async fn lock(transaction: &mut Transaction<'_>, user_id: u64) -> toasty::Result<Option<User>> {
+    // Toasty cannot lock rows by itself.
+    toasty::sql::statement("SELECT FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .exec(transaction)
+        .await?;
+    // A query of its own, because it has to start after the wait for the lock.
+    User::filter_by_id(user_id).first().exec(transaction).await
+}
+
+async fn add_sign_in(
+    transaction: &mut Transaction<'_>,
+    user_id: u64,
+    device_name: String,
+) -> toasty::Result<Token> {
+    let token = Token::random();
+    toasty::create!(SignIn {
+        user_id: user_id,
+        token_hash: token.hash().to_vec(),
+        device_name: device_name,
+    })
+    .exec(transaction)
+    .await?;
+    Ok(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recovery_code_is_easy_to_write_down() {
+        let code = RecoveryCode::random().expose();
+        let groups: Vec<_> = code.split('-').collect();
+        assert_eq!(groups.len(), 4, "{code}");
+        for group in groups {
+            assert_eq!(group.len(), 5, "{code}");
+            assert!(group.bytes().all(|digit| CODE_DIGITS.contains(&digit)));
+        }
+        assert_ne!(code, RecoveryCode::random().expose());
+    }
+
+    #[test]
+    fn a_recovery_code_can_be_typed_in_many_ways() {
+        let expected = "01234-56789-ABCDE-FGHJK";
+        for text in [
+            expected,
+            "0123456789ABCDEFGHJK",
+            "01234-56789-abcde-fghjk",
+            " 01234 56789 abcde fghjk\n",
+            "o1234\u{2013}56789\u{2013}ABCDE\u{2013}FGHJK",
+            "OI234-56789-ABCDE-FGHJK",
+            "Ol234-56789-ABCDE-FGHJK",
+        ] {
+            assert_eq!(RecoveryCode::received(text).expose(), expected, "{text}");
+        }
+        for text in ["", "-", "🦉", "01234-56789-ABCDE-FGHJ"] {
+            assert_ne!(RecoveryCode::received(text).expose(), expected, "{text}");
+        }
     }
 }
