@@ -10,7 +10,7 @@
   live.connect()
 
   $effect(() => {
-    if (live.status === 'connected') isDeleted = false
+    if (live.status === 'connected' || live.status === 'in_line') isDeleted = false
   })
 </script>
 
@@ -31,6 +31,16 @@
           Connecting…
         {:else if live.status === 'insecure'}
           This page is not encrypted. Open it at an address that starts with https.
+        {:else if live.status === 'in_line'}
+          The lounge is full.
+          {live.placeInLine === 1
+            ? 'You are first in line.'
+            : `You are number ${live.placeInLine} in line.`}
+        {:else if live.status === 'left_line'}
+          You have left the line.
+        {:else if live.status === 'entered_elsewhere' && live.placeInLine}
+          Your place in line has moved to another device or tab, because your account is waiting
+          there now.
         {:else if live.status === 'entered_elsewhere'}
           Your visit here has ended, because your account entered the lounge from another device or
           tab.
@@ -39,7 +49,15 @@
         {/if}
       </p>
     {/if}
-    {#if live.status === 'disconnected'}
+    {#if live.status === 'in_line'}
+      <p>
+        You will enter automatically when it is your turn. If you close or reload this page, you lose
+        your place.
+      </p>
+      <button onclick={() => live.leaveLine()}>Leave the line</button>
+    {:else if live.status === 'left_line'}
+      <button onclick={() => live.connect()}>Enter the lounge</button>
+    {:else if live.status === 'disconnected'}
       <button onclick={() => live.connect()}>Try again</button>
     {:else if live.status === 'entered_elsewhere'}
       <button onclick={() => live.connect()}>Enter here</button>

@@ -1,4 +1,5 @@
 //! Who is in the lounge, and where. An account has one visit at a time (ACC-7).
+//! While the lounge is full, new arrivals wait in line (MAP-10).
 //!
 //! The service decides positions, not the apps (SEC-2): [`Visit::walk`] lets nobody
 //! through a wall or onto a taken seat, and nobody walk faster than others.
@@ -6,12 +7,13 @@
 //! This is kept in memory only, because the database holds nothing of the kind
 //! (DAT-1) and only one copy of the service runs (ARC-4).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::mem;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, watch};
 
 use crate::map::{AreaKind, Facing, Map, Tile};
 use crate::models::Appearance;
@@ -105,10 +107,33 @@ pub enum News {
 
 pub struct Visits {
     map: Map,
-    /// By user ID.
-    current: Mutex<HashMap<u64, Place>>,
+    /// Most people in the lounge at once.
+    capacity: usize,
+    current: Mutex<Current>,
     /// Only used while `current` is locked, so that the news are in order.
     news: broadcast::Sender<News>,
+}
+
+/// Everyone who has a visit. An account is in one of the two at most, and there is
+/// only a line while the lounge is full. [`Visits::let_in`] sees to that.
+#[derive(Default)]
+struct Current {
+    /// Those in the lounge, by user ID.
+    people: HashMap<u64, Place>,
+    /// Those who wait until someone leaves. The first one is next.
+    line: VecDeque<Arrival>,
+}
+
+/// Someone on the way into the lounge.
+struct Arrival {
+    user_id: u64,
+    username: String,
+    appearance: Appearance,
+    level: u32,
+    /// Tells the visit about its place in line.
+    place_in_line: watch::Sender<Option<usize>>,
+    /// Tells the visit that it has ended.
+    end: Arc<Notify>,
 }
 
 /// What an account has while it is in the lounge.
@@ -124,17 +149,18 @@ struct Place {
 }
 
 impl Visits {
-    pub fn new(map: Map) -> Self {
+    pub fn new(map: Map, capacity: usize) -> Self {
         Self {
             map,
+            capacity,
             current: Mutex::default(),
             news: broadcast::Sender::new(NEWS_BACKLOG),
         }
     }
 
-    /// Starts a visit at the entrance (MAP-4), and tells everyone. If the account
-    /// has one already, that one ends at this moment, even if its device takes a
-    /// while to notice.
+    /// Starts a visit, which begins in line if the lounge is full. If the account has
+    /// one already, that one ends at this moment, even if its device takes a while to
+    /// notice, and the new one takes over its place in the lounge or in line.
     pub fn enter(
         &self,
         user_id: u64,
@@ -142,51 +168,100 @@ impl Visits {
         appearance: Appearance,
         level: u32,
     ) -> Visit<'_> {
-        let tile = self.map.entrance(user_id);
-        let person = Person {
+        let end = Arc::new(Notify::new());
+        let (sender, place_in_line) = watch::channel(None);
+        let arrival = Arrival {
+            user_id,
             username,
             appearance,
             level,
+            place_in_line: sender,
+            end: end.clone(),
+        };
+        let mut current = self.current.lock().unwrap();
+        let Current { people, line } = &mut *current;
+        if people.contains_key(&user_id) {
+            self.admit(people, arrival);
+        } else if let Some(waiting) = line.iter_mut().find(|other| other.user_id == user_id) {
+            let last = mem::replace(waiting, arrival);
+            last.end.notify_one();
+        } else {
+            line.push_back(arrival);
+        }
+        self.let_in(&mut current);
+        Visit {
+            visits: self,
+            user_id,
+            place_in_line,
+            end,
+        }
+    }
+
+    /// Lets in as many from the line as there is room for, and tells the others their
+    /// place. Call this after every change to who is in the lounge or in line.
+    fn let_in(&self, current: &mut Current) {
+        let Current { people, line } = current;
+        while people.len() < self.capacity
+            && let Some(first) = line.pop_front()
+        {
+            first.place_in_line.send_replace(None);
+            self.admit(people, first);
+        }
+        for (arrival, place) in line.iter().zip(1..) {
+            // Only those who have moved hear about it.
+            arrival.place_in_line.send_if_modified(|last| {
+                let has_moved = *last != Some(place);
+                *last = Some(place);
+                has_moved
+            });
+        }
+    }
+
+    /// Puts someone at the entrance (MAP-4), and tells everyone. If the account is in
+    /// the lounge already, that visit ends.
+    fn admit(&self, people: &mut HashMap<u64, Place>, arrival: Arrival) {
+        let tile = self.map.entrance(arrival.user_id);
+        let person = Person {
+            username: arrival.username,
+            appearance: arrival.appearance,
+            level: arrival.level,
             status: Status::in_area(self.map.area(tile)),
             spot: Spot {
                 tile,
                 facing: Facing::Down,
             },
         };
-        let end = Arc::new(Notify::new());
         let now = Instant::now();
         let place = Place {
             person: person.clone(),
             ready_at: now,
             emote_ready_at: now,
-            end: end.clone(),
+            end: arrival.end,
         };
-        let mut current = self.current.lock().unwrap();
-        if let Some(last) = current.insert(user_id, place) {
+        if let Some(last) = people.insert(arrival.user_id, place) {
             // This also reaches a visit that is not waiting for it right now.
             last.end.notify_one();
         }
         self.announce(News::Person(person));
-        Visit {
-            visits: self,
-            user_id,
-            end,
-        }
     }
 
-    /// Shows everyone the new appearance of a user, if they are in the lounge.
+    /// Shows everyone the new appearance of a user, if they are in the lounge. If they
+    /// are in line, they will enter with it.
     pub fn change(&self, user_id: u64, appearance: Appearance) {
         let mut current = self.current.lock().unwrap();
-        if let Some(place) = current.get_mut(&user_id) {
+        let Current { people, line } = &mut *current;
+        if let Some(place) = people.get_mut(&user_id) {
             place.person.appearance = appearance;
             self.announce(News::Person(place.person.clone()));
+        } else if let Some(waiting) = line.iter_mut().find(|other| other.user_id == user_id) {
+            waiting.appearance = appearance;
         }
     }
 
     /// Everyone who is in the lounge now, and the news from this moment on.
     pub fn watch(&self) -> (Vec<Person>, broadcast::Receiver<News>) {
         let current = self.current.lock().unwrap();
-        let people = current.values().map(|place| place.person.clone());
+        let people = current.people.values().map(|place| place.person.clone());
         (people.collect(), self.news.subscribe())
     }
 
@@ -196,15 +271,22 @@ impl Visits {
     }
 }
 
-/// The time that a user spends in the lounge on one device. Drop it when the
-/// device leaves.
+/// The time that a user spends in the lounge on one device, and in line before that.
+/// Drop it when the device leaves.
 pub struct Visit<'a> {
     visits: &'a Visits,
     user_id: u64,
+    place_in_line: watch::Receiver<Option<usize>>,
     end: Arc<Notify>,
 }
 
 impl Visit<'_> {
+    /// The place of the user in line, where 1 is next, and every change to it. There
+    /// is none once they are in the lounge.
+    pub fn place_in_line(&self) -> watch::Receiver<Option<usize>> {
+        self.place_in_line.clone()
+    }
+
     /// Takes the user one step further, or turns them, and tells everyone. A step
     /// onto a seat sits them down. If they cannot get to this spot now, this returns
     /// the one where they still are.
@@ -214,7 +296,7 @@ impl Visit<'_> {
         let seat = map.seat(to.tile);
         // On the floor, avatars never block anyone (MAP-3).
         let is_taken = seat.is_some()
-            && current.iter().any(|(&user_id, place)| {
+            && current.people.iter().any(|(&user_id, place)| {
                 user_id != self.user_id && place.person.spot.tile == to.tile
             });
         let Some(place) = self.place(&mut current) else {
@@ -263,9 +345,10 @@ impl Visit<'_> {
         self.visits.announce(News::Emoted { username, emote });
     }
 
-    /// The place of the user, unless it belongs to another device by now.
-    fn place<'a>(&self, current: &'a mut HashMap<u64, Place>) -> Option<&'a mut Place> {
-        let place = current.get_mut(&self.user_id);
+    /// The place of the user in the lounge, unless they are in line, or it belongs to
+    /// another device by now.
+    fn place<'a>(&self, current: &'a mut Current) -> Option<&'a mut Place> {
+        let place = current.people.get_mut(&self.user_id);
         place.filter(|place| Arc::ptr_eq(&place.end, &self.end))
     }
 
@@ -279,11 +362,14 @@ impl Drop for Visit<'_> {
     fn drop(&mut self) {
         let mut current = self.visits.current.lock().unwrap();
         if self.place(&mut current).is_some()
-            && let Some(Place { person, .. }) = current.remove(&self.user_id)
+            && let Some(Place { person, .. }) = current.people.remove(&self.user_id)
         {
             let username = person.username;
             self.visits.announce(News::Left { username });
         }
+        let line = &mut current.line;
+        line.retain(|arrival| !Arc::ptr_eq(&arrival.end, &self.end));
+        self.visits.let_in(&mut current);
     }
 }
 
@@ -315,8 +401,13 @@ mod tests {
 
     const MILLISECOND: Duration = Duration::from_millis(1);
 
+    /// A lounge with room for everyone.
     fn visits() -> Visits {
-        Visits::new(map::tests::small())
+        visits_for(100)
+    }
+
+    fn visits_for(capacity: usize) -> Visits {
+        Visits::new(map::tests::small(), capacity)
     }
 
     fn enter<'a>(visits: &'a Visits, user_id: u64, username: &str) -> Visit<'a> {
@@ -385,7 +476,7 @@ mod tests {
         assert!(has_ended(&second));
         drop(second);
         drop(third);
-        assert!(visits.current.lock().unwrap().is_empty());
+        assert!(visits.watch().0.is_empty());
     }
 
     #[test]
@@ -420,6 +511,139 @@ mod tests {
         visits.change(2, appearance);
         assert!(news.try_recv().is_err());
         assert_eq!(visits.watch().0, [person("one")]);
+    }
+
+    /// The place of a visit in line, if it is still there.
+    fn place(visit: &Visit) -> Option<usize> {
+        *visit.place_in_line().borrow()
+    }
+
+    /// The names of everyone in the lounge, in order.
+    fn names(visits: &Visits) -> Vec<String> {
+        let people = visits.watch().0.into_iter();
+        let mut names: Vec<_> = people.map(|person| person.username).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_full_lounge_lets_people_in_one_after_the_other() {
+        let visits = visits_for(2);
+        let first = enter(&visits, 1, "one");
+        let second = enter(&visits, 2, "two");
+        let (_, mut news) = visits.watch();
+        let third = enter(&visits, 3, "three");
+        let fourth = enter(&visits, 4, "four");
+        let fifth = enter(&visits, 5, "five");
+        let everyone = [&first, &second, &third, &fourth, &fifth];
+        assert_eq!(everyone.map(place), [None, None, Some(1), Some(2), Some(3)]);
+        // Nobody in the lounge sees those in line.
+        assert!(news.try_recv().is_err());
+        assert_eq!(names(&visits), ["one", "two"]);
+
+        drop(first);
+        assert_eq!(
+            [&third, &fourth, &fifth].map(place),
+            [None, Some(1), Some(2)]
+        );
+        let username = "one".to_owned();
+        assert_eq!(news.try_recv().unwrap(), News::Left { username });
+        // The entrance is the only tile where people arrive on this map.
+        assert_eq!(news.try_recv().unwrap(), News::Person(person("three")));
+        assert!(news.try_recv().is_err());
+        assert_eq!(names(&visits), ["three", "two"]);
+
+        drop(second);
+        drop(third);
+        assert_eq!([&fourth, &fifth].map(place), [None, None]);
+        assert_eq!(names(&visits), ["five", "four"]);
+    }
+
+    #[test]
+    fn leaving_the_line_moves_up_only_those_behind() {
+        let visits = visits_for(1);
+        let _inside = enter(&visits, 1, "one");
+        let (_, mut news) = visits.watch();
+        let next = enter(&visits, 2, "two");
+        let leaver = enter(&visits, 3, "three");
+        let last = enter(&visits, 4, "four");
+        let mut changes = [&next, &last].map(Visit::place_in_line);
+        for place in &mut changes {
+            place.mark_unchanged();
+        }
+
+        drop(leaver);
+        let have_changed = changes.each_ref().map(|place| place.has_changed().unwrap());
+        assert_eq!(have_changed, [false, true]);
+        assert_eq!([&next, &last].map(place), [Some(1), Some(2)]);
+        // This is no news for the lounge.
+        assert!(news.try_recv().is_err());
+        assert_eq!(names(&visits), ["one"]);
+    }
+
+    #[test]
+    fn another_device_takes_over_the_place_in_line() {
+        let visits = visits_for(1);
+        let inside = enter(&visits, 1, "one");
+        let first = enter(&visits, 2, "two");
+        let behind = enter(&visits, 3, "three");
+
+        let second = enter(&visits, 2, "two");
+        assert!(has_ended(&first));
+        assert!(!has_ended(&second));
+        assert_eq!([&second, &behind].map(place), [Some(1), Some(2)]);
+        // The first device does not take the place with it when it leaves.
+        drop(first);
+        assert_eq!([&second, &behind].map(place), [Some(1), Some(2)]);
+
+        drop(inside);
+        assert_eq!([&second, &behind].map(place), [None, Some(1)]);
+        assert!(!has_ended(&second));
+        assert_eq!(names(&visits), ["two"]);
+    }
+
+    #[test]
+    fn another_device_takes_over_the_visit_in_a_full_lounge() {
+        let visits = visits_for(1);
+        let first = enter(&visits, 1, "one");
+        let waiting = enter(&visits, 2, "two");
+
+        let second = enter(&visits, 1, "one");
+        assert!(has_ended(&first));
+        assert_eq!([&second, &waiting].map(place), [None, Some(1)]);
+        // Nothing is free when the first device leaves.
+        drop(first);
+        assert_eq!(place(&waiting), Some(1));
+        assert_eq!(names(&visits), ["one"]);
+
+        drop(second);
+        assert_eq!(place(&waiting), None);
+        assert_eq!(names(&visits), ["two"]);
+    }
+
+    #[test]
+    fn someone_in_line_can_only_wait() {
+        let visits = visits_for(1);
+        let inside = enter(&visits, 1, "one");
+        let (_, mut news) = visits.watch();
+        let waiting = enter(&visits, 2, "two");
+        let now = Instant::now();
+        assert_eq!(waiting.walk(spot(2, 1, Facing::Right), now), Ok(()));
+        waiting.emote(Emote::Wave, now);
+        let appearance = Appearance {
+            pet: Some(PetKind::Fox),
+            ..APPEARANCE
+        };
+        visits.change(2, appearance);
+        assert!(news.try_recv().is_err());
+
+        // They enter as they chose to appear in the meantime.
+        drop(inside);
+        let changed = Person {
+            appearance,
+            ..person("two")
+        };
+        assert_eq!(visits.watch().0, [changed]);
     }
 
     #[test]

@@ -53,7 +53,8 @@ database.password = ""
 # Sign up first, then add the name here.
 #admins = []
 
-# Most people in the lounge at once
+# Most people in the lounge at once. Everyone else waits in line until someone
+# leaves
 #lounge.capacity = 200
 
 # Days a device stays signed in without use

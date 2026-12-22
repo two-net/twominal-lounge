@@ -19,6 +19,7 @@ export interface Person extends Appearance {
 }
 
 type ServiceMessage =
+  | { type: 'in_line'; place: number }
   | { type: 'welcome'; username: string; settings: AppSettings; people: (Person & Spot)[] }
   | ({ type: 'person' } & Person & Spot)
   | ({ type: 'moved'; username: string } & Spot)
@@ -35,11 +36,16 @@ type Status =
   | 'disconnected'
   | 'insecure'
   | 'signed_out'
+  /** The lounge is full, and the service lets the user in when it is their turn (MAP-10). */
+  | 'in_line'
+  /** The user does not want to wait any more. */
+  | 'left_line'
   /** The user has not been in the lounge yet, and chooses an avatar first (ACC-5). */
   | 'first_visit'
   /**
-   * The account is in the lounge on another device. Only the user may connect
-   * again, or two devices would keep taking the visit from each other (ACC-7).
+   * The account is in the lounge, or in line for it, on another device. Only the user
+   * may connect again, or two devices would keep taking the visit from each other
+   * (ACC-7).
    */
   | 'entered_elsewhere'
 
@@ -50,6 +56,8 @@ class Live {
   username = $state('')
   /** Set from the first time the app is connected. */
   settings = $state.raw<AppSettings>()
+  /** The place of the user in line, where 1 is next. Not set once they are in the lounge. */
+  placeInLine = $state<number>()
   /** Everyone in the lounge while the app is connected. */
   people = $state.raw<Person[]>([])
   /** The user of this app, as everyone sees them. */
@@ -77,6 +85,7 @@ class Live {
     }
 
     this.status = 'connecting'
+    this.placeInLine = undefined
     // The next visit starts at the entrance.
     this.walker = undefined
     this.others.clear()
@@ -87,7 +96,8 @@ class Live {
     const socket = new WebSocket('/live')
     this.#socket = socket
     socket.addEventListener('message', (event: MessageEvent<string>) => {
-      this.#receive(JSON.parse(event.data) as ServiceMessage)
+      // The last ones can still arrive after the user has left the line.
+      if (this.#socket === socket) this.#receive(JSON.parse(event.data) as ServiceMessage)
     })
     // This also follows every failed attempt to connect.
     socket.addEventListener('close', () => {
@@ -95,9 +105,22 @@ class Live {
     })
   }
 
+  /** Gives up the place in line, which moves up everyone behind it. */
+  leaveLine() {
+    const socket = this.#socket
+    this.#socket = undefined
+    this.status = 'left_line'
+    socket?.close()
+  }
+
   #receive(message: ServiceMessage) {
     switch (message.type) {
+      case 'in_line':
+        this.placeInLine = message.place
+        this.status = 'in_line'
+        break
       case 'welcome':
+        this.placeInLine = undefined
         this.username = message.username
         this.settings = message.settings
         this.people = message.people

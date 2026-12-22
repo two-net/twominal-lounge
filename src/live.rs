@@ -1,6 +1,6 @@
 //! The live connection between the service and one app: a WebSocket that stays
-//! open for as long as the user is in the lounge. Only signed-in devices get one,
-//! and only one device of each account at a time.
+//! open for as long as the user is in the lounge, or in line for it. Only signed-in
+//! devices get one, and only one device of each account at a time.
 //!
 //! The messages are JSON. The web app has the same types in
 //! `web/src/live.svelte.ts`, so change both together.
@@ -15,7 +15,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::SinkExt;
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, sleep_until, timeout};
 
 use crate::accounts::{Accounts, Refusal, Token, TokenHash};
@@ -64,6 +64,12 @@ enum AppMessage {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ServiceMessage<'a> {
+    /// The lounge is full, and the user is in line (MAP-10). Comes again whenever
+    /// their place changes, until [`ServiceMessage::Welcome`] lets them in.
+    InLine {
+        /// 1 is next.
+        place: usize,
+    },
     /// The first message to a device that is in the lounge. Comes again if the
     /// device has missed something, and then replaces everything before it.
     Welcome {
@@ -146,7 +152,7 @@ impl Live {
         };
         Self {
             accounts,
-            visits: Arc::new(Visits::new(Map::shipped())),
+            visits: Arc::new(Visits::new(Map::shipped(), config.lounge.capacity as usize)),
             levels: Levels::new(&config.training),
             settings,
         }
@@ -231,16 +237,28 @@ async fn run(
     appearance: Appearance,
     mut sign_outs: broadcast::Receiver<TokenHash>,
 ) -> Result<(), axum::Error> {
-    let welcome = |people| ServiceMessage::Welcome {
-        username: &user.username,
-        settings: live.settings,
-        people,
-    };
     let level = live.levels.level(user.total_exp);
     let username = user.username.clone();
     let visit = live.visits.enter(user.id, username, appearance, level);
-    let (people, mut news) = live.visits.watch();
-    send(&mut socket, &welcome(people)).await?;
+    let mut place_in_line = visit.place_in_line();
+    // Tells the app where the user is. From the lounge, there are news after that.
+    let arrive = |place_in_line: &mut watch::Receiver<Option<usize>>| {
+        // On a line of its own, because this stays locked for as long as it is
+        // borrowed, and `watch` waits for those who change it.
+        let place = *place_in_line.borrow_and_update();
+        if let Some(place) = place {
+            return (ServiceMessage::InLine { place }, None);
+        }
+        let (people, news) = live.visits.watch();
+        let welcome = ServiceMessage::Welcome {
+            username: &user.username,
+            settings: live.settings,
+            people,
+        };
+        (welcome, Some(news))
+    };
+    let (message, mut news) = arrive(&mut place_in_line);
+    send(&mut socket, &message).await?;
 
     let token_hash = token.hash();
     let mut renewals = interval_at(Instant::now() + RENEW_INTERVAL, RENEW_INTERVAL);
@@ -286,7 +304,13 @@ async fn run(
                 // There were too many at once, and this one may be among them.
                 Err(_) => live.has_ended(&token).await,
             },
-            latest = news.recv() => {
+            Ok(()) = place_in_line.changed() => {
+                let message;
+                (message, news) = arrive(&mut place_in_line);
+                send(&mut socket, &message).await?;
+                false
+            }
+            Some(latest) = next_news(&mut news) => {
                 let message = match latest {
                     Ok(News::Person(person)) => ServiceMessage::Person(person),
                     Ok(News::Moved { username, spot }) => ServiceMessage::Moved { username, spot },
@@ -294,9 +318,9 @@ async fn run(
                     Ok(News::Left { username }) => ServiceMessage::Left { username },
                     // There were too many at once, so start over.
                     Err(_) => {
-                        let people;
-                        (people, news) = live.visits.watch();
-                        welcome(people)
+                        let message;
+                        (message, news) = arrive(&mut place_in_line);
+                        message
                     }
                 };
                 socket.feed(text(&message)).await?;
@@ -318,6 +342,16 @@ async fn run(
     // Nobody stays in the lounge while the app takes its time to hang up.
     drop(visit);
     say_goodbye(&mut socket, &why).await
+}
+
+/// Waits for the next news from the lounge. Someone in line does not get any.
+async fn next_news(
+    news: &mut Option<broadcast::Receiver<News>>,
+) -> Option<Result<News, broadcast::error::RecvError>> {
+    match news {
+        Some(news) => Some(news.recv().await),
+        None => None,
+    }
 }
 
 /// Reads what an app says. Anything that is not understood is ignored.
