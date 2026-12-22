@@ -38,6 +38,16 @@ impl Display for DatabaseError {
 
 impl Error for DatabaseError {}
 
+/// What went wrong, without the values involved.
+///
+/// PostgreSQL quotes stored values in the details of an error, which can be
+/// message text or a token hash and must never reach the log (REL-6). The
+/// details always follow on a new line.
+pub fn reason(error: &toasty::Error) -> String {
+    let text = error.to_string();
+    text.lines().next().unwrap_or_default().to_owned()
+}
+
 /// Prepares the database and opens it. Call it once, at start.
 pub async fn open(config: &config::Database) -> Result<Db, DatabaseError> {
     prepare(config, MIGRATIONS.migrations()).await
@@ -50,8 +60,11 @@ pub async fn prepare(
 ) -> Result<Db, DatabaseError> {
     let cannot_connect = |error: toasty::Error| {
         DatabaseError(format!(
-            "Cannot connect to database `{}` on {}, port {}: {error}",
-            config.name, config.host, config.port
+            "Cannot connect to database `{}` on {}, port {}: {}",
+            config.name,
+            config.host,
+            config.port,
+            reason(&error)
         ))
     };
 
@@ -67,6 +80,9 @@ pub async fn prepare(
 
     Db::builder()
         .models(toasty::models!(crate::*))
+        // Or everyone gets errors from old connections after the database has
+        // restarted.
+        .pool_pre_ping(true)
         .pool_create_timeout(Some(CONNECT_TIMEOUT))
         .build(driver(config, &config.name))
         .await
@@ -122,13 +138,16 @@ async fn create(config: &config::Database) -> Result<(), DatabaseError> {
             .exec(&mut maintenance)
             .await
     };
-    create.await.map(drop).map_err(|error| {
+    create.await.map_err(|error| {
         DatabaseError(format!(
-            "Database `{}` does not exist and cannot be created: {error}. The first start needs \
-             an account with the right to create databases",
-            config.name
+            "Database `{}` does not exist and cannot be created: {}. The first start needs an \
+             account with the right to create databases",
+            config.name,
+            reason(&error)
         ))
-    })
+    })?;
+    tracing::info!("Created database `{}`", config.name);
+    Ok(())
 }
 
 async fn migrate(
@@ -141,7 +160,8 @@ async fn migrate(
         .await
         .map_err(|error| {
             DatabaseError(format!(
-                "Cannot read which migrations database `{database}` has: {error}"
+                "Cannot read which migrations database `{database}` has: {}",
+                reason(&error)
             ))
         })?
         .iter()
@@ -167,10 +187,12 @@ async fn migrate(
             .await
             .map_err(|error| {
                 DatabaseError(format!(
-                    "Migration `{}` failed and was undone: {error}",
-                    migration.name()
+                    "Migration `{}` failed and was undone: {}",
+                    migration.name(),
+                    reason(&error)
                 ))
             })?;
+        tracing::info!("Applied migration `{}`", migration.name());
     }
     Ok(())
 }

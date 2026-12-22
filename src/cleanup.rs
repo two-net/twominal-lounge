@@ -7,6 +7,7 @@ use toasty::Db;
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::config::Config;
+use crate::database::reason;
 use crate::models::{Message, SignIn};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -26,7 +27,8 @@ pub async fn run(mut db: Db, config: &Config) -> ! {
         )
         .await;
         if let Err(error) = result {
-            eprintln!("The daily clean-up failed and runs again tomorrow: {error}");
+            let reason = reason(&error);
+            tracing::error!("The daily clean-up failed and runs again tomorrow: {reason}");
         }
     }
 }

@@ -1,0 +1,118 @@
+# Running Twominal Lounge
+
+These steps are for one Linux server with systemd, Docker and the Docker Compose plugin. Run the commands in this folder, as an account that may use Docker.
+
+`compose.yaml` runs three containers: the service (`lounge`), PostgreSQL (`database`) and the daily backup (`backup`).
+
+## Set up a server
+
+1. Create the config file. It has to belong to account 10001, which runs the service:
+
+   ```sh
+   sudo install -m 600 -o 10001 config.sample.toml config.toml
+   ```
+
+2. Fill in these settings with `sudoedit config.toml`:
+
+   ```toml
+   database.user = "lounge"
+   database.password = "a long password of your own"
+   database.host = "database"
+   ```
+
+3. Start the database, and create the account. Enter the password from the config file when it asks:
+
+   ```sh
+   docker compose up -d backup
+   docker compose exec backup createuser --createdb --pwprompt lounge
+   ```
+
+4. Start the service:
+
+   ```sh
+   docker compose up -d --build
+   docker compose logs lounge
+   ```
+
+   The last line of the log says `Twominal Lounge is ready`.
+
+5. Point the https proxy on this server to `127.0.0.1:8080`, and let it pass WebSockets through. Nothing else can reach that address.
+
+## Update
+
+Make a backup first, so that there is a way back:
+
+```sh
+docker compose exec backup sh /backup.sh /backups
+git pull
+docker compose up -d --build
+docker compose restart backup
+```
+
+The service applies new migrations by itself. An older version does not start with a database that a newer one has changed, so going back also means restoring that backup.
+
+## Read the log
+
+The system's journal keeps the log, also after an update has replaced a container:
+
+```sh
+sudo journalctl -t twominal-lounge-lounge-1
+sudo journalctl -t twominal-lounge-lounge-1 --since yesterday --grep ERROR
+```
+
+The log has the starts, the migrations and the errors, each with its time in UTC. It never contains passwords, sign-in tokens or message text.
+
+For the other two containers, use `twominal-lounge-database-1` and `twominal-lounge-backup-1`.
+
+## Check the backups
+
+A backup is made 10 minutes after the `backup` container starts, and then once a day. After a failure, it tries again 10 minutes later.
+
+```sh
+docker compose ps
+ls -l backups
+```
+
+`backup` is shown as `unhealthy` when there is no backup from the last 25 hours. Nothing sends a message about that, so look from time to time.
+
+- **The backups are on the same server as the database.** They help after a mistake or a bad update, but not when the server is lost. Copy the `backups` folder to another place to be safe from that too.
+- Backups are deleted after 14 days. Until then, they still hold accounts and messages that have been deleted from the lounge.
+- They contain everything that users wrote, so only root can read them.
+
+## Restore a backup
+
+On a **clean server**, follow steps 1 to 3 of the set-up, and copy the backup into `backups` with `sudo cp`.
+
+On a **server that still has the old database**, stop the service and set that database aside:
+
+```sh
+docker compose stop lounge
+docker compose exec backup psql --dbname=postgres --command='ALTER DATABASE twominal_lounge RENAME TO twominal_lounge_old'
+```
+
+Then, on either server, restore the backup and start the service. Use the program version that made the backup, or a later one:
+
+```sh
+docker compose exec backup createdb --owner=lounge twominal_lounge
+docker compose exec backup pg_restore --dbname=twominal_lounge --no-owner --role=lounge --exit-on-error /backups/NAME.dump
+docker compose up -d --build
+docker compose logs lounge
+```
+
+The last line of the log says `Twominal Lounge is ready`. Everything that happened after the backup is gone.
+
+Once all is well, delete the database that you set aside:
+
+```sh
+docker compose exec backup dropdb twominal_lounge_old
+```
+
+## Measure the uptime
+
+The service has to be up for 99% of each month, which allows about 7 hours for updates and faults.
+
+`/health` answers with status 200 while the service and its database work, and with 503 while the database does not answer. Let a monitor outside this server open it, because only that also notices when the server, its network or its https address fails:
+
+1. Create an account with a monitoring service, such as UptimeRobot.
+2. Add a monitor for `https://YOUR-ADDRESS/health` that checks at least every 5 minutes and expects status 200.
+3. At the end of each month, compare its uptime for the last 30 days with 99%.

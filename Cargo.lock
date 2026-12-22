@@ -4630,6 +4630,8 @@ dependencies = [
  "tokio-postgres",
  "tokio-tungstenite",
  "toml",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

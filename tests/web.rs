@@ -6,6 +6,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Response, StatusCode};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
@@ -27,10 +28,15 @@ const CONFIG: &str = "
 
 /// Starts the service on a free port.
 async fn start() -> SocketAddr {
+    let (_, is_up) = watch::channel(true);
+    start_with(is_up).await
+}
+
+async fn start_with(is_up: watch::Receiver<bool>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let config = Config::parse(CONFIG).unwrap();
-    tokio::spawn(async move { web::serve(listener, &config).await });
+    tokio::spawn(async move { web::serve(listener, &config, is_up).await });
     address
 }
 
@@ -83,6 +89,23 @@ async fn an_unknown_address_is_not_found() {
     for path in ["/nothing", "/assets/nothing.js", "/../Cargo.toml"] {
         let response = get(address, path).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn the_monitor_is_told_whether_the_service_is_up() {
+    let (report, is_up) = watch::channel(true);
+    let address = start_with(is_up).await;
+    for (state, status) in [
+        (true, StatusCode::OK),
+        (false, StatusCode::SERVICE_UNAVAILABLE),
+        (true, StatusCode::OK),
+    ] {
+        report.send_replace(state);
+        let response = get(address, "/health").await;
+        assert_eq!(response.status(), status);
+        // Or the monitor could be told about a state that is long gone.
+        assert_eq!(header(&response, "cache-control"), "no-store");
     }
 }
 

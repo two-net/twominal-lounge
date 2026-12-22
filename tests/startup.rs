@@ -8,15 +8,24 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use jiff::Timestamp;
 use support::{TestDatabase, free_port};
 use twominal_lounge::config::Config;
+use twominal_lounge::database;
+use twominal_lounge::models::{Message, Recipient, User};
 
 /// Complete, but for tests that stop before the database is used.
 const VALID: &str = "database.user = 'lounge'\ndatabase.password = 'hunter2-secret'\n";
 
 const READY: &str = "Twominal Lounge is ready\n";
+
+const STARTING: &str = concat!(
+    "Twominal Lounge ",
+    env!("CARGO_PKG_VERSION"),
+    " is starting"
+);
 
 /// An empty folder for one test.
 fn folder(test: &str) -> PathBuf {
@@ -48,9 +57,25 @@ struct Run {
     /// The exit code, if it stopped by itself.
     code: Option<i32>,
     stdout: String,
-    stderr: String,
+    log: String,
     /// What it answered at its address, if it was ready.
     page: String,
+    /// What it told the monitor, if it was ready.
+    health: String,
+}
+
+impl Run {
+    /// The level and the text of each entry in the log. Every line has to be an
+    /// entry with a time.
+    fn entries(&self) -> Vec<(&str, &str)> {
+        let entry = |line| {
+            let (time, entry) = str::split_once(line, ' ')?;
+            time.parse::<Timestamp>().ok()?;
+            entry.trim_start().split_once(' ')
+        };
+        let entries = self.log.lines().map(entry).collect::<Option<_>>();
+        entries.unwrap_or_else(|| panic!("a line is not an entry: {}", self.log))
+    }
 }
 
 /// Copies the program into the folder and runs it there.
@@ -75,28 +100,29 @@ fn run_program(program: &Path, env: &[(&str, &str)]) -> Run {
         .spawn()
         .unwrap();
 
-    let mut stdout = String::new();
-    BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut stdout)
-        .unwrap();
-    let mut page = String::new();
-    if stdout == READY {
-        page = open_page(program);
-        child.kill().unwrap();
+    let [mut log, mut page, mut health, mut stdout] = [const { String::new() }; 4];
+    let mut lines = BufReader::new(child.stderr.take().unwrap());
+    while lines.read_line(&mut log).unwrap() > 0 {
+        if log.ends_with(READY) {
+            page = open(program, "/");
+            health = open(program, "/health");
+            child.kill().unwrap();
+        }
     }
-    let mut stderr = String::new();
-    let mut pipe = child.stderr.take().unwrap();
-    pipe.read_to_string(&mut stderr).unwrap();
+    let mut pipe = child.stdout.take().unwrap();
+    pipe.read_to_string(&mut stdout).unwrap();
     Run {
         code: child.wait().unwrap().code(),
         stdout,
-        stderr,
+        log,
         page,
+        health,
     }
 }
 
-/// Opens the address in the config file next to the program, as a browser does.
-fn open_page(program: &Path) -> String {
+/// Opens a path at the address in the config file next to the program, as a
+/// browser does.
+fn open(program: &Path, path: &str) -> String {
     let config = program
         .canonicalize()
         .unwrap()
@@ -105,25 +131,31 @@ fn open_page(program: &Path) -> String {
         .unwrap()
         .server;
     let mut connection = TcpStream::connect((server.address, server.port)).unwrap();
-    connection.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
-    let mut page = String::new();
-    connection.read_to_string(&mut page).unwrap();
-    page
+    write!(connection, "GET {path} HTTP/1.0\r\n\r\n").unwrap();
+    let mut answer = String::new();
+    connection.read_to_string(&mut answer).unwrap();
+    answer
 }
 
 /// Checks that the service stopped, and that its message has `expected` in it
 /// and nothing of the password.
 fn assert_stops(run: &Run, expected: &str) {
-    let Run { stdout, stderr, .. } = run;
-    assert_eq!(run.code, Some(1), "{stderr}");
-    assert!(stderr.contains(expected), "{stderr}");
-    assert!(!stderr.contains("hunter2"), "{stderr}");
-    assert!(!stdout.contains("hunter2"), "{stdout}");
+    let log = &run.log;
+    assert_eq!(run.code, Some(1), "{log}");
+    let (level, text) = *run.entries().last().unwrap();
+    assert_eq!(level, "ERROR", "{log}");
+    assert!(text.contains(expected), "{log}");
+    assert!(!log.contains("hunter2"), "{log}");
+    assert_eq!(run.stdout, "");
 }
 
 fn assert_starts(run: &Run) {
-    assert_eq!(run.stdout, READY, "{}", run.stderr);
-    assert_eq!(run.stderr, "");
+    let log = &run.log;
+    assert!(log.ends_with(READY), "{log}");
+    assert!(run.entries().iter().all(|entry| entry.0 == "INFO"), "{log}");
+    assert!(!log.contains("hunter2"), "{log}");
+    assert_eq!(run.stdout, "");
+    assert!(run.health.starts_with("HTTP/1.0 200"), "{}", run.health);
     let title = "<title>Twominal Lounge</title>";
     assert!(run.page.contains(title), "{}", run.page);
 }
@@ -133,7 +165,12 @@ async fn starts_on_a_server_without_the_database_and_starts_again() {
     let database = TestDatabase::new("start").await;
     let folder = folder("start");
     write_config(&folder, &database.config());
-    assert_starts(&run(&folder, &[]));
+    let first = run(&folder, &[]);
+    assert_starts(&first);
+    let texts: Vec<_> = first.entries().iter().map(|entry| entry.1).collect();
+    assert_eq!(texts[0], STARTING);
+    assert_eq!(texts[1], format!("Created database `{}`", database.name));
+    assert_eq!(texts[2], "Applied migration `0000_create_tables.sql`");
 
     let tables = database
         .admin(&database.name)
@@ -144,8 +181,117 @@ async fn starts_on_a_server_without_the_database_and_starts_again() {
     assert_eq!(tables.len(), 1);
 
     let start = Instant::now();
-    assert_starts(&run(&folder, &[]));
+    let second = run(&folder, &[]);
+    assert_starts(&second);
     assert!(start.elapsed() < Duration::from_secs(30));
+    // Nothing else is new, so nothing else is logged.
+    let expected = [("INFO", STARTING), ("INFO", READY.trim_end())];
+    assert_eq!(second.entries(), expected);
+}
+
+/// Everything in the database, as text.
+#[cfg(unix)]
+async fn contents(database: &TestDatabase) -> Vec<String> {
+    let admin = database.admin(&database.name).await;
+    let tables = admin
+        .query(
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename",
+            &[],
+        )
+        .await
+        .unwrap();
+    let mut contents = Vec::new();
+    for table in tables {
+        let table: &str = table.get(0);
+        let sql = format!("SELECT to_jsonb(t)::text FROM \"{table}\" t ORDER BY 1");
+        for row in admin.query(&sql, &[]).await.unwrap() {
+            contents.push(format!("{table}: {}", row.get::<_, &str>(0)));
+        }
+    }
+    contents
+}
+
+/// Follows the steps for restoring in OPERATING.md.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_backup_can_be_restored_to_a_clean_server() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let new_user = async |database: &TestDatabase, name: &str| {
+        let config = Config::parse(&database.config()).unwrap();
+        let mut db = database::open(&config.database).await.unwrap();
+        let user = toasty::create!(User {
+            username: name,
+            username_lower: name,
+            password_hash: "hash",
+            recovery_code_hash: "hash",
+        });
+        let user = user.exec(&mut db).await.unwrap();
+        let message = toasty::create!(Message {
+            sender_id: user.id,
+            recipient: Recipient::Lounge,
+            text: "hello, zoë 👋",
+        });
+        message.exec(&mut db).await.unwrap();
+    };
+    let original = TestDatabase::new("backup").await;
+    new_user(&original, "someone").await;
+    let before = contents(&original).await;
+    assert!(before.iter().any(|row| row.contains("zoë 👋")));
+
+    let folder = folder("backup");
+    let backups = folder.join("backups");
+    fs::create_dir(&backups).unwrap();
+    for (name, days) in [("old.dump", 14), ("recent.dump", 13)] {
+        let file = fs::File::create(backups.join(name)).unwrap();
+        let age = Duration::from_secs(days * 24 * 60 * 60 + 60);
+        file.set_modified(SystemTime::now() - age).unwrap();
+    }
+    let names = || {
+        let files = fs::read_dir(&backups).unwrap();
+        let mut names: Vec<_> = files
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let back_up = |database: &str| {
+        let mut command = original.command("sh");
+        let command = command.arg("backup.sh").arg(&backups);
+        command.env("PGDATABASE", database).status().unwrap()
+    };
+
+    assert!(!back_up("missing").success());
+    assert_eq!(names(), ["old.dump", "recent.dump"]);
+    assert!(back_up(&original.name).success());
+    let names = names();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(names[1], "recent.dump");
+    let backup = backups.join(&names[0]);
+    // It holds everything that users wrote.
+    let mode = fs::metadata(&backup).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    let clean = TestDatabase::on_a_clean_server("backup").await;
+    let name = &clean.name;
+    let mut create = clean.command("createdb");
+    create.arg(format!("--owner={name}")).arg(name);
+    assert!(create.status().unwrap().success());
+    let mut restore = clean.command("pg_restore");
+    restore
+        .arg(format!("--dbname={name}"))
+        .args(["--no-owner", "--exit-on-error"])
+        .arg(format!("--role={name}"))
+        .arg(&backup);
+    assert!(restore.status().unwrap().success());
+
+    write_config(&folder, &clean.config());
+    let run = run(&folder, &[]);
+    assert_starts(&run);
+    assert_eq!(run.entries().len(), 2, "{}", run.log);
+    assert_eq!(contents(&clean).await, before);
+    // New rows get new numbers, so they do not clash with the restored ones.
+    new_user(&clean, "newcomer").await;
 }
 
 #[tokio::test]
@@ -238,6 +384,7 @@ async fn ignores_environment_variables() {
         ("PGPASSWORD", "from_env"),
         ("SERVER_PORT", "bad"),
         ("server.port", "bad"),
+        ("RUST_LOG", "trace"),
     ];
 
     let without_password = folder("env_without_password");

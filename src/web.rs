@@ -1,5 +1,5 @@
-//! The network port, and what the service answers on it: the web app and the
-//! live connection.
+//! The network port, and what the service answers on it: the web app, the live
+//! connection and whether it is up.
 //!
 //! The service speaks plain http. The hosting in front of it provides the https
 //! address, which encrypts the web app and the live connection alike (SEC-1).
@@ -16,9 +16,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use rust_embed::Embed;
 use tokio::net::{TcpListener, TcpSocket};
+use tokio::sync::watch;
 
 use crate::config::{self, Config};
-use crate::live;
+use crate::{health, live};
 
 /// Connections that can wait until the service accepts them.
 const BACKLOG: u32 = 1024;
@@ -91,12 +92,17 @@ impl Display for PortError {
 impl Error for PortError {}
 
 /// Answers everyone who connects, for as long as the service runs.
-pub async fn serve(listener: TcpListener, config: &Config) -> io::Result<()> {
-    axum::serve(listener, router(config)).await
+pub async fn serve(
+    listener: TcpListener,
+    config: &Config,
+    is_up: watch::Receiver<bool>,
+) -> io::Result<()> {
+    axum::serve(listener, router(config, is_up)).await
 }
 
-fn router(config: &Config) -> Router {
+fn router(config: &Config, is_up: watch::Receiver<bool>) -> Router {
     Router::new()
+        .route("/health", get(health::answer).with_state(is_up))
         .route("/live", get(live::connect))
         .with_state(live::welcome(config))
         .fallback(get(file))

@@ -11,7 +11,8 @@ use toasty::migration::{History, MigrationFile, Snapshot};
 use toasty::schema::diff::RenameHints;
 use twominal_lounge::cleanup::remove_expired;
 use twominal_lounge::config::{self, Config};
-use twominal_lounge::database::{open, prepare};
+use twominal_lounge::database::{open, prepare, reason};
+use twominal_lounge::health;
 use twominal_lounge::models::{Block, Message, Pet, Recipient, Report, SignIn, User};
 
 const FIRST: MigrationFile =
@@ -208,6 +209,64 @@ async fn usernames_are_unique_regardless_of_capitals() {
 
     assert_eq!(user.username, "Two_Cats");
     assert!(error.contains("index_users_by_username_lower"), "{error}");
+}
+
+/// The log only gets the reason, and must never hold what is stored (REL-6).
+#[tokio::test]
+async fn the_reason_for_an_error_leaves_out_the_values() {
+    let database = TestDatabase::new("reason").await;
+    let mut db = open(&settings(&database)).await.unwrap();
+    let user = new_user(&mut db, "someone").await.unwrap();
+
+    let mut sign_in = async || {
+        toasty::create!(SignIn {
+            user_id: user.id,
+            token_hash: b"token".to_vec(),
+            device_name: "laptop",
+        })
+        .exec(&mut db)
+        .await
+    };
+    sign_in().await.unwrap();
+    let error = sign_in().await.unwrap_err();
+
+    let hash = "746f6b656e";
+    assert!(error.to_string().contains(hash), "{error}");
+    let reason = reason(&error);
+    assert!(reason.contains("index_sign_ins_by_token_hash"), "{reason}");
+    assert!(!reason.contains(hash), "{reason}");
+}
+
+#[tokio::test]
+async fn the_check_tells_whether_the_database_answers_now() {
+    let database = TestDatabase::new("health").await;
+    let mut db = open(&settings(&database)).await.unwrap();
+    assert_eq!(health::check(&mut db).await, Ok(()));
+
+    let admin = database.admin("postgres").await;
+    let name = database.quoted_name();
+    let allow = async |allowed: bool| {
+        let sql = format!("ALTER DATABASE {name} ALLOW_CONNECTIONS {allowed}");
+        admin.batch_execute(&sql).await.unwrap();
+    };
+    // As when the database restarts. This waits until they are gone.
+    let close_connections = async || {
+        let sql = "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1";
+        let closed = admin.query(sql, &[&database.name]).await.unwrap();
+        assert!(!closed.is_empty());
+        assert!(closed.iter().all(|row| row.get(0)));
+    };
+
+    close_connections().await;
+    assert_eq!(health::check(&mut db).await, Ok(()));
+
+    allow(false).await;
+    close_connections().await;
+    let reason = health::check(&mut db).await.unwrap_err();
+    assert!(reason.contains("not currently accepting"), "{reason}");
+
+    allow(true).await;
+    assert_eq!(health::check(&mut db).await, Ok(()));
 }
 
 #[tokio::test]

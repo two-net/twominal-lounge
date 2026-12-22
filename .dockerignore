@@ -1,0 +1,11 @@
+# Only what the program is built from. The config file and the backups must
+# never end up in an image.
+*
+!/Cargo.lock
+!/Cargo.toml
+!/build.rs
+!/src
+!/toasty
+!/web
+/web/dist
+/web/node_modules

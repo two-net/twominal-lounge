@@ -1,0 +1,86 @@
+# Everything that runs on the server, apart from the https proxy in front of it.
+# OPERATING.md has the steps.
+
+name: twominal-lounge
+
+# The system's journal keeps the log. Docker's own logs are deleted with their
+# container, which happens at every update.
+x-log: &log
+  driver: journald
+  options:
+    tag: "{{.Name}}"
+
+services:
+  lounge:
+    build: .
+    # Without this, stopping takes 10 seconds.
+    init: true
+    restart: unless-stopped
+    depends_on: &database-is-ready
+      database:
+        condition: service_healthy
+    ports:
+      # Only for the https proxy on this server.
+      - 127.0.0.1:8080:8080
+    volumes:
+      - type: bind
+        source: ./config.toml
+        target: /app/config.toml
+        read_only: true
+    logging: *log
+
+  database:
+    image: postgres:18
+    restart: unless-stopped
+    # The image wants a password for the account `postgres`. Nobody needs it,
+    # because that account is only used from inside these containers.
+    #
+    # `terse` keeps stored values, such as message text, out of the log.
+    entrypoint:
+      - sh
+      - -c
+      - |
+        POSTGRES_PASSWORD=$$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+        export POSTGRES_PASSWORD
+        exec docker-entrypoint.sh postgres -c log_error_verbosity=terse
+    volumes:
+      - database:/var/lib/postgresql
+      - socket:/var/run/postgresql
+    healthcheck:
+      # By address, because the socket already answers while the image is still
+      # setting up a new database.
+      test: pg_isready --host=127.0.0.1 --username=postgres
+      interval: 5s
+      start_period: 1m
+    logging: *log
+
+  # Backs up 10 minutes after it starts and then once a day. After a failure it
+  # tries again 10 minutes later.
+  backup:
+    image: postgres:18
+    init: true
+    restart: unless-stopped
+    depends_on: *database-is-ready
+    command:
+      - sh
+      - -c
+      - while sleep 600; do sh /backup.sh /backups && sleep 85800; done
+    environment:
+      PGUSER: postgres
+      # The same as database.name in config.toml
+      PGDATABASE: twominal_lounge
+    volumes:
+      - ./backup.sh:/backup.sh:ro
+      - ./backups:/backups
+      # The way to the database that needs no password
+      - socket:/var/run/postgresql
+    healthcheck:
+      # Is there a backup from the last 25 hours?
+      test: find /backups -name '*.dump' -mmin -1500 | grep -q .
+      interval: 10m
+      start_period: 15m
+    logging: *log
+
+volumes:
+  database:
+  socket:
