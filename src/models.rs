@@ -15,6 +15,9 @@
 //!   migration cannot fill in a required column for rows that already exist.
 //! - PostgreSQL does not know how the tables are linked. Toasty deletes linked
 //!   rows itself, following the relations below, so delete through these types.
+//! - For the same reason, PostgreSQL accepts rows about a user who is gone, and
+//!   nothing would ever delete them. Lock the user before adding rows about
+//!   them, as `accounts.rs` does for sign-ins.
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -171,7 +174,8 @@ pub struct Message {
 ///
 /// This is not a relation on purpose. Toasty empties an optional relation when
 /// the other side is deleted, and a direct message without a recipient would
-/// look like one for the whole lounge.
+/// look like one for the whole lounge. Deleting an account therefore deletes the
+/// messages to its user in a step of its own.
 #[derive(Debug, Clone, PartialEq, Embed)]
 pub enum Recipient {
     Lounge,

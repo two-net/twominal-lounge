@@ -1,5 +1,5 @@
-//! How devices sign up, sign in and sign out, and how people get back in to an
-//! account after they lost its password.
+//! How devices sign up, sign in and sign out, how people get back in to an
+//! account after they lost its password, and how they delete it.
 //!
 //! A device keeps its token in a cookie that scripts cannot read, and that the
 //! browser never sends along when another site makes the request. This protects
@@ -41,6 +41,12 @@ pub struct Recovery {
     username: String,
     recovery_code: String,
     /// The new one.
+    password: String,
+}
+
+/// Cannot be printed, because of the password.
+#[derive(Deserialize)]
+pub struct Deletion {
     password: String,
 }
 
@@ -119,17 +125,35 @@ pub async fn sign_out(State(accounts): State<Arc<Accounts>>, headers: HeaderMap)
     }
 }
 
+/// Deletes the account that the device is signed in to.
+pub async fn delete_account(
+    State(accounts): State<Arc<Accounts>>,
+    headers: HeaderMap,
+    Json(Deletion { password }): Json<Deletion>,
+) -> Response {
+    let Some(token) = token(&headers) else {
+        return Refusal::SignedOut.into_response();
+    };
+    match accounts.delete(&token, password).await {
+        Ok(()) => (StatusCode::NO_CONTENT, [cookie("", 0)]).into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
         let status = match &self {
             Self::InvalidUsername | Self::InvalidPassword => StatusCode::UNPROCESSABLE_ENTITY,
             Self::UsernameTaken => StatusCode::CONFLICT,
-            Self::WrongPassword | Self::WrongRecoveryCode => StatusCode::UNAUTHORIZED,
-            Self::TooManyFailedSignIns | Self::TooManyWrongCodes | Self::TooManySignUps => {
+            Self::WrongPassword
+            | Self::WrongOwnPassword
+            | Self::WrongRecoveryCode
+            | Self::SignedOut => StatusCode::UNAUTHORIZED,
+            Self::TooManyWrongPasswords | Self::TooManyWrongCodes | Self::TooManySignUps => {
                 StatusCode::TOO_MANY_REQUESTS
             }
             Self::Database(error) => {
-                tracing::error!("Cannot sign anyone in or out: {}", reason(error));
+                tracing::error!("Cannot read or change an account: {}", reason(error));
                 StatusCode::SERVICE_UNAVAILABLE
             }
         };

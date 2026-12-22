@@ -19,16 +19,17 @@ use crate::cleanup::days_before;
 use crate::config::{Config, is_username};
 use crate::database::has_code;
 use crate::limit::Limit;
-use crate::models::{SignIn, User};
+use crate::models::{Message, SignIn, User};
 
 /// Characters, not bytes (ACC-3).
 const MIN_PASSWORD_CHARS: usize = 12;
 
-/// Failed sign-ins for each account in a minute (SEC-5).
-const MAX_FAILED_SIGN_INS: usize = 5;
+/// Wrong passwords for each account in a minute (SEC-5). Signing in and deleting
+/// the account count together, or there would be two ways to guess.
+const MAX_WRONG_PASSWORDS: usize = 5;
 
 /// Wrong recovery codes for each account in a minute. They are counted apart from
-/// failed sign-ins, or the code would not work right after five wrong passwords.
+/// wrong passwords, or the code would not work right after five of those.
 const MAX_WRONG_CODES: usize = 5;
 
 /// New accounts for each network address in an hour (SEC-5).
@@ -123,15 +124,18 @@ pub struct SignedIn {
     pub recovery_code: Option<RecoveryCode>,
 }
 
-/// Why someone was not signed up or signed in, ready to show to them.
+/// Why someone cannot do something with an account, ready to show to them.
 #[derive(Debug)]
 pub enum Refusal {
     InvalidUsername,
     InvalidPassword,
     UsernameTaken,
     WrongPassword,
+    /// From someone who is signed in already.
+    WrongOwnPassword,
     WrongRecoveryCode,
-    TooManyFailedSignIns,
+    SignedOut,
+    TooManyWrongPasswords,
     TooManyWrongCodes,
     TooManySignUps,
     /// Not their fault. The reason is only for the log.
@@ -148,11 +152,13 @@ impl Display for Refusal {
             Self::UsernameTaken => "This username is taken. Choose another one.",
             // The same for a name that nobody has.
             Self::WrongPassword => "The username or the password is wrong.",
+            Self::WrongOwnPassword => "The password is wrong.",
             // The same for a name that nobody has, and for an account that has no
             // code.
             Self::WrongRecoveryCode => "The username or the recovery code is wrong.",
-            Self::TooManyFailedSignIns => {
-                "Too many failed sign-ins for this account. Try again in a minute."
+            Self::SignedOut => "You are not signed in any more.",
+            Self::TooManyWrongPasswords => {
+                "Too many wrong passwords for this account. Try again in a minute."
             }
             Self::TooManyWrongCodes => {
                 "Too many wrong recovery codes for this account. Try again in a minute."
@@ -177,7 +183,7 @@ pub struct Accounts {
     db: Db,
     session_days: u32,
     /// By user ID.
-    failed_sign_ins: Limit<u64>,
+    wrong_passwords: Limit<u64>,
     /// By user ID.
     wrong_codes: Limit<u64>,
     sign_ups: Limit<IpAddr>,
@@ -193,7 +199,7 @@ impl Accounts {
         Self {
             db,
             session_days: config.session.days,
-            failed_sign_ins: Limit::new(MAX_FAILED_SIGN_INS, Duration::from_secs(60)),
+            wrong_passwords: Limit::new(MAX_WRONG_PASSWORDS, Duration::from_secs(60)),
             wrong_codes: Limit::new(MAX_WRONG_CODES, Duration::from_secs(60)),
             sign_ups: Limit::new(MAX_SIGN_UPS, Duration::from_secs(60 * 60)),
             hashing: Arc::new(Semaphore::new(cores)),
@@ -276,13 +282,13 @@ impl Accounts {
         // Once there are too many, not even the right password works. Anything
         // else would tell a stranger when they have found it.
         let now = Instant::now();
-        if !self.failed_sign_ins.take(user.id, now) {
-            return Err(Refusal::TooManyFailedSignIns);
+        if !self.wrong_passwords.take(user.id, now) {
+            return Err(Refusal::TooManyWrongPasswords);
         }
         if !self.is_right(password, user.password_hash.clone()).await {
             return Err(Refusal::WrongPassword);
         }
-        self.failed_sign_ins.give_back(&user.id, now);
+        self.wrong_passwords.give_back(&user.id, now);
 
         // Accounts from before there were recovery codes get one now.
         let mut new_code = None;
@@ -373,19 +379,66 @@ impl Accounts {
         let token = add_sign_in(&mut transaction, user.id, device_name).await?;
         transaction.commit().await?;
 
-        for sign_in in ended {
-            let hash = sign_in.token_hash.try_into();
-            self.announce_sign_out(hash.expect("every stored hash has the same length"));
-        }
+        self.announce_sign_outs(ended);
         Ok(SignedIn {
             token,
             recovery_code: Some(new_code),
         })
     }
 
+    /// Deletes the account that a device is signed in to, with everything stored
+    /// about its user (ACC-8). Signs out every device.
+    pub async fn delete(&self, token: &Token, password: String) -> Result<(), Refusal> {
+        let Some(user) = self.user_of(token).await? else {
+            return Err(Refusal::SignedOut);
+        };
+
+        // As for signing in, not even the right password works after too many.
+        let now = Instant::now();
+        if !self.wrong_passwords.take(user.id, now) {
+            return Err(Refusal::TooManyWrongPasswords);
+        }
+        if !self.is_right(password, user.password_hash.clone()).await {
+            return Err(Refusal::WrongOwnPassword);
+        }
+        self.wrong_passwords.give_back(&user.id, now);
+
+        let mut db = self.db.clone();
+        let mut transaction = db.transaction().await?;
+        // The account can have been deleted or recovered in the meantime. Both
+        // sign out every device, and so this one.
+        let current = lock(&mut transaction, user.id).await?;
+        let Some(current) = current.filter(|now| now.password_hash == user.password_hash) else {
+            return Err(Refusal::SignedOut);
+        };
+        let ended = SignIn::filter_by_user_id(user.id)
+            .exec(&mut transaction)
+            .await?;
+        // These are not linked to the account, unlike everything else.
+        let is_recipient = Message::fields()
+            .recipient()
+            .user()
+            .matches(|recipient| recipient.id().eq(user.id));
+        Message::filter(is_recipient)
+            .delete()
+            .exec(&mut transaction)
+            .await?;
+        current.delete().exec(&mut transaction).await?;
+        transaction.commit().await?;
+
+        self.announce_sign_outs(ended);
+        Ok(())
+    }
+
     /// Tells whose device this is, if it is still signed in, and notes that it
     /// was used now (ACC-6).
     pub async fn resume(&self, token: &Token) -> toasty::Result<Option<String>> {
+        let user = self.user_of(token).await?;
+        Ok(user.map(|user| user.username))
+    }
+
+    /// Does the work of [`Accounts::resume`], and returns the whole account.
+    async fn user_of(&self, token: &Token) -> toasty::Result<Option<User>> {
         let mut db = self.db.clone();
         let now = Timestamp::now();
         // The clean-up only runs once a day, so expired sign-ins can be there.
@@ -395,12 +448,14 @@ impl Accounts {
                 .filter(SignIn::fields().last_used_at().ge(oldest))
         };
         current().update().last_used_at(now).exec(&mut db).await?;
-        let sign_in = current()
-            .include(SignIn::fields().user())
+        let Some(sign_in) = current().first().exec(&mut db).await? else {
+            return Ok(None);
+        };
+        // The account can have been deleted since the last query.
+        User::filter_by_id(sign_in.user_id)
             .first()
             .exec(&mut db)
-            .await?;
-        Ok(sign_in.map(|sign_in| sign_in.user.get().username.clone()))
+            .await
     }
 
     /// Ends the sign-in of a device, and every connection that uses it.
@@ -418,6 +473,14 @@ impl Accounts {
     fn announce_sign_out(&self, hash: TokenHash) {
         // An error only means that nobody is connected.
         let _ = self.sign_outs.send(hash);
+    }
+
+    /// Does the same for many sign-ins.
+    fn announce_sign_outs(&self, ended: Vec<SignIn>) {
+        for sign_in in ended {
+            let hash = sign_in.token_hash.try_into();
+            self.announce_sign_out(hash.expect("every stored hash has the same length"));
+        }
     }
 
     /// Reports every sign-out from now on.

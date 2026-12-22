@@ -1,10 +1,20 @@
 <script lang="ts">
+  import DeleteAccount from './DeleteAccount.svelte'
   import { live } from './live.svelte'
   import SignIn from './SignIn.svelte'
 
   let couldNotSignOut = $state(false)
+  let isDeleting = $state(false)
+  /** Whether the last account that was signed in here has just been deleted. */
+  let isDeleted = $state(false)
 
   live.connect()
+
+  $effect(() => {
+    if (live.status === 'connected') isDeleted = false
+    // The dialog is gone too, and must not come back by itself.
+    else isDeleting = false
+  })
 
   /** The live connection notices when it worked, here and in other tabs. */
   async function signOut() {
@@ -21,7 +31,7 @@
 <main>
   <h1>Twominal Lounge</h1>
   {#if live.status === 'signed_out'}
-    <SignIn />
+    <SignIn notice={isDeleted ? 'Your account is deleted, with everything stored about you.' : ''} />
   {:else}
     <p role="status">
       {#if live.status === 'connecting'}
@@ -37,6 +47,13 @@
   {/if}
   {#if live.status === 'connected'}
     <button onclick={signOut}>Sign out</button>
+    <button onclick={() => (isDeleting = true)}>Delete account</button>
+    {#if isDeleting}
+      <DeleteAccount
+        ondeleted={() => (isDeleted = true)}
+        onclose={() => (isDeleting = false)}
+      />
+    {/if}
     <p role="alert">
       {#if couldNotSignOut}
         You are still signed in, because the lounge did not answer. Try again.

@@ -139,6 +139,14 @@ impl Service {
         self.post("/sign-out", &headers, String::new()).await
     }
 
+    /// Deletes the account that a device is signed in to.
+    pub async fn delete_account(&self, cookie: &str, password: &str) -> Response {
+        let headers = [("content-type", "application/json"), ("cookie", cookie)];
+        let body = json!({ "password": password });
+        self.post("/delete-account", &headers, body.to_string())
+            .await
+    }
+
     /// Opens a live connection, and returns the answer to the request too.
     pub async fn connect(&self, cookie: &str) -> (LiveConnection, handshake::client::Response) {
         let url = format!("ws://{}/live", self.address);

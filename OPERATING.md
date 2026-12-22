@@ -107,7 +107,7 @@ docker compose up -d --build
 docker compose logs lounge
 ```
 
-The last line of the log says `Twominal Lounge is ready`. Everything that happened after the backup is gone.
+The last line of the log says `Twominal Lounge is ready`. Everything that happened after the backup is gone, and accounts that were deleted after it are back.
 
 Once all is well, delete the database that you set aside:
 

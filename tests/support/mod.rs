@@ -7,8 +7,10 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use postgresql_embedded::{PostgreSQL, SettingsBuilder, V18};
+use toasty::Db;
 use tokio::sync::Mutex;
 use tokio_postgres::{Client, NoTls};
+use twominal_lounge::models::{Block, Message, Pet, Recipient, Report};
 
 /// Has every symbol that means something in a URL.
 pub const PASSWORD: &str = r#"hunter2 é%41:/?#[]@!$&()*+,;="\"#;
@@ -100,6 +102,43 @@ impl TestDatabase {
         tokio::spawn(connection);
         client
     }
+}
+
+/// Stores one of each thing that a user can leave behind, apart from sign-ins.
+/// All but the pet are about the other user too.
+#[allow(dead_code, reason = "not every test needs records")]
+pub async fn add_records(db: &mut Db, user: u64, other: u64) {
+    toasty::create!(Pet {
+        owner_id: user,
+        kind: "cat",
+        is_out: true,
+    })
+    .exec(db)
+    .await
+    .unwrap();
+    toasty::create!(Message {
+        sender_id: user,
+        recipient: Recipient::User { id: other },
+        text: "hello",
+    })
+    .exec(db)
+    .await
+    .unwrap();
+    toasty::create!(Block {
+        blocker_id: user,
+        blocked_id: other,
+    })
+    .exec(db)
+    .await
+    .unwrap();
+    toasty::create!(Report {
+        reporter_id: user,
+        reported_id: other,
+        reason: "rude",
+    })
+    .exec(db)
+    .await
+    .unwrap();
 }
 
 /// The server that all tests running at the moment share. It stops with the

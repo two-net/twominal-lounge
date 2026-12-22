@@ -1,6 +1,10 @@
 <script lang="ts">
   import { live } from './live.svelte'
+  import { post } from './post'
   import RecoveryCode from './RecoveryCode.svelte'
+
+  /** What just happened, if the user should know. */
+  let { notice }: { notice: string } = $props()
 
   type Mode = 'sign_in' | 'sign_up' | 'recover'
 
@@ -32,29 +36,14 @@
 
   /** Returns what went wrong, if anything did. */
   async function send() {
-    try {
-      const response = await fetch(modes[mode].address, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username,
-          password,
-          recovery_code: mode === 'recover' ? recoveryCode : undefined,
-        }),
-      })
-      // The service sends a body only when there is a new code.
-      if (response.status === 200) {
-        const body = (await response.json()) as { recovery_code: string }
-        newCode = body.recovery_code
-      }
-      if (response.ok) return ''
-      // The service explains what the user can do about it. Other errors can
-      // come from the hosting in front of it, as a whole page.
-      if (response.status < 500) return await response.text()
-    } catch {
-      // The service did not answer.
-    }
-    return 'Cannot reach the lounge. Try again in a moment.'
+    const result = await post(modes[mode].address, {
+      username,
+      password,
+      recovery_code: mode === 'recover' ? recoveryCode : undefined,
+    })
+    // The service only sends something when there is a new code.
+    if (result.answer) newCode = (result.answer as { recovery_code: string }).recovery_code
+    return result.problem
   }
 
   function change(to: Mode) {
@@ -68,6 +57,7 @@
 {#if newCode}
   <RecoveryCode code={newCode} onsaved={() => live.connect()} />
 {:else}
+  <p role="status">{notice}</p>
   <h2>{modes[mode].title}</h2>
   <form onsubmit={submit}>
     <label for="username">Username</label>

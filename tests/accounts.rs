@@ -1,5 +1,5 @@
-//! Signs up, signs in, signs out and recovers accounts as people do, with a real
-//! database.
+//! Signs up, signs in, signs out, recovers and deletes accounts as people do, with
+//! a real database.
 
 mod service;
 mod support;
@@ -10,10 +10,11 @@ use futures_util::future::join_all;
 use jiff::{SignedDuration, Timestamp};
 use reqwest::{Response, StatusCode};
 use service::{PASSWORD, Service, assert_ends, cookie, next, recovery_code};
+use support::add_records;
 use toasty::Db;
 use tokio::time::{sleep, timeout};
 use tokio_postgres::Client;
-use twominal_lounge::models::{SignIn, User};
+use twominal_lounge::models::{Block, Message, Pet, Recipient, Report, SignIn, User};
 
 const NEW_PASSWORD: &str = "a brand new password";
 
@@ -34,6 +35,24 @@ async fn only_user(db: &mut Db) -> User {
     let mut users = User::all().exec(db).await.unwrap();
     assert_eq!(users.len(), 1);
     users.remove(0)
+}
+
+async fn id_of(db: &mut Db, username: &str) -> u64 {
+    let user = User::filter_by_username_lower(username).first();
+    user.exec(db).await.unwrap().unwrap().id
+}
+
+/// Every table that holds something about users.
+const TABLES: [&str; 6] = ["users", "sign_ins", "pets", "messages", "blocks", "reports"];
+
+/// How many rows each table has.
+async fn count_rows(admin: &Client) -> Vec<i64> {
+    let mut counts = Vec::new();
+    for table in TABLES {
+        let count = format!("SELECT count(*) FROM {table}");
+        counts.push(admin.query_one(&count, &[]).await.unwrap().get(0));
+    }
+    counts
 }
 
 /// Makes the accounts look as if they were created before there were recovery
@@ -605,5 +624,280 @@ async fn an_account_without_a_code_gets_one_at_the_next_sign_in() {
     // Getting a code signs nobody out, but using it does.
     assert!(service.who_is(&device).await.is_some());
     cookie(&service.recover("someone", &new_code, NEW_PASSWORD).await);
+    assert_eq!(service.who_is(&device).await, None);
+}
+
+#[tokio::test]
+async fn deleting_an_account_removes_everything_about_its_user_and_nothing_else() {
+    let mut service = Service::start("delete", "").await;
+    let laptop = service.new_user("Leaver").await;
+    let desktop = cookie(&service.sign_in("leaver", PASSWORD).await);
+    let stayer_device = service.new_user("stayer").await;
+    service.new_user("friend").await;
+
+    let db = &mut service.db;
+    let leaver = id_of(db, "leaver").await;
+    let stayer = id_of(db, "stayer").await;
+    let friend = id_of(db, "friend").await;
+    for (user, other) in [(leaver, stayer), (stayer, leaver), (friend, stayer)] {
+        add_records(db, user, other).await;
+        toasty::create!(Message {
+            sender_id: user,
+            recipient: Recipient::Lounge,
+            text: "hello everyone",
+        })
+        .exec(db)
+        .await
+        .unwrap();
+    }
+
+    let (mut on_laptop, _) = service.connect(&laptop).await;
+    let (mut on_desktop, _) = service.connect(&desktop).await;
+    let (mut on_other, _) = service.connect(&stayer_device).await;
+    for connection in [&mut on_laptop, &mut on_desktop, &mut on_other] {
+        assert_eq!(next(connection).await["type"], "welcome");
+    }
+
+    let response = service.delete_account(&laptop, PASSWORD).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let removed = response.headers()["set-cookie"].to_str().unwrap();
+    assert!(removed.starts_with("__Host-sign_in=; "), "{removed}");
+    assert!(removed.contains("Max-Age=0;"), "{removed}");
+
+    for connection in [&mut on_laptop, &mut on_desktop] {
+        assert_eq!(next(connection).await["type"], "signed_out");
+        assert_ends(connection).await;
+    }
+    for old in [&laptop, &desktop] {
+        assert_eq!(service.who_is(old).await, None);
+    }
+
+    let db = &mut service.db;
+    let users = User::all().exec(db).await.unwrap();
+    let mut users: Vec<_> = users.iter().map(|row| row.id).collect();
+    users.sort();
+    assert_eq!(users, [stayer, friend]);
+    let mut devices: Vec<_> = sign_ins(db).await.iter().map(|row| row.user_id).collect();
+    devices.sort();
+    assert_eq!(devices, [stayer, friend]);
+    let pets = Pet::all().exec(db).await.unwrap();
+    let mut owners: Vec<_> = pets.iter().map(|row| row.owner_id).collect();
+    owners.sort();
+    assert_eq!(owners, [stayer, friend]);
+    let messages = Message::all().exec(db).await.unwrap();
+    let mut messages: Vec<_> = messages
+        .into_iter()
+        .map(|row| (row.id, row.sender_id, row.recipient))
+        .collect();
+    messages.sort_by_key(|&(id, ..)| id);
+    let messages: Vec<_> = messages
+        .into_iter()
+        .map(|(_, sender, recipient)| (sender, recipient))
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            (stayer, Recipient::Lounge),
+            (friend, Recipient::User { id: stayer }),
+            (friend, Recipient::Lounge),
+        ]
+    );
+    let blocks = Block::all().exec(db).await.unwrap();
+    let blocks: Vec<_> = blocks
+        .iter()
+        .map(|row| (row.blocker_id, row.blocked_id))
+        .collect();
+    assert_eq!(blocks, [(friend, stayer)]);
+    let reports = Report::all().exec(db).await.unwrap();
+    let reports: Vec<_> = reports
+        .iter()
+        .map(|row| (row.reporter_id, row.reported_id))
+        .collect();
+    assert_eq!(reports, [(friend, stayer)]);
+
+    let response = service.sign_in("leaver", PASSWORD).await;
+    assert_refused(response, StatusCode::UNAUTHORIZED, "wrong").await;
+    // The name is free, and whoever takes it starts from nothing.
+    let new = service.new_user("leaver").await;
+    assert_eq!(service.who_is(&new).await.unwrap(), "leaver");
+    assert_ne!(id_of(&mut service.db, "leaver").await, leaver);
+
+    // Nobody else noticed: their next message is the last of all.
+    assert!(service.who_is(&stayer_device).await.is_some());
+    service.sign_out(&stayer_device).await;
+    assert_eq!(next(&mut on_other).await["type"], "signed_out");
+}
+
+#[tokio::test]
+async fn a_wrong_password_deletes_nothing() {
+    let mut service = Service::start("delete_wrong", "").await;
+    let device = service.new_user("someone").await;
+    service.new_user("other").await;
+    let user = id_of(&mut service.db, "someone").await;
+    let other = id_of(&mut service.db, "other").await;
+    add_records(&mut service.db, user, other).await;
+    let admin = service.database.admin(&service.database.name).await;
+    let before = count_rows(&admin).await;
+    let (mut connection, _) = service.connect(&device).await;
+    assert_eq!(next(&mut connection).await["type"], "welcome");
+
+    for password in ["wrong password", "", &PASSWORD[1..]] {
+        let response = service.delete_account(&device, password).await;
+        let expected = "The password is wrong.";
+        assert_refused(response, StatusCode::UNAUTHORIZED, expected).await;
+    }
+
+    assert_eq!(count_rows(&admin).await, before);
+    // The device never noticed: its next message is the last of all.
+    assert!(service.who_is(&device).await.is_some());
+    service.sign_out(&device).await;
+    assert_eq!(next(&mut connection).await["type"], "signed_out");
+}
+
+#[tokio::test]
+async fn a_deletion_that_fails_partway_leaves_everything_in_place() {
+    let mut service = Service::start("delete_partway", "").await;
+    let device = service.new_user("someone").await;
+    service.new_user("other").await;
+    let user = id_of(&mut service.db, "someone").await;
+    let other = id_of(&mut service.db, "other").await;
+    add_records(&mut service.db, user, other).await;
+    // Messages to the user are deleted in a step of their own.
+    add_records(&mut service.db, other, user).await;
+    let admin = service.database.admin(&service.database.name).await;
+    let before = count_rows(&admin).await;
+    let (mut connection, _) = service.connect(&device).await;
+    assert_eq!(next(&mut connection).await["type"], "welcome");
+
+    let function = "CREATE FUNCTION fail() RETURNS trigger LANGUAGE plpgsql
+        AS 'BEGIN RAISE EXCEPTION ''no''; END'";
+    admin.batch_execute(function).await.unwrap();
+    // More often than wrong passwords are allowed, and the password is right.
+    for table in TABLES {
+        let trigger = format!(
+            "CREATE TRIGGER fail BEFORE DELETE ON {table} FOR EACH ROW EXECUTE FUNCTION fail()"
+        );
+        admin.batch_execute(&trigger).await.unwrap();
+        let response = service.delete_account(&device, PASSWORD).await;
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        assert_refused(response, unavailable, "Try again later").await;
+        assert_eq!(count_rows(&admin).await, before, "{table}");
+        let drop = format!("DROP TRIGGER fail ON {table}");
+        admin.batch_execute(&drop).await.unwrap();
+    }
+
+    // The device never noticed: its next message is about the one that works.
+    assert!(service.who_is(&device).await.is_some());
+    let response = service.delete_account(&device, PASSWORD).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(next(&mut connection).await["type"], "signed_out");
+    assert_eq!(count_rows(&admin).await, [1, 1, 1, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn only_a_device_that_is_signed_in_can_delete_the_account() {
+    let mut service = Service::start("delete_signed_out", "").await;
+    let device = service.new_user("someone").await;
+    service.sign_out(&device).await;
+    for cookie in [&device, "__Host-sign_in=", "other=cookie"] {
+        let response = service.delete_account(cookie, PASSWORD).await;
+        assert_refused(response, StatusCode::UNAUTHORIZED, "not signed in").await;
+    }
+    only_user(&mut service.db).await;
+}
+
+#[tokio::test]
+async fn deleting_is_no_second_way_to_guess_a_password() {
+    let mut service = Service::start("delete_guess", "").await;
+    let device = service.new_user("someone").await;
+    for _ in 0..3 {
+        let response = service.delete_account(&device, "wrong password").await;
+        assert_refused(response, StatusCode::UNAUTHORIZED, "wrong").await;
+    }
+    for _ in 0..2 {
+        let response = service.sign_in("someone", "wrong password").await;
+        assert_refused(response, StatusCode::UNAUTHORIZED, "wrong").await;
+    }
+    let refused = StatusCode::TOO_MANY_REQUESTS;
+    let response = service.delete_account(&device, PASSWORD).await;
+    assert_refused(response, refused, "Try again in a minute").await;
+    let response = service.sign_in("someone", PASSWORD).await;
+    assert_refused(response, refused, "Try again in a minute").await;
+    only_user(&mut service.db).await;
+}
+
+#[tokio::test]
+async fn nobody_slips_in_during_a_deletion() {
+    let service = Service::start("delete_slip_in", "").await;
+    let (device, code) = service.new_user_with_code("someone").await;
+
+    // All of them are still right when the service checks them, but the first
+    // deletion is first in line.
+    let lock = Lock::new(&service).await;
+    let others = async {
+        lock.wait_for(1).await;
+        tokio::join!(
+            service.delete_account(&device, PASSWORD),
+            service.sign_in("someone", PASSWORD),
+            service.recover("someone", &code, NEW_PASSWORD),
+        )
+    };
+    let deletion = service.delete_account(&device, PASSWORD);
+    let (deletion, (again, sign_in, recovery), ()) =
+        tokio::join!(deletion, others, lock.release_at(4));
+
+    assert_eq!(deletion.status(), StatusCode::NO_CONTENT);
+    let unauthorized = StatusCode::UNAUTHORIZED;
+    assert_refused(again, unauthorized, "not signed in").await;
+    assert_refused(sign_in, unauthorized, "wrong").await;
+    assert_refused(recovery, unauthorized, "wrong").await;
+    let admin = service.database.admin(&service.database.name).await;
+    assert_eq!(count_rows(&admin).await, [0; 6]);
+}
+
+#[tokio::test]
+async fn a_deletion_also_ends_a_sign_in_that_was_just_faster() {
+    let service = Service::start("delete_faster", "").await;
+    let device = service.new_user("someone").await;
+
+    let lock = Lock::new(&service).await;
+    let deletion = async {
+        lock.wait_for(1).await;
+        service.delete_account(&device, PASSWORD).await
+    };
+    let sign_in = service.sign_in("someone", PASSWORD);
+    let (sign_in, deletion, ()) = tokio::join!(sign_in, deletion, lock.release_at(2));
+
+    assert_eq!(deletion.status(), StatusCode::NO_CONTENT);
+    assert_eq!(service.who_is(&cookie(&sign_in)).await, None);
+    let admin = service.database.admin(&service.database.name).await;
+    assert_eq!(count_rows(&admin).await, [0; 6]);
+}
+
+#[tokio::test]
+async fn a_device_that_a_recovery_signs_out_cannot_delete_the_account() {
+    let mut service = Service::start("delete_recovered", "").await;
+    let (device, code) = service.new_user_with_code("someone").await;
+
+    let lock = Lock::new(&service).await;
+    let deletion = async {
+        lock.wait_for(1).await;
+        service.delete_account(&device, PASSWORD).await
+    };
+    let recovery = service.recover("someone", &code, NEW_PASSWORD);
+    let (recovery, deletion, ()) = tokio::join!(recovery, deletion, lock.release_at(2));
+
+    assert_refused(deletion, StatusCode::UNAUTHORIZED, "not signed in").await;
+    assert!(service.who_is(&cookie(&recovery)).await.is_some());
+    only_user(&mut service.db).await;
+}
+
+/// What a device finds when it connects in the middle of a deletion.
+#[tokio::test]
+async fn a_sign_in_without_an_account_counts_as_signed_out() {
+    let service = Service::start("delete_connect", "").await;
+    let device = service.new_user("someone").await;
+    let admin = service.database.admin(&service.database.name).await;
+    admin.batch_execute("DELETE FROM users").await.unwrap();
     assert_eq!(service.who_is(&device).await, None);
 }

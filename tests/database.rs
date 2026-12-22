@@ -5,7 +5,7 @@ mod support;
 use std::path::Path;
 
 use jiff::{SignedDuration, Timestamp};
-use support::TestDatabase;
+use support::{TestDatabase, add_records};
 use toasty::Db;
 use toasty::migration::{History, MigrationFile, Snapshot};
 use toasty::schema::diff::RenameHints;
@@ -361,37 +361,7 @@ async fn deleting_a_user_deletes_the_rows_linked_to_them() {
         .exec(&mut db)
         .await
         .unwrap();
-        toasty::create!(Pet {
-            owner_id: user,
-            kind: "cat",
-            is_out: true,
-        })
-        .exec(&mut db)
-        .await
-        .unwrap();
-        toasty::create!(Message {
-            sender_id: user,
-            recipient: Recipient::User { id: other },
-            text: "hello",
-        })
-        .exec(&mut db)
-        .await
-        .unwrap();
-        toasty::create!(Block {
-            blocker_id: user,
-            blocked_id: other,
-        })
-        .exec(&mut db)
-        .await
-        .unwrap();
-        toasty::create!(Report {
-            reporter_id: user,
-            reported_id: other,
-            reason: "rude",
-        })
-        .exec(&mut db)
-        .await
-        .unwrap();
+        add_records(&mut db, user, other).await;
     }
 
     let leaver_id = leaver.id;
