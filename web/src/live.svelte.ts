@@ -1,4 +1,5 @@
 import type { Appearance } from './appearance'
+import type { Emote } from './emotes'
 import { Me, Other, type Spot } from './walking'
 
 /** The settings that the service sends to its apps. See `src/live.rs`. */
@@ -21,6 +22,7 @@ type ServiceMessage =
   | { type: 'welcome'; username: string; settings: AppSettings; people: (Person & Spot)[] }
   | ({ type: 'person' } & Person & Spot)
   | ({ type: 'moved'; username: string } & Spot)
+  | { type: 'emoted'; username: string; emote: Emote }
   | ({ type: 'put_back' } & Spot)
   | { type: 'left'; username: string }
   | { type: 'first_visit' }
@@ -108,6 +110,10 @@ class Live {
       case 'moved':
         this.#place(message.username, message)
         break
+      case 'emoted':
+        // The avatar of the user plays it already.
+        this.others.get(message.username)?.react(message.emote)
+        break
       case 'put_back':
         this.#putBacks++
         this.walker?.putBack(message)
@@ -134,7 +140,15 @@ class Live {
     if (username === this.username) {
       // After that, this app knows first. The service only speaks up if it does not
       // agree.
-      this.walker ??= new Me(spot, (to) => this.#move(to))
+      this.walker ??= new Me(spot, {
+        move: ({ x, y, facing }) => {
+          this.#send({ type: 'move', x, y, facing, put_backs: this.#putBacks })
+        },
+        emote: (emote) => this.#send({ type: 'emote', emote }),
+        isTaken: (seat) => {
+          return [...this.others.values()].some(({ tile }) => tile.x === seat.x && tile.y === seat.y)
+        },
+      })
       return
     }
     const other = this.others.get(username)
@@ -142,8 +156,7 @@ class Live {
     else this.others.set(username, new Other(spot))
   }
 
-  #move({ x, y, facing }: Spot) {
-    const message = { type: 'move', x, y, facing, put_backs: this.#putBacks }
+  #send(message: { type: 'move' | 'emote'; [key: string]: unknown }) {
     // While the connection is closing, there is nobody to tell.
     if (this.#socket?.readyState === WebSocket.OPEN) this.#socket.send(JSON.stringify(message))
   }

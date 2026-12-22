@@ -1,7 +1,7 @@
 //! Who is in the lounge, and where. An account has one visit at a time (ACC-7).
 //!
 //! The service decides positions, not the apps (SEC-2): [`Visit::walk`] lets nobody
-//! through a wall, and nobody walk faster than others.
+//! through a wall or onto a taken seat, and nobody walk faster than others.
 //!
 //! This is kept in memory only, because the database holds nothing of the kind
 //! (DAT-1) and only one copy of the service runs (ARC-4).
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast};
 
-use crate::map::{AreaKind, Map, Tile};
+use crate::map::{AreaKind, Facing, Map, Tile};
 use crate::models::Appearance;
 
 /// News that a busy connection can catch up on, which is 4 seconds of 200 people
@@ -24,8 +24,12 @@ const NEWS_BACKLOG: usize = 4096;
 /// flood everyone else with turns.
 const TURN_TIME: Duration = Duration::from_millis(100);
 
-/// How much too early a step may be. Networks hold messages up at times and then
-/// deliver several at once, and that is not cheating.
+/// How long it takes until someone can play another emote, for the same reason.
+/// The apps know this too, see `web/src/walking.ts`.
+const EMOTE_GAP: Duration = Duration::from_millis(500);
+
+/// How much too early a step or an emote may be. Networks hold messages up at times
+/// and then deliver several at once, and that is not cheating.
 const LEEWAY: Duration = Duration::from_millis(500);
 
 /// Someone in the lounge, as everyone there sees them.
@@ -42,6 +46,7 @@ pub struct Person {
 }
 
 /// Where someone is, or will be at the end of the step that they are taking.
+/// Whoever is on a seat is sitting (MAP-7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Spot {
     #[serde(flatten)]
@@ -49,13 +54,17 @@ pub struct Spot {
     pub facing: Facing,
 }
 
+/// A reaction without words (ANI-2). The avatar plays it once, so nobody keeps it.
+/// `web/src/emotes.ts` says what each one looks like.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Facing {
-    Up,
-    Down,
-    Left,
-    Right,
+pub enum Emote {
+    Wave,
+    Clap,
+    Laugh,
+    Dance,
+    Cheer,
+    Cry,
 }
 
 /// Tells others whether someone is free (STA-1).
@@ -85,6 +94,10 @@ pub enum News {
         username: String,
         spot: Spot,
     },
+    Emoted {
+        username: String,
+        emote: Emote,
+    },
     Left {
         username: String,
     },
@@ -103,6 +116,9 @@ struct Place {
     person: Person,
     /// When the last step or turn is over.
     ready_at: Instant,
+    /// When the next emote may begin. This is separate, so that nobody has to wait
+    /// for an emote before they can walk.
+    emote_ready_at: Instant,
     /// Tells the visit that it has ended.
     end: Arc<Notify>,
 }
@@ -138,9 +154,11 @@ impl Visits {
             },
         };
         let end = Arc::new(Notify::new());
+        let now = Instant::now();
         let place = Place {
             person: person.clone(),
-            ready_at: Instant::now(),
+            ready_at: now,
+            emote_ready_at: now,
             end: end.clone(),
         };
         let mut current = self.current.lock().unwrap();
@@ -187,14 +205,19 @@ pub struct Visit<'a> {
 }
 
 impl Visit<'_> {
-    /// Takes the user one step further, or turns them, and tells everyone. If they
-    /// cannot get to this spot now, this returns the one where they still are.
+    /// Takes the user one step further, or turns them, and tells everyone. A step
+    /// onto a seat sits them down. If they cannot get to this spot now, this returns
+    /// the one where they still are.
     pub fn walk(&self, to: Spot, now: Instant) -> Result<(), Spot> {
         let map = &self.visits.map;
         let mut current = self.visits.current.lock().unwrap();
-        let place = current.get_mut(&self.user_id);
-        // The place can belong to another device by now.
-        let Some(place) = place.filter(|place| Arc::ptr_eq(&place.end, &self.end)) else {
+        let seat = map.seat(to.tile);
+        // On the floor, avatars never block anyone (MAP-3).
+        let is_taken = seat.is_some()
+            && current.iter().any(|(&user_id, place)| {
+                user_id != self.user_id && place.person.spot.tile == to.tile
+            });
+        let Some(place) = self.place(&mut current) else {
             return Ok(());
         };
         let person = &mut place.person;
@@ -202,16 +225,16 @@ impl Visit<'_> {
         if to == from {
             return Ok(());
         }
+        // Everyone on a seat looks the way it does.
+        if is_taken || seat.is_some_and(|facing| facing != to.facing) {
+            return Err(from);
+        }
 
         let time = match to.tile == from.tile {
             true => TURN_TIME,
             false => map.step_time(from.tile, to.tile).ok_or(from)?,
         };
-        let start = place.ready_at.max(now);
-        if start > now + LEEWAY {
-            return Err(from);
-        }
-        place.ready_at = start + time;
+        place.ready_at = after(place.ready_at, time, now).ok_or(from)?;
 
         person.spot = to;
         self.visits.announce(News::Moved {
@@ -226,6 +249,26 @@ impl Visit<'_> {
         Ok(())
     }
 
+    /// Shows everyone an emote of the user. Too many at once are ignored.
+    pub fn emote(&self, emote: Emote, now: Instant) {
+        let mut current = self.visits.current.lock().unwrap();
+        let Some(place) = self.place(&mut current) else {
+            return;
+        };
+        let Some(ready_at) = after(place.emote_ready_at, EMOTE_GAP, now) else {
+            return;
+        };
+        place.emote_ready_at = ready_at;
+        let username = place.person.username.clone();
+        self.visits.announce(News::Emoted { username, emote });
+    }
+
+    /// The place of the user, unless it belongs to another device by now.
+    fn place<'a>(&self, current: &'a mut HashMap<u64, Place>) -> Option<&'a mut Place> {
+        let place = current.get_mut(&self.user_id);
+        place.filter(|place| Arc::ptr_eq(&place.end, &self.end))
+    }
+
     /// Returns once the account has entered from another device.
     pub async fn ended(&self) {
         self.end.notified().await;
@@ -235,15 +278,20 @@ impl Visit<'_> {
 impl Drop for Visit<'_> {
     fn drop(&mut self) {
         let mut current = self.visits.current.lock().unwrap();
-        // The place can belong to another device by now.
-        if let Some(place) = current.get(&self.user_id)
-            && Arc::ptr_eq(&place.end, &self.end)
+        if self.place(&mut current).is_some()
             && let Some(Place { person, .. }) = current.remove(&self.user_id)
         {
             let username = person.username;
             self.visits.announce(News::Left { username });
         }
     }
+}
+
+/// When something is over that takes `time` and begins as soon as the last one is
+/// over. There is no answer if it comes too early.
+fn after(ready_at: Instant, time: Duration, now: Instant) -> Option<Instant> {
+    let start = ready_at.max(now);
+    (start <= now + LEEWAY).then(|| start + time)
 }
 
 #[cfg(test)]
@@ -450,6 +498,98 @@ mod tests {
         let turns = turns.into_iter().cycle().take(100);
         let count = turns.take_while(|&to| visit.walk(to, now).is_ok()).count();
         assert_eq!(count, 6);
+    }
+
+    /// Walks from the entrance to the tile beside the first chair, and returns the
+    /// time when the user is there.
+    fn walk_to_the_chairs(visit: &Visit) -> Instant {
+        let mut now = Instant::now();
+        for y in 1..=3 {
+            visit.walk(spot(2, y, Facing::Down), now).unwrap();
+            now += map::STEP_TIME;
+        }
+        now
+    }
+
+    #[test]
+    fn people_sit_on_seats_and_stand_up_again() {
+        let visits = visits();
+        let visit = enter(&visits, 1, "one");
+        let now = walk_to_the_chairs(&visit);
+        let (_, mut news) = visits.watch();
+        let beside = spot(2, 3, Facing::Down);
+
+        // Nobody sits the wrong way round.
+        assert_eq!(visit.walk(spot(1, 3, Facing::Left), now), Err(beside));
+        assert!(news.try_recv().is_err());
+
+        let seat = spot(1, 3, Facing::Right);
+        assert_eq!(visit.walk(seat, now), Ok(()));
+        assert_eq!(news.try_recv().unwrap(), moved("one", seat));
+        // Those who come later see it too.
+        assert_eq!(visits.watch().0[0].spot, seat);
+
+        let now = now + map::STEP_TIME;
+        for blocked in [spot(1, 3, Facing::Up), spot(1, 4, Facing::Right)] {
+            assert_eq!(visit.walk(blocked, now), Err(seat));
+        }
+        assert_eq!(visit.walk(beside, now), Ok(()));
+        assert_eq!(news.try_recv().unwrap(), moved("one", beside));
+    }
+
+    #[test]
+    fn a_seat_is_for_one_person() {
+        let visits = visits();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let now = walk_to_the_chairs(&first).max(walk_to_the_chairs(&second));
+        let beside = spot(2, 3, Facing::Down);
+        let seat = spot(1, 3, Facing::Right);
+        assert_eq!(first.walk(seat, now), Ok(()));
+        assert_eq!(second.walk(seat, now), Err(beside));
+        // Whoever has it does not lose it by sitting down again.
+        assert_eq!(first.walk(seat, now), Ok(()));
+
+        // It is free once the first one stands up, or leaves.
+        assert_eq!(first.walk(beside, now), Ok(()));
+        assert_eq!(second.walk(seat, now), Ok(()));
+        assert_eq!(first.walk(seat, now), Err(beside));
+        drop(second);
+        assert_eq!(first.walk(seat, now), Ok(()));
+    }
+
+    #[test]
+    fn everyone_learns_about_emotes() {
+        let visits = visits();
+        let first = enter(&visits, 1, "one");
+        let second = enter(&visits, 1, "one");
+        let (_, mut news) = visits.watch();
+        let now = Instant::now();
+        // The visit on this device is over.
+        first.emote(Emote::Wave, now);
+        assert!(news.try_recv().is_err());
+
+        second.emote(Emote::Dance, now);
+        let username = "one".to_owned();
+        let emote = Emote::Dance;
+        assert_eq!(news.try_recv().unwrap(), News::Emoted { username, emote });
+    }
+
+    #[test]
+    fn nobody_floods_others_with_emotes() {
+        let visits = visits();
+        let visit = enter(&visits, 1, "one");
+        let (_, mut news) = visits.watch();
+        let mut emotes_at_once = |now| {
+            (0..100).for_each(|_| visit.emote(Emote::Clap, now));
+            std::iter::from_fn(|| news.try_recv().ok()).count()
+        };
+        let now = Instant::now();
+        assert_eq!(emotes_at_once(now), 2);
+        assert_eq!(emotes_at_once(now + EMOTE_GAP - MILLISECOND), 0);
+        assert_eq!(emotes_at_once(now + EMOTE_GAP), 1);
+
+        // Nobody has to wait for an emote before they can walk.
+        assert_eq!(steps_at_once(&visit, now), 3);
     }
 
     #[test]

@@ -1,6 +1,10 @@
-import { canStep, directions, findPath, type Facing, type Tile } from './map'
+import { EMOTE_MS, type Emote } from './emotes'
+import { canStep, directions, findPath, seatFacing, type Facing, type Tile } from './map'
 
-/** Where someone is, or will be at the end of the step that they are taking. */
+/**
+ * Where someone is, or will be at the end of the step that they are taking. Whoever is
+ * on a seat is sitting (MAP-7).
+ */
 export interface Spot extends Tile {
   facing: Facing
 }
@@ -9,6 +13,9 @@ export interface Spot extends Tile {
 // anyone who is faster.
 const STEP_MS = 200
 const TURN_MS = 100
+
+/** How long it takes until the next emote can begin. The service has this too. */
+const EMOTE_GAP_MS = 500
 
 /**
  * The most time that counts between two frames. After a longer break, such as in a
@@ -31,6 +38,10 @@ abstract class Walker {
   /** How far the avatar has walked, in tiles. */
   distance = 0
   isWalking = false
+  /** What the avatar plays at the moment. */
+  emote: Emote | undefined
+  /** How long it has been playing that. */
+  emoteMs = 0
   /** The step in progress, or the last one. */
   #from: Tile
   #to: Tile
@@ -48,12 +59,18 @@ abstract class Walker {
   /** Lets time pass. */
   abstract advance(ms: number): void
 
+  /** Whether the avatar has arrived on a seat. */
+  get isSitting() {
+    return !this.isMoving && seatFacing(this.#to) !== undefined
+  }
+
   protected get isBusy() {
     return this.#left > 0
   }
 
-  /** Begins a step, or a turn if the spot is on the same tile. */
+  /** Begins a step, or a turn if the spot is on the same tile. This ends an emote. */
   protected begin(spot: Spot) {
+    this.emote = undefined
     this.facing = spot.facing
     this.#from = this.#to
     this.#to = { x: spot.x, y: spot.y }
@@ -72,7 +89,20 @@ abstract class Walker {
     return ms - used
   }
 
+  /** Plays an emote from the start. */
+  protected play(emote: Emote) {
+    this.emote = emote
+    this.emoteMs = 0
+  }
+
+  /** Goes on with the emote, if there is one. */
+  protected proceedEmote(ms: number) {
+    this.emoteMs += ms
+    if (this.emoteMs >= EMOTE_MS) this.emote = undefined
+  }
+
   protected jump({ x, y, facing }: Spot) {
+    this.emote = undefined
     this.x = x
     this.y = y
     this.facing = facing
@@ -90,6 +120,16 @@ abstract class Walker {
   }
 }
 
+/** What the avatar of the user needs from the rest of the app. */
+export interface Surroundings {
+  /** Tells the service about a step or a turn. */
+  move(to: Spot): void
+  /** Tells the service about an emote. */
+  emote(emote: Emote): void
+  /** Whether someone else sits on a seat. */
+  isTaken(seat: Tile): boolean
+}
+
 /**
  * The avatar of the user. It walks at once and tells the service about it, which
  * puts it back if that was not possible.
@@ -102,12 +142,19 @@ export class Me extends Walker {
   #pressed: Facing | undefined
   /** The way to the spot that the user has clicked. */
   #path: Tile[] = []
-  #send: (spot: Spot) => void
+  /** Whether the user wants to sit down after this step. */
+  #wantsSeat = false
+  /** Where the avatar has sat down from. */
+  #besideSeat: Tile
+  /** What the user wants to play as soon as the avatar stands still or sits. */
+  #nextEmote: Emote | undefined
+  #sinceEmote = EMOTE_GAP_MS
+  #surroundings: Surroundings
 
-  constructor(spot: Spot, send: (spot: Spot) => void) {
+  constructor(spot: Spot, surroundings: Surroundings) {
     super(spot)
-    this.#spot = spot
-    this.#send = send
+    this.#spot = this.#besideSeat = spot
+    this.#surroundings = surroundings
   }
 
   /** The tile that the avatar is on its way to after a click. */
@@ -134,6 +181,16 @@ export class Me extends Walker {
     this.#path = findPath(this.#spot, tile)
   }
 
+  /** Sits down, if there is a free seat beside the avatar (MAP-7). */
+  interact() {
+    this.#wantsSeat = true
+  }
+
+  /** Plays an emote (ANI-2). Whoever keeps walking does not get to it. */
+  react(emote: Emote) {
+    this.#nextEmote = emote
+  }
+
   putBack(spot: Spot) {
     this.#spot = spot
     this.#path = []
@@ -145,16 +202,38 @@ export class Me extends Walker {
     while (left > 0) {
       const next = this.#next()
       if (!next) break
+      // Whoever goes on after this step does not get to the emote.
+      if (this.#held.length || this.#path.length) this.#nextEmote = undefined
       this.#spot = next
-      this.#send(next)
+      this.#surroundings.move(next)
       this.begin(next)
       left = this.proceed(left)
     }
     this.isWalking = this.isMoving
+
+    this.#sinceEmote += ms
+    this.proceedEmote(ms)
+    // There is only time left if there was nowhere to go.
+    if (this.#nextEmote && left > 0 && this.#sinceEmote >= EMOTE_GAP_MS) {
+      this.play(this.#nextEmote)
+      this.#surroundings.emote(this.#nextEmote)
+      this.#nextEmote = undefined
+      this.#sinceEmote = 0
+    }
   }
 
-  /** Where to go now. Keys come first. */
+  /** Where to go now. A seat comes first, and then the keys. */
   #next(): Spot | undefined {
+    const seat = this.#wantsSeat ? this.#seat() : undefined
+    this.#wantsSeat = false
+    if (seat) {
+      this.#besideSeat = this.#spot
+      // Keys that are still down would make the avatar stand up again.
+      this.releaseAll()
+      this.#path = []
+      return seat
+    }
+
     const keys = this.#held.length || !this.#pressed ? this.#held : [this.#pressed]
     this.#pressed = undefined
     const horizontal = keys.findLast((key) => key === 'left' || key === 'right')
@@ -164,7 +243,8 @@ export class Me extends Walker {
       const x = horizontal ? directions[horizontal].x : 0
       const y = vertical ? directions[vertical].y : 0
       // Along a wall, only one of the two keys leads somewhere.
-      return this.#step(x, y) ?? this.#step(x, 0) ?? this.#step(0, y) ?? this.#turn(keys.at(-1)!)
+      const step = this.#step(x, y) ?? this.#step(x, 0) ?? this.#step(0, y)
+      return step ?? this.#standUp() ?? this.#turn(keys.at(-1)!)
     }
 
     const tile = this.#path.shift()
@@ -180,6 +260,25 @@ export class Me extends Walker {
     return { x: this.#spot.x + x, y: this.#spot.y + y, facing: facing || this.#spot.facing }
   }
 
+  /** A free seat beside the avatar. The one that it looks at is the first choice. */
+  #seat(): Spot | undefined {
+    if (seatFacing(this.#spot)) return
+    for (const { x, y } of [directions[this.#spot.facing], ...Object.values(directions)]) {
+      const tile = { x: this.#spot.x + x, y: this.#spot.y + y }
+      const facing = seatFacing(tile)
+      if (facing && !this.#surroundings.isTaken(tile)) return { ...tile, facing }
+    }
+  }
+
+  /**
+   * Goes back to where the avatar has sat down from. At a table, that can be the only
+   * way, and whoever wants to move should not have to find it.
+   */
+  #standUp(): Spot | undefined {
+    if (!seatFacing(this.#spot)) return
+    return this.#step(this.#besideSeat.x - this.#spot.x, this.#besideSeat.y - this.#spot.y)
+  }
+
   /** Looks at what is in the way. */
   #turn(facing: Facing): Spot | undefined {
     return facing === this.#spot.facing ? undefined : { ...this.#spot, facing }
@@ -192,13 +291,25 @@ export class Me extends Walker {
  */
 export class Other extends Walker {
   #last: Spot
-  /** The steps that the avatar still has to take. */
-  #waiting: Spot[] = []
+  /** The steps that the avatar still has to take, and what it plays in between. */
+  #waiting: (Spot | Emote)[] = []
   #stoodFor = PAUSE_MS
 
   constructor(spot: Spot) {
     super(spot)
     this.#last = spot
+  }
+
+  /** Where this person is by now, even if the avatar is still on its way. */
+  get tile(): Tile {
+    return this.#last
+  }
+
+  /** Plays an emote where this person has played it. */
+  react(emote: Emote) {
+    // Nobody saw the last one if it is still waiting.
+    if (typeof this.#waiting.at(-1) === 'string') this.#waiting.pop()
+    this.#waiting.push(emote)
   }
 
   /** Goes to where the service says that this person is. */
@@ -215,11 +326,18 @@ export class Other extends Walker {
   }
 
   advance(ms: number) {
+    this.proceedEmote(ms)
     // Whoever is behind catches up little by little.
     let left = this.proceed(ms * (1 + 0.15 * this.#waiting.length))
     while (left > 0) {
       const next = this.#waiting.shift()
       if (!next) break
+      if (typeof next === 'string') {
+        this.play(next)
+        // After a long break, such as in a hidden tab, it is over already.
+        this.proceedEmote(left)
+        continue
+      }
       this.begin(next)
       left = this.proceed(left)
     }

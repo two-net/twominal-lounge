@@ -1,18 +1,24 @@
 <script lang="ts">
   import { hairColors, outfitColors, skins, type Look } from './appearance'
+  import type { Gesture } from './emotes'
 
   /** An avatar. Whatever is around it has to say who it is. */
-  let { look, view = 'front', stride = 0 }: {
+  let { look, view = 'front', stride = 0, isSitting = false, gesture }: {
     look: Look
     /** From the side, the avatar looks to the right. */
     view?: 'front' | 'back' | 'side'
     /** Which leg is ahead or up while walking. */
     stride?: -1 | 0 | 1
+    /** Whether the avatar sits, on something that is drawn separately. */
+    isSitting?: boolean
+    /** What the arms and the face do instead of hanging down and smiling. */
+    gesture?: Gesture
   } = $props()
 
   const INK = '#2e2636'
   const DENIM = '#5a6a8c'
   const CREAM = '#fbf6ea'
+  const MOUTH = '#a33a50'
 
   let skin = $derived(skins[look.skin].color)
   let hair = $derived(hairColors[look.hair_color].color)
@@ -23,8 +29,10 @@
   let stripe = $derived(look.outfit_color === 'white' ? '#b9c3d6' : CREAM)
   let trousers = $derived(look.outfit === 'suit' || look.outfit === 'overalls' ? outfit : DENIM)
 
+  let step = $derived(gesture?.stride ?? stride)
   /** How far the leg on the left of the picture is up, and then the other one. */
-  let up = $derived([stride === 1 ? 4 : 0, stride === -1 ? 4 : 0] as const)
+  let up = $derived([step === 1 ? 4 : 0, step === -1 ? 4 : 0] as const)
+  let face = $derived(gesture?.face)
 
   /** Legs and arms that swing out do not reach as far down. */
   const lift = (ahead: number) => Math.abs(ahead) / 4
@@ -54,6 +62,56 @@
   {/if}
 {/snippet}
 
+<!-- An arm in any position. The sleeve is the first part of it. -->
+{#snippet bentArm(path: string)}
+  {@render line(path, skin)}
+  <g stroke-dasharray="{hasShortSleeves ? 35 : 76} 200">
+    <path d={path} pathLength="100" stroke={INK} stroke-width="8.5" />
+    <path d={path} pathLength="100" stroke={sleeves} stroke-width="5" />
+  </g>
+{/snippet}
+
+{#snippet bentArms(gesture: Gesture)}
+  <!-- From behind, the arms change sides. -->
+  <g transform={view === 'back' ? 'matrix(-1 0 0 1 64 0)' : undefined}>
+    {@render bentArm(gesture.front[0])}
+    {@render bentArm(gesture.front[1])}
+  </g>
+{/snippet}
+
+<!-- Sitting, seen from the front: the thigh comes towards us. -->
+{#snippet bentLeg()}
+  {@render line('M25.5 70L24 74', look.outfit === 'dress' ? skin : trousers)}
+  <path fill={INK} d="M18 80C18 76 21 75 24 75S28.5 77 28.5 80Z" />
+{/snippet}
+
+{#snippet bentSideLeg(offset: number)}
+  <g transform="translate({offset} 0)">
+    {@render line('M32 68H43V74', look.outfit === 'dress' ? skin : trousers)}
+    <path fill={INK} d="M38.5 79C38.5 75 40 74 43 74S50 76 50 79Z" />
+  </g>
+{/snippet}
+
+<!-- What flies off to the left. -->
+{#snippet marks({ marks, isFurther }: Gesture)}
+  {#if marks === 'laugh'}
+    <path
+      stroke-width="2.2"
+      transform={isFurther ? 'translate(-2 -1.5)' : undefined}
+      d="M9 21L5 18M8 28H3.5"
+    />
+  {:else if marks === 'clap'}
+    <path stroke-width="2.2" d="M9 53L5 50M8.5 59H4M9 65L5 68" />
+  {:else if marks === 'tears'}
+    <path
+      fill="#6fc3e6"
+      stroke-width="1.4"
+      transform={isFurther ? 'translate(-2 8)' : undefined}
+      d="M9 31C13 36 12 39 9 39S5 36 9 31Z"
+    />
+  {/if}
+{/snippet}
+
 <!-- From the side, `ahead` is how far the foot or the hand is in front of the body. -->
 {#snippet sideLeg(ahead: number)}
   {#if look.outfit === 'dress'}
@@ -79,8 +137,18 @@
 
 <!-- From back to front, so that each part can be combined with every other. -->
 <svg viewBox="0 0 64 88" aria-hidden="true">
-  <ellipse cx="32" cy="83" rx="17" ry="4" fill="#000" opacity="0.18" />
-  <g fill="none" stroke={INK} stroke-width="2" stroke-linejoin="round" stroke-linecap="round">
+  <!-- The seat has a shadow of its own, and the map draws the one of an emote. -->
+  {#if !isSitting && !gesture}
+    <ellipse cx="32" cy="83" rx="17" ry="4" fill="#000" opacity="0.18" />
+  {/if}
+  <g
+    fill="none"
+    stroke={INK}
+    stroke-width="2"
+    stroke-linejoin="round"
+    stroke-linecap="round"
+    transform={isSitting ? 'translate(0 5)' : undefined}
+  >
     {#if view === 'side'}
       <g fill={hair}>
         {#if look.hair === 'ponytail'}
@@ -90,9 +158,18 @@
         {/if}
       </g>
 
-      {@render sideArm(9 * stride)}
-      {@render sideLeg(-9 * stride)}
-      {@render sideLeg(9 * stride)}
+      {#if gesture}
+        {@render bentArm(gesture.side[0])}
+      {:else}
+        {@render sideArm(9 * stride)}
+      {/if}
+      {#if isSitting}
+        {@render bentSideLeg(2)}
+        {@render bentSideLeg(0)}
+      {:else}
+        {@render sideLeg(-9 * step)}
+        {@render sideLeg(9 * step)}
+      {/if}
 
       {#if look.outfit === 'dress'}
         <path fill={outfit} d="M25 48H39L40 58L44 69C38 72 26 72 20 69L24 58Z" />
@@ -114,16 +191,32 @@
         <path stroke={INK} stroke-width="4.5" d="M36.5 56L33 49" />
         <path stroke={outfit} stroke-width="2.5" d="M36.5 57L33 49" />
       {/if}
-      {@render sideArm(-9 * stride)}
+      {#if !gesture}
+        {@render sideArm(-9 * stride)}
+      {:else if gesture.over !== 'head'}
+        {@render bentArm(gesture.side[1])}
+      {/if}
 
       <g fill={skin}>
         <path d="M32 15.5C42 15.5 49 22 49 31C51 33 52 35.5 49 36.5C48 44 41 48.5 32 48.5S15 42 15 32S22 15.5 32 15.5Z" />
         <path d="M31 31C27 29 24.5 32 26 35.5C27 38.5 30.5 38.5 31.5 36" />
       </g>
-      <ellipse cx="42.5" cy="33.5" rx="2" ry="2.9" fill={INK} stroke="none" />
-      <circle cx="43.2" cy="32.5" r="0.8" fill="#fff" stroke="none" />
+      {#if face === 'laugh'}
+        <path d="M39.5 34.5Q42.5 30.5 45.5 34.5" />
+      {:else if face === 'cry'}
+        <path d="M39.5 33.5Q42.5 36.5 45.5 33.5" />
+      {:else}
+        <ellipse cx="42.5" cy="33.5" rx="2" ry="2.9" fill={INK} stroke="none" />
+        <circle cx="43.2" cy="32.5" r="0.8" fill="#fff" stroke="none" />
+      {/if}
       <ellipse cx="39.5" cy="39.5" rx="2.6" ry="1.6" fill="#e8536b" stroke="none" opacity="0.35" />
-      <path stroke-width="1.6" d="M43.5 41.5C44.5 42.4 45.8 42.4 47 41.6" />
+      {#if face === 'cry'}
+        <path stroke-width="1.6" d="M42.5 43C43.5 41.6 45.2 41.4 46.5 42" />
+      {:else if face}
+        <path fill={MOUTH} stroke-width="1.4" d="M41.5 40.5L47.3 39.5C47.5 44.5 42.5 46 41.5 40.5Z" />
+      {:else}
+        <path stroke-width="1.6" d="M43.5 41.5C44.5 42.4 45.8 42.4 47 41.6" />
+      {/if}
 
       <g fill={hair}>
         {#if look.hair === 'short'}
@@ -142,6 +235,9 @@
           <path d="M49 27C44 21 36 21 30 26C27 30 25 36 21 40C14 36 12 29 14 23C17 14 25 11 33 11C42 11 48 17 49 27Z" />
         {/if}
       </g>
+      {#if gesture?.over === 'head'}
+        {@render bentArm(gesture.side[1])}
+      {/if}
     {:else}
       {#if view === 'front'}
         <g fill={hair}>
@@ -157,10 +253,16 @@
         </g>
       {/if}
 
-      {@render leg(up[0])}
-      <g transform="matrix(-1 0 0 1 64 0)">{@render leg(up[1])}</g>
-      {@render arm(up[1])}
-      <g transform="matrix(-1 0 0 1 64 0)">{@render arm(up[0])}</g>
+      {#if !isSitting}
+        {@render leg(up[0])}
+        <g transform="matrix(-1 0 0 1 64 0)">{@render leg(up[1])}</g>
+      {/if}
+      {#if !gesture}
+        {@render arm(up[1])}
+        <g transform="matrix(-1 0 0 1 64 0)">{@render arm(up[0])}</g>
+      {:else if view === 'back' || !gesture.over}
+        {@render bentArms(gesture)}
+      {/if}
 
       {#if look.outfit === 'dress'}
         <path fill={outfit} d="M22 48H42L43 58L47 69C41 72 23 72 17 69L21 58Z" />
@@ -199,6 +301,14 @@
         <path stroke={INK} stroke-width="4.5" d="M27 56L24.5 49M37 56L39.5 49" />
         <path stroke={outfit} stroke-width="2.5" d="M27 57L24.5 49M37 57L39.5 49" />
       {/if}
+      <!-- From behind, the legs are hidden by the back of the seat. -->
+      {#if isSitting && view === 'front'}
+        {@render bentLeg()}
+        <g transform="matrix(-1 0 0 1 64 0)">{@render bentLeg()}</g>
+      {/if}
+      {#if gesture?.over === 'body' && view === 'front'}
+        {@render bentArms(gesture)}
+      {/if}
 
       <g fill={skin}>
         <circle cx="15" cy="34" r="3.5" />
@@ -206,19 +316,31 @@
         <ellipse cx="32" cy="32" rx="17.5" ry="16.5" />
       </g>
       {#if view === 'front'}
-        <g fill={INK} stroke="none">
-          <ellipse cx="25.5" cy="35" rx="2.1" ry="2.9" />
-          <ellipse cx="38.5" cy="35" rx="2.1" ry="2.9" />
-        </g>
-        <g fill="#fff" stroke="none">
-          <circle cx="26.2" cy="34" r="0.8" />
-          <circle cx="39.2" cy="34" r="0.8" />
-        </g>
+        {#if face === 'laugh'}
+          <path d="M22.5 36Q25.5 32 28.5 36M35.5 36Q38.5 32 41.5 36" />
+        {:else if face === 'cry'}
+          <path d="M22.5 34.5Q25.5 37.5 28.5 34.5M35.5 34.5Q38.5 37.5 41.5 34.5" />
+        {:else}
+          <g fill={INK} stroke="none">
+            <ellipse cx="25.5" cy="35" rx="2.1" ry="2.9" />
+            <ellipse cx="38.5" cy="35" rx="2.1" ry="2.9" />
+          </g>
+          <g fill="#fff" stroke="none">
+            <circle cx="26.2" cy="34" r="0.8" />
+            <circle cx="39.2" cy="34" r="0.8" />
+          </g>
+        {/if}
         <g fill="#e8536b" stroke="none" opacity="0.35">
           <ellipse cx="21.5" cy="40" rx="2.6" ry="1.6" />
           <ellipse cx="42.5" cy="40" rx="2.6" ry="1.6" />
         </g>
-        <path stroke-width="1.6" d="M29.5 41C31 42.6 33 42.6 34.5 41" />
+        {#if face === 'cry'}
+          <path stroke-width="1.6" d="M29 43.5C30.5 41.5 33.5 41.5 35 43.5" />
+        {:else if face}
+          <path fill={MOUTH} stroke-width="1.4" d="M27.5 40H36.5C36.5 45.5 27.5 45.5 27.5 40Z" />
+        {:else}
+          <path stroke-width="1.6" d="M29.5 41C31 42.6 33 42.6 34.5 41" />
+        {/if}
 
         <g fill={hair}>
           {#if look.hair === 'short'}
@@ -237,6 +359,9 @@
             <path d="M14 33C12 17 21 11 32 11S52 17 50 33C48 26 42 21 32 21S16 26 14 33Z" />
           {/if}
         </g>
+        {#if gesture?.over === 'head'}
+          {@render bentArms(gesture)}
+        {/if}
       {:else}
         <g fill={hair}>
           {#if look.hair === 'spiky'}
@@ -257,6 +382,10 @@
           {/if}
         </g>
       {/if}
+    {/if}
+    {#if gesture}
+      {@render marks(gesture)}
+      <g transform="matrix(-1 0 0 1 64 0)">{@render marks(gesture)}</g>
     {/if}
   </g>
 </svg>

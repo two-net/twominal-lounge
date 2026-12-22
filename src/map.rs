@@ -23,6 +23,16 @@ pub struct Tile {
     pub y: i32,
 }
 
+/// Which way someone looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Facing {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AreaKind {
@@ -54,7 +64,8 @@ impl Area {
 pub struct Map {
     /// One character for each tile. `.` is floor, and `E` is the entrance, which is
     /// floor too. Everything else is a wall or furniture and blocks the way
-    /// (MAP-3). `web/src/furniture.ts` says what each character looks like.
+    /// (MAP-3), but [`Map::seat`] says where people can sit.
+    /// `web/src/furniture.ts` says what each character looks like.
     rows: Vec<String>,
     areas: Vec<Area>,
 }
@@ -81,22 +92,37 @@ impl Map {
         matches!(self.character(tile), Some(b'.' | b'E'))
     }
 
+    /// Which way people look who sit on a tile, if it is a chair or a part of a
+    /// sofa (MAP-7). Whoever is on such a tile is sitting.
+    pub fn seat(&self, tile: Tile) -> Option<Facing> {
+        match self.character(tile)? {
+            b'^' | b'u' => Some(Facing::Up),
+            b'v' | b'd' => Some(Facing::Down),
+            b'<' | b'l' => Some(Facing::Left),
+            b'>' | b'r' => Some(Facing::Right),
+            _ => None,
+        }
+    }
+
     pub fn area(&self, tile: Tile) -> AreaKind {
         let area = self.areas.iter().find(|area| area.contains(tile));
         area.map_or(AreaKind::LoungeFloor, |area| area.kind)
     }
 
-    /// How long it takes to walk from a free tile to one next to it. There is no
-    /// answer if the way is blocked, or if the tiles are not next to each other.
+    /// How long it takes to get from a free tile or a seat to a tile next to it.
+    /// There is no answer if the way is blocked, or if the tiles are not next to
+    /// each other.
     pub fn step_time(&self, from: Tile, to: Tile) -> Option<Duration> {
+        // People sit down from the floor, and do not climb from seat to seat.
+        let sits_down = self.seat(to).is_some() && self.is_free(from);
         // First, because the numbers can be too big to calculate with otherwise.
-        if !self.is_free(to) {
+        if !self.is_free(to) && !sits_down {
             return None;
         }
         match ((to.x - from.x).abs(), (to.y - from.y).abs()) {
             (1, 0) | (0, 1) => Some(STEP_TIME),
             // Nobody squeezes through between two corners, or cuts one.
-            (1, 1) => {
+            (1, 1) if !sits_down => {
                 let sides = [Tile { x: to.x, ..from }, Tile { y: to.y, ..from }];
                 let is_open = sides.into_iter().all(|side| self.is_free(side));
                 is_open.then_some(DIAGONAL_STEP_TIME)
@@ -133,19 +159,20 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// A room on the right with a doorway at (3, 1), a table at (1, 2) and the
-    /// entrance at (1, 1).
+    /// A room on the right with a doorway at (3, 1), a table at (1, 2), the
+    /// entrance at (1, 1), and two chairs at (1, 3) and (1, 4) that look right.
     pub fn small() -> Map {
         let map = json!({
             "rows": [
                 "#######",
                 "#E....#",
                 "#T.#..#",
-                "#..#..#",
+                "#>.#..#",
+                "#>.#..#",
                 "#######",
             ],
             "areas": [
-                { "kind": "meeting_room", "x": 4, "y": 1, "width": 2, "height": 3 },
+                { "kind": "meeting_room", "x": 4, "y": 1, "width": 2, "height": 4 },
             ],
         });
         Map::parse(&map.to_string())
@@ -200,8 +227,13 @@ pub(crate) mod tests {
             assert_eq!(map.area(tile), AreaKind::LoungeFloor);
         }
 
-        let free = map.tiles().filter(|&tile| map.is_free(tile)).count();
-        assert_eq!(reachable(&map, entrance[0]).len(), free);
+        let reached = reachable(&map, entrance[0]);
+        for tile in map.tiles() {
+            // Nobody can walk on from one seat to another, but every seat has a free
+            // tile beside it.
+            let can_be_there = map.is_free(tile) || map.seat(tile).is_some();
+            assert_eq!(reached.contains(&tile), can_be_there, "{tile:?}");
+        }
     }
 
     #[test]
@@ -239,6 +271,31 @@ pub(crate) mod tests {
         ] {
             assert_eq!(map.step_time(from, to), expected, "{from:?} to {to:?}");
         }
+    }
+
+    #[test]
+    fn people_sit_down_from_a_free_tile_beside_a_seat() {
+        let map = small();
+        for (from, to, expected) in [
+            (tile(2, 3), tile(1, 3), Some(STEP_TIME)),
+            (tile(1, 3), tile(2, 3), Some(STEP_TIME)),
+            // Around the corner of the other chair
+            (tile(1, 4), tile(2, 3), None),
+            // Diagonally, and from too far away
+            (tile(2, 2), tile(1, 3), None),
+            (tile(2, 1), tile(1, 3), None),
+            (tile(4, 3), tile(1, 3), None),
+            // From one seat to the next
+            (tile(1, 3), tile(1, 4), None),
+            // A table is no seat.
+            (tile(1, 3), tile(1, 2), None),
+        ] {
+            assert_eq!(map.step_time(from, to), expected, "{from:?} to {to:?}");
+        }
+        assert_eq!(map.seat(tile(1, 3)), Some(Facing::Right));
+        assert_eq!(map.seat(tile(2, 3)), None);
+        assert_eq!(map.seat(tile(1, 2)), None);
+        assert_eq!(map.seat(tile(-1, 3)), None);
     }
 
     #[test]

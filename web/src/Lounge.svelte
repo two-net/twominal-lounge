@@ -1,6 +1,7 @@
 <script lang="ts">
   import ChangeAppearance from './ChangeAppearance.svelte'
   import DeleteAccount from './DeleteAccount.svelte'
+  import { emotes, type Emote } from './emotes'
   import { margin } from './furniture'
   import { live, type Person } from './live.svelte'
   import { character, height, isFree, map, width, type Facing } from './map'
@@ -24,6 +25,11 @@
     KeyA: 'left',
     KeyD: 'right',
   }
+  const emoteKeys: Record<string, Emote> = Object.fromEntries(
+    emotes.map((emote, index) => [`Digit${index + 1}`, emote]),
+  )
+
+  const emoteHint = emotes.map((emote, index) => `${index + 1} ${emote}`).join(', ')
 
   const floors = {
     lounge_floor: ['#ecdcc3', '#e6d4b8'],
@@ -65,9 +71,14 @@
     // reported as up.
     if (event.ctrlKey || event.metaKey || event.altKey) return live.walker?.releaseAll()
     const direction = keys[event.code]
-    if (!direction) return
+    const emote = emoteKeys[event.code]
+    const isInteract = event.code === 'KeyE'
+    if (!direction && !emote && !isInteract) return
     event.preventDefault()
-    if (!event.repeat) live.walker?.press(direction)
+    if (event.repeat) return
+    if (direction) live.walker?.press(direction)
+    if (emote) live.walker?.react(emote)
+    if (isInteract) live.walker?.interact()
   }
 
   function release(event: KeyboardEvent) {
@@ -158,11 +169,17 @@
       }
       for (; next < visible.length && visible[next]!.walker.y < y + 0.5; next++) {
         const { person, walker } = visible[next]!
-        const stride = walker.isWalking ? gait[Math.floor(walker.distance * 2.5) % gait.length]! : 0
+        const { facing, isSitting, emote, emoteMs } = walker
+        const isWalking = walker.isWalking && !isSitting
+        const stride = isWalking ? gait[Math.floor(walker.distance * 2.5) % gait.length]! : 0
         // Everyone breathes at a moment of their own.
-        const breath = walker.isWalking ? 1 : 1 + 0.015 * Math.sin(now / 450 + phase(person.username))
+        const breath = isWalking ? 1 : 1 + 0.015 * Math.sin(now / 450 + phase(person.username))
         const [avatarX, avatarY] = place(walker.x + 0.5, walker.y + 0.8)
-        sprites.drawAvatar(context, person.look, walker.facing, stride, avatarX, avatarY, breath)
+        const action = { facing, stride, isSitting, emote, emoteMs }
+        sprites.drawAvatar(context, person.look, action, avatarX, avatarY, breath)
+        if (!isSitting) continue
+        const front = sprites.furniture(walker.x, walker.y, true)
+        context.drawImage(front, ...place(walker.x - margin.side, walker.y - margin.top))
       }
     }
 
@@ -230,7 +247,7 @@
     class="map"
     tabindex="0"
     role="application"
-    aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D."
+    aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D. Press E beside a chair or sofa to sit. Emotes: {emoteHint}."
     onkeydown={press}
     onkeyup={release}
     onblur={() => live.walker?.releaseAll()}
@@ -245,7 +262,11 @@
 
   <div class="panel">
     <p role="status">Signed in as {live.username}</p>
-    <p>Walk with the arrow keys or W, A, S and D, or click a spot on the map.</p>
+    <p>
+      Walk with the arrow keys or W, A, S and D, or click a spot on the map. Press E beside a chair
+      or sofa to sit.
+    </p>
+    <p>Emotes: {emoteHint}</p>
     <div class="buttons">
       <button onclick={() => (doing = 'change_avatar')}>Change avatar</button>
       <button onclick={() => (doing = 'change_pet')}>Change pet</button>

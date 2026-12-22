@@ -19,6 +19,10 @@ fn moved(username: &str, x: i64, y: i64, facing: &str) -> Value {
     json!({ "type": "moved", "username": username, "x": x, "y": y, "facing": facing })
 }
 
+fn emoted(username: &str, emote: &str) -> Value {
+    json!({ "type": "emoted", "username": username, "emote": emote })
+}
+
 fn put_back(x: i64, y: i64, facing: &str) -> Value {
     json!({ "type": "put_back", "x": x, "y": y, "facing": facing })
 }
@@ -152,6 +156,57 @@ async fn a_changed_app_cannot_walk_faster_than_others() {
             }
             assert!(message["y"].as_i64().unwrap() >= y, "{message}");
         }
+    }
+}
+
+#[tokio::test]
+async fn everyone_sees_someone_sit_down() {
+    let service = Service::start("sit", "").await;
+    let (mut connection, mut x, mut y, mut on_other) = two_people(&service).await;
+    // The nearest sofa has its back to the entrance, and goes from 26 to 29. On the
+    // way there, bookcases leave a gap from 25 to 30.
+    while y > 23 {
+        x += i64::from(x < 26) - i64::from(x > 29);
+        y -= 1;
+        walk(&mut connection, x, y, "up", 0).await;
+        for connection in [&mut connection, &mut on_other] {
+            let message = next_of_any_kind(connection).await;
+            assert_eq!(message, moved("someone", x, y, "up"));
+        }
+        sleep(STEP).await;
+    }
+    walk(&mut connection, x, 22, "up", 0).await;
+    for connection in [&mut connection, &mut on_other] {
+        let message = next_of_any_kind(connection).await;
+        assert_eq!(message, moved("someone", x, 22, "up"));
+    }
+
+    // Those who come later see it too.
+    let late = service.new_user("late").await;
+    let (mut on_late, _) = service.connect(&late).await;
+    let welcome = next_of_any_kind(&mut on_late).await;
+    let people = welcome["people"].as_array().unwrap();
+    let is_there = people.iter().any(|person| {
+        person["username"] == "someone" && (&person["x"], &person["y"]) == (&json!(x), &json!(22))
+    });
+    assert!(is_there, "{welcome}");
+}
+
+#[tokio::test]
+async fn everyone_sees_the_emotes() {
+    let service = Service::start("emotes", "").await;
+    let (mut connection, _, _, mut on_other) = two_people(&service).await;
+    // The service does not pass on what it does not know.
+    for emote in [json!("fly"), json!(null)] {
+        send(&mut connection, &json!({ "type": "emote", "emote": emote })).await;
+    }
+    for emote in ["wave", "clap", "laugh", "dance", "cheer", "cry"] {
+        send(&mut connection, &json!({ "type": "emote", "emote": emote })).await;
+        for connection in [&mut connection, &mut on_other] {
+            let message = next_of_any_kind(connection).await;
+            assert_eq!(message, emoted("someone", emote));
+        }
+        sleep(Duration::from_millis(500)).await;
     }
 }
 

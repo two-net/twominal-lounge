@@ -1,6 +1,7 @@
 import { flushSync, mount, unmount } from 'svelte'
 import type { Look } from './appearance'
 import AvatarPicture from './AvatarPicture.svelte'
+import { animate, gestures, type Emote, type Gesture } from './emotes'
 import { drawFurniture, margin } from './furniture'
 import type { PersonStatus } from './live.svelte'
 import { character, type Facing } from './map'
@@ -14,11 +15,39 @@ const AVATAR_FEET = 83
 const AVATAR_TILES = 1.25
 
 const views = ['front', 'back', 'side'] as const
+type View = (typeof views)[number]
 const strides = [0, 1, -1] as const
 export type Stride = (typeof strides)[number]
 
+/** One picture of an avatar. */
+interface Pose {
+  view: View
+  stride?: Stride
+  isSitting?: boolean
+  gesture?: Gesture
+}
+
+/** What an avatar does. */
+export interface Action {
+  facing: Facing
+  stride: Stride
+  isSitting: boolean
+  emote: Emote | undefined
+  /** How long it has been playing the emote. */
+  emoteMs: number
+}
+
+/** The poses that every avatar needs all the time. The last column is for sitting. */
+const usualPoses: Pose[][] = views.map((view) => [
+  ...strides.map((stride) => ({ view, stride })),
+  { view, isSitting: true },
+])
+
 /** More than there are people in the lounge, so that nobody on the screen is drawn twice. */
 const MOST_PICTURES = 400
+
+/** Emotes take more memory, and nobody plays more than one at a time. */
+const MOST_EMOTES = 200
 
 const FONT = 'system-ui, sans-serif'
 
@@ -36,27 +65,33 @@ export class Sprites {
   readonly tile: number
   #furniture = new Map<string, HTMLCanvasElement>()
   #labels = new Map<string, HTMLCanvasElement>()
-  /** Every view and pose of a look, or nothing while they are still being drawn. */
-  #avatars = new Map<string, { sheet?: HTMLCanvasElement }>()
+  /** The usual poses of a look. */
+  #avatars = new Map<string, Sheet>()
+  /** The gestures of a look for one emote, seen from one side. */
+  #emotes = new Map<string, Sheet>()
 
   constructor(tile: number) {
     this.tile = tile
   }
 
-  /** What stands on a tile of the map. */
-  furniture(x: number, y: number): HTMLCanvasElement {
+  /**
+   * What stands on a tile of the map, or only the part that is in front of the person
+   * on it.
+   */
+  furniture(x: number, y: number, isFront = false): HTMLCanvasElement {
     // Pieces look different depending on where they go on.
     const around = [character(x, y - 1), character(x, y + 1), character(x - 1, y), character(x + 1, y)]
     const kind = character(x, y)
     const variety = kind === 'b' ? x % 7 : ''
-    const key = kind + around.map((other) => Number(other === kind)).join('') + variety
+    const same = around.map((other) => Number(other === kind)).join('')
+    const key = [kind, same, variety, isFront].join()
     return remember(this.#furniture, key, () => {
       const width = 1 + 2 * margin.side
       const height = margin.top + 1 + margin.bottom
       const [canvas, context] = picture(width * this.tile, height * this.tile)
       context.scale(this.tile, this.tile)
       context.translate(margin.side, margin.top)
-      drawFurniture(context, x, y)
+      drawFurniture(context, x, y, isFront)
       return canvas
     })
   }
@@ -64,62 +99,83 @@ export class Sprites {
   /**
    * Draws an avatar whose feet are at `x`, `y`. `breath` stretches it a little. The
    * first time that a look appears, it takes a moment until there is something to
-   * see.
+   * see. The first time that it plays an emote, it stays still for that moment.
    */
   drawAvatar(
     context: CanvasRenderingContext2D,
     look: Look,
-    facing: Facing,
-    stride: Stride,
+    { facing, stride, isSitting, emote, emoteMs }: Action,
     x: number,
     y: number,
     breath: number,
   ) {
+    const view = facing === 'up' ? 'back' : facing === 'down' ? 'front' : 'side'
     const key = [look.skin, look.hair, look.hair_color, look.outfit, look.outfit_color].join()
-    const { sheet } = remember(this.#avatars, key, () => {
-      const avatar: { sheet?: HTMLCanvasElement } = {}
-      this.#drawSheet(look).then((sheet) => (avatar.sheet = sheet))
-      return avatar
-    })
+    let { sheet } = remember(this.#avatars, key, () => this.#drawSheet(look, usualPoses))
+    let row = views.indexOf(view)
+    let column = isSitting ? strides.length : strides.indexOf(stride)
+    let [hop, lean, stretch] = [0, 0, breath]
+
+    if (emote) {
+      const emoteKey = [key, emote, view, isSitting].join()
+      const drawEmote = () => {
+        const poses = gestures(emote).map((gesture): Pose => ({ view, isSitting, gesture }))
+        return this.#drawSheet(look, [poses])
+      }
+      const drawn = remember(this.#emotes, emoteKey, drawEmote, MOST_EMOTES)
+      if (drawn.sheet) {
+        const now = animate(emote, emoteMs)
+        ;[sheet, row, column] = [drawn.sheet, 0, now.gesture]
+        ;[hop, lean, stretch] = [now.hop * this.tile, now.lean, now.stretch]
+        // Nobody jumps off a chair.
+        if (isSitting) hop /= 3
+        else drawShadow(context, x, y, this.#avatarScale)
+      }
+    }
     if (!sheet) return
 
-    const view = facing === 'up' ? 'back' : facing === 'down' ? 'front' : 'side'
-    const width = sheet.width / strides.length
-    const height = sheet.height / views.length
-    const drawnHeight = height * breath
+    const width = Math.round(this.#avatarScale * AVATAR_WIDTH)
+    const height = Math.round(this.#avatarScale * AVATAR_HEIGHT)
+    const drawnHeight = height * stretch
     context.save()
-    context.translate(x, y - drawnHeight * (AVATAR_FEET / AVATAR_HEIGHT))
+    context.translate(x, y - hop)
+    context.rotate(lean)
     if (facing === 'left') context.scale(-1, 1)
     context.drawImage(
       sheet,
-      strides.indexOf(stride) * width,
-      views.indexOf(view) * height,
+      column * width,
+      row * height,
       width,
       height,
       -width / 2,
-      0,
+      -drawnHeight * (AVATAR_FEET / AVATAR_HEIGHT),
       width,
       drawnHeight,
     )
     context.restore()
   }
 
-  /** Turns the pictures that the rest of the app uses into one bitmap. */
-  async #drawSheet(look: Look) {
-    const scale = (this.tile * AVATAR_TILES) / AVATAR_WIDTH
-    const width = Math.round(scale * AVATAR_WIDTH) * strides.length
-    const height = Math.round(scale * AVATAR_HEIGHT) * views.length
+  /** The pixels for each unit of `AvatarPicture`. */
+  get #avatarScale() {
+    return (this.tile * AVATAR_TILES) / AVATAR_WIDTH
+  }
+
+  /** Begins to turn the pictures that the rest of the app uses into one bitmap. */
+  #drawSheet(look: Look, poses: Pose[][]): Sheet {
+    const columns = poses[0]!.length
+    const width = Math.round(this.#avatarScale * AVATAR_WIDTH) * columns
+    const height = Math.round(this.#avatarScale * AVATAR_HEIGHT) * poses.length
     const all = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
     // Firefox draws nothing without a size.
     setAttributes(all, { width, height })
     all.setAttribute(
       'viewBox',
-      `0 0 ${AVATAR_WIDTH * strides.length} ${AVATAR_HEIGHT * views.length}`,
+      `0 0 ${AVATAR_WIDTH * columns} ${AVATAR_HEIGHT * poses.length}`,
     )
-    for (const [row, view] of views.entries()) {
-      for (const [column, stride] of strides.entries()) {
+    for (const [row, inRow] of poses.entries()) {
+      for (const [column, pose] of inRow.entries()) {
         const target = document.createElement('div')
-        const component = mount(AvatarPicture, { target, props: { look, view, stride } })
+        const component = mount(AvatarPicture, { target, props: { look, ...pose } })
         flushSync()
         const svg = target.querySelector('svg')!.cloneNode(true) as SVGElement
         unmount(component)
@@ -135,10 +191,13 @@ export class Sprites {
 
     const image = new Image()
     image.src = `data:image/svg+xml,${encodeURIComponent(new XMLSerializer().serializeToString(all))}`
-    await image.decode()
-    const [canvas, context] = picture(width, height)
-    context.drawImage(image, 0, 0, width, height)
-    return canvas
+    const drawn: Sheet = {}
+    image.decode().then(() => {
+      const [canvas, context] = picture(width, height)
+      context.drawImage(image, 0, 0, width, height)
+      drawn.sheet = canvas
+    })
+    return drawn
   }
 
   /** What shows above an avatar (MAP-5). */
@@ -174,6 +233,19 @@ export class Sprites {
       return canvas
     })
   }
+}
+
+/** Many pictures of an avatar in one, or nothing while they are still being drawn. */
+interface Sheet {
+  sheet?: HTMLCanvasElement
+}
+
+/** Stays on the floor while the avatar jumps. `AvatarPicture` has the same one. */
+function drawShadow(context: CanvasRenderingContext2D, x: number, y: number, scale: number) {
+  context.fillStyle = 'rgb(0 0 0 / 0.18)'
+  context.beginPath()
+  context.ellipse(x, y, 17 * scale, 4 * scale, 0, 0, 2 * Math.PI)
+  context.fill()
 }
 
 /** The icons have different shapes too, because color is never the only signal. */
@@ -216,11 +288,12 @@ function remember<Value extends object>(
   all: Map<string, Value>,
   key: string,
   make: () => Value,
+  most = MOST_PICTURES,
 ): Value {
   const value = all.get(key) ?? make()
   // The latest one is always at the end.
   all.delete(key)
   all.set(key, value)
-  if (all.size > MOST_PICTURES) all.delete(all.keys().next().value!)
+  if (all.size > most) all.delete(all.keys().next().value!)
   return value
 }

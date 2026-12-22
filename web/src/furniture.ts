@@ -18,8 +18,16 @@ export const margin = { top: 1, side: 0.25, bottom: 0.1 }
  * - `v`, `^`, `<` and `>` are chairs, and point to where the person on them looks.
  * - `d`, `u`, `l` and `r` are sofas that look down, up, left and right.
  * - `f` is the fountain, and `p` is a plant.
+ *
+ * With `isFront`, this only draws the part of a chair or a sofa that is in front of
+ * the person on it.
  */
-export function drawFurniture(context: CanvasRenderingContext2D, x: number, y: number) {
+export function drawFurniture(
+  context: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  isFront = false,
+) {
   const kind = character(x, y)
   /** Whether the same piece goes on at a side. */
   const same: Sides = {
@@ -52,12 +60,12 @@ export function drawFurniture(context: CanvasRenderingContext2D, x: number, y: n
     case '^':
     case '<':
     case '>':
-      return chair(context, kind)
+      return chair(context, kind, isFront)
     case 'd':
     case 'u':
     case 'l':
     case 'r':
-      return sofa(context, kind, same)
+      return sofa(context, kind, same, isFront)
   }
 }
 
@@ -201,29 +209,42 @@ function outlined(
   context.stroke()
 }
 
-function chair(context: CanvasRenderingContext2D, facing: 'v' | '^' | '<' | '>') {
+function chair(
+  context: CanvasRenderingContext2D,
+  facing: 'v' | '^' | '<' | '>',
+  isFront: boolean,
+) {
   const [seat, back] = ['#6f9fd8', '#4a78b5']
-  shadow(context, 0.88, 0.32)
-  if (facing === 'v') outlined(context, back, [0.2, 0, 0.6, 0.55], 0.12)
-  context.beginPath()
-  line(context, 0.27, 0.7, 0.27, 0.9)
-  line(context, 0.73, 0.7, 0.73, 0.9)
-  context.stroke()
-  outlined(context, seat, [0.2, 0.38, 0.6, 0.4], 0.1)
+  if (!isFront) {
+    shadow(context, 0.88, 0.32)
+    if (facing === 'v') outlined(context, back, [0.2, 0, 0.6, 0.55], 0.12)
+    context.beginPath()
+    line(context, 0.27, 0.7, 0.27, 0.9)
+    line(context, 0.73, 0.7, 0.73, 0.9)
+    context.stroke()
+    outlined(context, seat, [0.2, 0.38, 0.6, 0.4], 0.1)
+  }
   if (facing === '^') outlined(context, back, [0.2, 0.3, 0.6, 0.55], 0.12)
+  if (isFront) return
   if (facing === '>') outlined(context, back, [0.15, 0.05, 0.17, 0.72], 0.08)
   if (facing === '<') outlined(context, back, [0.68, 0.05, 0.17, 0.72], 0.08)
 }
 
-function sofa(context: CanvasRenderingContext2D, facing: 'd' | 'u' | 'l' | 'r', same: Sides) {
+function sofa(
+  context: CanvasRenderingContext2D,
+  facing: 'd' | 'u' | 'l' | 'r',
+  same: Sides,
+  isFront: boolean,
+) {
   const [seat, back] = ['#ef9a7f', '#d9705a']
   const isSideways = facing === 'l' || facing === 'r'
   // The arms are at both ends of the whole sofa.
   if (isSideways) {
     const start = same.up ? -0.25 : 0
     const side = facing === 'r' ? 0.02 : 0.68
-    outlined(context, seat, [0.06, start, 0.88, 0.9 - start], 0.08)
+    if (!isFront) outlined(context, seat, [0.06, start, 0.88, 0.9 - start], 0.08)
     if (!same.down) outlined(context, back, [0.06, 0.62, 0.88, 0.32], 0.1)
+    if (isFront) return
     outlined(context, back, [side, start - 0.2, 0.3, (same.down ? 1 : 0.94) - start + 0.2], 0.1)
     return
   }
@@ -240,8 +261,10 @@ function sofa(context: CanvasRenderingContext2D, facing: 'd' | 'u' | 'l' | 'r', 
     right - left,
     height,
   ]
-  if (facing === 'd') outlined(context, back, box(-0.05, 0.6), round(0.14))
-  outlined(context, seat, box(0.35, 0.55), round(0.08))
+  if (!isFront) {
+    if (facing === 'd') outlined(context, back, box(-0.05, 0.6), round(0.14))
+    outlined(context, seat, box(0.35, 0.55), round(0.08))
+  }
   if (!same.left) outlined(context, back, [0.02, 0.2, 0.2, 0.72], 0.09)
   if (!same.right) outlined(context, back, [0.78, 0.2, 0.2, 0.72], 0.09)
   if (facing === 'u') outlined(context, back, box(0.25, 0.67), round(0.14))

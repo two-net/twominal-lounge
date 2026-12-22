@@ -36,10 +36,35 @@ export function isFree(x: number, y: number): boolean {
   return ['.', 'E'].includes(character(x, y))
 }
 
-/** Whether an avatar can walk from a free tile to one next to it. */
+/** The tiles that people can sit on, and which way they look there. */
+const seats: Record<string, Facing> = {
+  '^': 'up',
+  v: 'down',
+  '<': 'left',
+  '>': 'right',
+  u: 'up',
+  d: 'down',
+  l: 'left',
+  r: 'right',
+}
+
+/**
+ * Which way people look who sit on a tile, if it is a chair or a part of a sofa
+ * (MAP-7). Whoever is on such a tile is sitting.
+ */
+export function seatFacing({ x, y }: Tile): Facing | undefined {
+  return seats[character(x, y)]
+}
+
+/**
+ * Whether an avatar can walk to a tile next to it. This is not about sitting down, so
+ * no way leads across a seat.
+ */
 export function canStep(from: Tile, x: number, y: number): boolean {
-  // The sides only matter for diagonal steps, which cannot cut corners.
-  return isFree(from.x + x, from.y + y) && isFree(from.x + x, from.y) && isFree(from.x, from.y + y)
+  if (!isFree(from.x + x, from.y + y)) return false
+  // Diagonal steps cannot cut corners. For the others, the sides are the tile where the
+  // avatar is, and that can be a seat.
+  return !x || !y || (isFree(from.x + x, from.y) && isFree(from.x, from.y + y))
 }
 
 /** The steps to every tile around, straight ones first. */

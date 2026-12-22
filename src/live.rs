@@ -25,7 +25,7 @@ use crate::level::Levels;
 use crate::map::Map;
 use crate::models::{Appearance, User};
 use crate::sign_in;
-use crate::visits::{News, Person, Spot, Visits};
+use crate::visits::{Emote, News, Person, Spot, Visits};
 
 /// Proxies often close a connection that is quiet for 60 seconds.
 const PING_INTERVAL: Duration = Duration::from_secs(25);
@@ -48,12 +48,16 @@ const NEWS_DELAY: Duration = Duration::from_millis(20);
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum AppMessage {
-    /// The user begins a step to the tile next to them, or turns.
+    /// The user begins a step to the tile next to them, or turns. A step onto a seat
+    /// sits them down.
     Move {
         #[serde(flatten)]
         to: Spot,
         /// How many times the app has been told [`ServiceMessage::PutBack`].
         put_backs: u32,
+    },
+    Emote {
+        emote: Emote,
     },
 }
 
@@ -77,6 +81,11 @@ enum ServiceMessage<'a> {
         username: String,
         #[serde(flatten)]
         spot: Spot,
+    },
+    /// Someone plays an emote. This can be the user of this device too.
+    Emoted {
+        username: String,
+        emote: Emote,
     },
     /// The service has refused a move of this device, and the user is still here.
     /// It ignores everything that the app sends before it knows about this.
@@ -249,12 +258,16 @@ async fn run(
                 Some(message) => {
                     let message = message?;
                     has_answered = true;
-                    if let Some(AppMessage::Move { to, put_backs: known }) = read(&message)
-                        && known == put_backs
-                        && let Err(spot) = visit.walk(to, Instant::now().into_std())
-                    {
-                        put_backs += 1;
-                        send(&mut socket, &ServiceMessage::PutBack(spot)).await?;
+                    let now = Instant::now().into_std();
+                    match read(&message) {
+                        Some(AppMessage::Move { to, put_backs: known }) if known == put_backs => {
+                            if let Err(spot) = visit.walk(to, now) {
+                                put_backs += 1;
+                                send(&mut socket, &ServiceMessage::PutBack(spot)).await?;
+                            }
+                        }
+                        Some(AppMessage::Emote { emote }) => visit.emote(emote, now),
+                        Some(AppMessage::Move { .. }) | None => {}
                     }
                     false
                 }
@@ -277,6 +290,7 @@ async fn run(
                 let message = match latest {
                     Ok(News::Person(person)) => ServiceMessage::Person(person),
                     Ok(News::Moved { username, spot }) => ServiceMessage::Moved { username, spot },
+                    Ok(News::Emoted { username, emote }) => ServiceMessage::Emoted { username, emote },
                     Ok(News::Left { username }) => ServiceMessage::Left { username },
                     // There were too many at once, so start over.
                     Err(_) => {
