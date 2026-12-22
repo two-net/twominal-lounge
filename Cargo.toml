@@ -14,7 +14,8 @@ rust-embed = { version = "8", features = ["debug-embed", "interpolate-folder-pat
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-postgres = "0.7"
 toasty = { version = "0.12", features = ["jiff", "migration", "postgresql", "serde"] }
 toasty-core = "0.12"

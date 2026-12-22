@@ -88,7 +88,7 @@ async fn the_live_connection_starts_with_the_settings_for_apps_and_no_secret() {
     // user may know it.
     assert_eq!(
         welcome.to_text().unwrap(),
-        r#"{"type":"welcome","username":"Someone","settings":{"voice":{"full_volume_tiles":4.0,"range_tiles":7.5,"max_people":12},"share":{"fade_seconds":2.0}},"people":[{"username":"Someone","look":{"skin":"tan","hair":"bob","hair_color":"pink","outfit":"hoodie","outfit_color":"blue"},"pet":null,"level":1,"status":"available","x":26,"y":34,"facing":"down"}],"doors":[]}"#
+        r#"{"type":"welcome","username":"Someone","settings":{"voice":{"full_volume_tiles":4.0,"range_tiles":7.5,"max_people":12,"slots":11},"share":{"fade_seconds":2.0}},"people":[{"username":"Someone","look":{"skin":"tan","hair":"bob","hair_color":"pink","outfit":"hoodie","outfit_color":"blue"},"pet":null,"level":1,"status":"available","x":26,"y":34,"facing":"down"}],"doors":[]}"#
     );
 }
 
@@ -178,8 +178,10 @@ async fn a_message_that_is_too_long_ends_the_connection() {
     let (mut connection, _) = service.connect(&cookie).await;
     next(&mut connection).await;
 
+    // An offer of a connection for voice has a part for each of the 11 slots.
+    let max_bytes = 4 * 1024 + 11 * 2 * 1024;
     connection
-        .send(Message::text("x".repeat(4 * 1024)))
+        .send(Message::text("x".repeat(max_bytes)))
         .await
         .unwrap();
     connection
@@ -189,7 +191,7 @@ async fn a_message_that_is_too_long_ends_the_connection() {
     while connection.next().await.unwrap().unwrap() != Message::Pong("still here".into()) {}
 
     connection
-        .send(Message::text("x".repeat(4 * 1024 + 1)))
+        .send(Message::text("x".repeat(max_bytes + 1)))
         .await
         .unwrap();
     assert_ends(&mut connection).await;

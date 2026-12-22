@@ -56,13 +56,14 @@ impl TestDatabase {
         format!("\"{}\"", self.name.replace('"', "\"\""))
     }
 
-    /// The text of a config file that uses this database and a free port.
+    /// The text of a config file that uses this database and free ports.
     pub fn config(&self) -> String {
         let port = self.server.settings().port;
         let name = &self.name;
-        let server_port = free_port();
+        let (server_port, voice_port) = (free_port(), free_port());
         format!(
             "server.address = '127.0.0.1'\nserver.port = {server_port}\n\
+             voice.address = '127.0.0.1'\nvoice.port = {voice_port}\n\
              database.port = {port}\ndatabase.name = '{name}'\ndatabase.user = '{name}'\n\
              database.password = '{PASSWORD}'\n"
         )

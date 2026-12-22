@@ -39,10 +39,23 @@ fn names(welcome: &Value) -> Vec<&str> {
 
 /// Checks that nothing about the lounge has arrived.
 fn assert_quiet(connection: &mut LiveConnection) {
+    assert_eq!(all_that_came(connection), [""; 0]);
+}
+
+/// The types of all messages that have arrived.
+fn all_that_came(connection: &mut LiveConnection) -> Vec<String> {
+    let mut types = Vec::new();
     while let Some(message) = connection.next().now_or_never() {
-        let message = message.unwrap().unwrap();
-        assert!(matches!(message, Message::Ping(_)), "{message}");
+        match message.unwrap().unwrap() {
+            Message::Ping(_) => {}
+            Message::Text(text) => {
+                let message: Value = serde_json::from_str(&text).unwrap();
+                types.push(message["type"].as_str().unwrap().to_owned());
+            }
+            other => panic!("unexpected message: {other}"),
+        }
     }
+    types
 }
 
 #[tokio::test]
@@ -70,7 +83,9 @@ async fn the_first_in_line_enters_when_someone_leaves() {
     let message = next_of_any_kind(&mut second).await;
     assert_eq!(message["type"], "person");
     assert_eq!(message["username"], "third");
-    assert_quiet(&mut second);
+    // Whom they are connected to can come at any time.
+    let rest = all_that_came(&mut second);
+    assert!(rest.iter().all(|kind| kind == "connected"), "{rest:?}");
     // And those who wait do not hear about the lounge.
     assert_quiet(&mut fourth);
 }

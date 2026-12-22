@@ -89,6 +89,11 @@ pub struct Chat {
 
 #[derive(Debug, PartialEq)]
 pub struct Voice {
+    /// The public address of this service, which browsers send voice to. If it is not set,
+    /// that is the address of this computer.
+    pub address: Option<IpAddr>,
+    /// Port for voice, for both UDP and TCP. Never the same as `server.port`.
+    pub port: u16,
     /// Distance up to which voices are at full volume. Always less than
     /// `range_tiles`.
     pub full_volume_tiles: f64,
@@ -228,6 +233,8 @@ impl Config {
                 retention_days: s.whole("chat.retention_days", 30, 1..=MAX)?,
             },
             voice: Voice {
+                address: s.public_address("voice.address")?,
+                port: s.whole("voice.port", 8081, 1..=u16::MAX)?,
                 full_volume_tiles: s.above_zero("voice.full_volume_tiles", 3.0)?,
                 range_tiles: s.above_zero("voice.range_tiles", 6.0)?,
                 max_people: s.whole("voice.max_people", 10, 2..=MAX)?,
@@ -262,6 +269,13 @@ impl Config {
             return Err(ConfigError::invalid(
                 "voice.full_volume_tiles",
                 "a number below `voice.range_tiles`",
+            ));
+        }
+        // Voice uses TCP too, so the two cannot share a port.
+        if config.voice.port == config.server.port {
+            return Err(ConfigError::invalid(
+                "voice.port",
+                "another port than `server.port`",
             ));
         }
         Ok(config)
@@ -426,6 +440,29 @@ impl Settings {
             .ok_or_else(|| ConfigError::invalid(name, "an IP address in quotes"))
     }
 
+    /// An address that others can connect to. Empty text is the same as leaving it out.
+    fn public_address(&mut self, name: &str) -> Result<Option<IpAddr>, ConfigError> {
+        let value = self.take(name)?;
+        let text = match &value {
+            None => "",
+            Some(Value::String(text)) => text,
+            // Never an address
+            Some(_) => "-",
+        };
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let address = text.parse().ok();
+        let address = address.filter(|address: &IpAddr| {
+            // These stand for every address, or for many computers.
+            !address.is_unspecified() && !address.is_multicast()
+        });
+        let expected = "the IP address of one computer in quotes";
+        address
+            .map(Some)
+            .ok_or_else(|| ConfigError::invalid(name, expected))
+    }
+
     fn usernames(&mut self, name: &str) -> Result<Vec<String>, ConfigError> {
         let Some(value) = self.take(name)? else {
             return Ok(Vec::new());
@@ -520,6 +557,8 @@ mod tests {
             presence: Presence { away_minutes: 10 },
             chat: Chat { retention_days: 30 },
             voice: Voice {
+                address: None,
+                port: 8081,
                 full_volume_tiles: 3.0,
                 range_tiles: 6.0,
                 max_people: 10,
@@ -566,6 +605,10 @@ mod tests {
             user = "lounge"
             password = "hunter2-secret"
 
+            [voice]
+            address = "203.0.113.5"
+            port = 40000
+
             [combat]
             damage = 12.5
             reach_tiles = 2
@@ -580,6 +623,8 @@ mod tests {
         expected.admins = vec!["Two".into(), "night_owl".into()];
         expected.server.address = "::1".parse().unwrap();
         expected.server.port = 9000;
+        expected.voice.address = Some("203.0.113.5".parse().unwrap());
+        expected.voice.port = 40000;
         expected.combat.damage = 12.5;
         expected.combat.reach_tiles = 2.0;
         expected.pvp.protect_seconds = 0.0;
@@ -632,6 +677,13 @@ mod tests {
             ("session.days = 1000001", "session.days"),
             ("presence.away_minutes = 0", "presence.away_minutes"),
             ("chat.retention_days = true", "chat.retention_days"),
+            ("voice.address = 'lounge.example'", "voice.address"),
+            ("voice.address = '0.0.0.0'", "voice.address"),
+            ("voice.address = '224.0.0.1'", "voice.address"),
+            ("voice.address = 1", "voice.address"),
+            ("voice.port = 0", "voice.port"),
+            ("voice.port = 8080", "voice.port"),
+            ("server.port = 8081", "voice.port"),
             ("voice.max_people = 1", "voice.max_people"),
             ("voice.range_tiles = 0", "voice.range_tiles"),
             ("share.fade_seconds = -0.5", "share.fade_seconds"),
@@ -742,6 +794,6 @@ mod tests {
             .lines()
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
             .count();
-        assert_eq!(settings, 29);
+        assert_eq!(settings, 31);
     }
 }

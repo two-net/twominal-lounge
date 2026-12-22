@@ -5,6 +5,7 @@
 //! The messages are JSON. The web app has the same types in
 //! `web/src/live.svelte.ts`, so change both together.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,18 +16,21 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::SinkExt;
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::sync::{broadcast, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, sleep_until, timeout};
 
 use crate::accounts::{Accounts, Refusal, Token, TokenHash};
 use crate::config::Config;
+use crate::connections::Rules;
 use crate::database::reason;
 use crate::doors::Door;
 use crate::level::Levels;
 use crate::map::Map;
 use crate::models::{Appearance, User};
+use crate::relay::{self, Command};
 use crate::sign_in;
-use crate::visits::{Emote, News, Person, Spot, Visits};
+use crate::visits::{Connection, Emote, News, Person, Spot, Visits};
 
 /// Proxies often close a connection that is quiet for 60 seconds.
 const PING_INTERVAL: Duration = Duration::from_secs(25);
@@ -40,6 +44,9 @@ const GOODBYE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Far above what an app has to say, and too little to use up the memory.
 const MAX_MESSAGE_BYTES: usize = 4 * 1024;
+
+/// The offer of a connection for voice has a part for each slot, so it can be longer.
+const MAX_SLOT_BYTES: usize = 2 * 1024;
 
 /// How long news can wait for more, so that they travel together. Sending each
 /// step of 200 people to 200 people by itself would keep the server busy. This is
@@ -75,6 +82,12 @@ enum AppMessage {
     /// (STA-1). The other messages do not show that, because an avatar can follow
     /// someone by itself.
     Active,
+    /// The app wants a connection for voice, or a new one because the last one has
+    /// failed. The offer is what WebRTC calls by this name. It has a line for the
+    /// microphone, and one to receive for each slot.
+    OpenVoice {
+        offer: String,
+    },
 }
 
 /// What an app asks for to turn Do not disturb on or off.
@@ -126,6 +139,16 @@ enum ServiceMessage<'a> {
     /// Someone has locked or unlocked a meeting room, or something about the knocks
     /// there is new.
     Door(Door),
+    /// The answer to [`AppMessage::OpenVoice`]. There is none if the offer was not
+    /// understood.
+    VoiceAnswer {
+        answer: String,
+    },
+    /// Everyone who the user is connected to (VOC-2). They hear the user, and the user
+    /// hears them. Replaces the last message of this kind.
+    Connected {
+        people: Vec<Connection>,
+    },
     /// The user has to go through the steps before the first visit (ACC-5).
     /// Always the last message.
     FirstVisit,
@@ -152,6 +175,8 @@ struct VoiceSettings {
     range_tiles: f64,
     /// Most people in a meeting room.
     max_people: u32,
+    /// How many voices an app can receive at once.
+    slots: usize,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -171,22 +196,24 @@ pub struct Live {
 }
 
 impl Live {
-    pub fn new(accounts: Arc<Accounts>, config: &Config) -> Self {
+    pub fn new(accounts: Arc<Accounts>, config: &Config, relay: UnboundedSender<Command>) -> Self {
+        let rules = Rules {
+            range_tiles: config.voice.range_tiles,
+            max_people: config.voice.max_people as usize,
+        };
+        let capacity = config.lounge.capacity as usize;
+        let visits = Visits::new(Map::shipped(), capacity, rules, relay);
         let settings = AppSettings {
             voice: VoiceSettings {
                 full_volume_tiles: config.voice.full_volume_tiles,
                 range_tiles: config.voice.range_tiles,
                 max_people: config.voice.max_people,
+                slots: visits.slots(),
             },
             share: ShareSettings {
                 fade_seconds: config.share.fade_seconds,
             },
         };
-        let visits = Visits::new(
-            Map::shipped(),
-            config.lounge.capacity as usize,
-            config.voice.max_people as usize,
-        );
         Self {
             accounts,
             visits: Arc::new(visits),
@@ -252,7 +279,8 @@ pub async fn connect(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let upgrade = upgrade.max_message_size(MAX_MESSAGE_BYTES);
+    let max_message_bytes = MAX_MESSAGE_BYTES + live.visits.slots() * MAX_SLOT_BYTES;
+    let upgrade = upgrade.max_message_size(max_message_bytes);
     // Before the look-up, so that no sign-out can fall between the two.
     let sign_outs = live.accounts.sign_outs();
     let signed_in = match sign_in::token(&headers) {
@@ -275,10 +303,17 @@ pub async fn connect(
         Ok(appearance) => appearance,
         Err(error) => return Refusal::from(error).into_response(),
     };
+    let blocks = match live.accounts.blocks(user.id).await {
+        Ok(blocks) => blocks,
+        Err(error) => return Refusal::from(error).into_response(),
+    };
     let cookie = sign_in::keep(&token);
     let connection = upgrade.on_upgrade(move |mut socket| async move {
         let _ = match appearance {
-            Some(appearance) => run(socket, live, token, user, appearance, sign_outs).await,
+            Some(appearance) => {
+                let arrival = (user, appearance, blocks);
+                run(socket, live, token, arrival, sign_outs).await
+            }
             None => say_goodbye(&mut socket, &ServiceMessage::FirstVisit).await,
         };
     });
@@ -290,8 +325,7 @@ async fn run(
     mut socket: WebSocket,
     live: Live,
     token: Token,
-    user: User,
-    appearance: Appearance,
+    (user, appearance, blocks): (User, Appearance, HashSet<u64>),
     mut sign_outs: broadcast::Receiver<TokenHash>,
 ) -> Result<(), axum::Error> {
     let level = live.levels.level(user.total_exp);
@@ -299,8 +333,10 @@ async fn run(
     let do_not_disturb = user.settings.0.do_not_disturb;
     let visit = live
         .visits
-        .enter(user.id, username, appearance, level, do_not_disturb);
+        .enter(user.id, username, appearance, level, do_not_disturb, blocks);
     let mut place_in_line = visit.place_in_line();
+    let mut connected = visit.connected();
+    let (voice, mut voice_events) = mpsc::unbounded_channel();
     // Tells the app where the user is. From the lounge, there are news after that.
     let arrive = |place_in_line: &mut watch::Receiver<Option<usize>>| {
         // On a line of its own, because this stays locked for as long as it is
@@ -356,6 +392,9 @@ async fn run(
                             away_at = Some(Instant::now() + live.away_after);
                             visit.set_away(false);
                         }
+                        Some(AppMessage::OpenVoice { offer }) => {
+                            visit.open_voice(offer, voice.clone(), now);
+                        }
                         Some(AppMessage::Move { .. }) | None => {}
                     }
                     false
@@ -397,6 +436,24 @@ async fn run(
                 };
                 socket.feed(text(&message)).await?;
                 send_news_at.get_or_insert_with(|| Instant::now() + NEWS_DELAY);
+                false
+            }
+            Ok(()) = connected.changed() => {
+                let people = connected.borrow_and_update().clone();
+                send(&mut socket, &ServiceMessage::Connected { people }).await?;
+                false
+            }
+            Some(event) = voice_events.recv() => {
+                match event {
+                    relay::Event::Answer(answer) => {
+                        send(&mut socket, &ServiceMessage::VoiceAnswer { answer }).await?;
+                    }
+                    // Talking is as good as pressing a key (STA-1).
+                    relay::Event::Speech => {
+                        away_at = Some(Instant::now() + live.away_after);
+                        visit.set_away(false);
+                    }
+                }
                 false
             }
             () = sleep_until(news_time), if send_news_at.is_some() => {

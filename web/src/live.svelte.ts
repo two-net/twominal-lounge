@@ -4,11 +4,12 @@ import type { Appearance } from './appearance'
 import type { Emote } from './emotes'
 import { areaName, doorwayAt, meetingRoom } from './map'
 import type { PersonStatus } from './status'
+import { Voice, type Connection, type VoiceSettings } from './voice.svelte'
 import { Me, Other, type Spot, type WalkEnd } from './walking'
 
 /** The settings that the service sends to its apps. See `src/live.rs`. */
 export interface AppSettings {
-  voice: { full_volume_tiles: number; range_tiles: number; max_people: number }
+  voice: VoiceSettings
   share: { fade_seconds: number }
 }
 
@@ -43,6 +44,8 @@ type ServiceMessage =
   | ({ type: 'put_back' } & Spot)
   | { type: 'left'; username: string }
   | ({ type: 'door' } & Door)
+  | { type: 'voice_answer'; answer: string }
+  | { type: 'connected'; people: Connection[] }
   | { type: 'first_visit' }
   | { type: 'signed_out' }
   | { type: 'entered_elsewhere' }
@@ -104,6 +107,12 @@ class Live {
   walker: Me | undefined
   /** Where everyone else is, by username. */
   others = new Map<string, Other>()
+  /** The voices of those who are near, and the microphone. */
+  voice = new Voice({
+    offer: (offer) => this.#send({ type: 'open_voice', offer }),
+    me: () => this.walker,
+    other: (username) => this.others.get(username),
+  })
   /** How many times the service has put this user back. */
   #putBacks = 0
   #activity = new Activity(() => this.#send({ type: 'active' }))
@@ -128,6 +137,7 @@ class Live {
     this.room = this.doorway = undefined
     this.#putBacks = 0
     this.#activity.startOver()
+    this.voice.close()
     // The address has no scheme on purpose: from an https page, the browser
     // then always makes an encrypted connection.
     const socket = new WebSocket('/live')
@@ -138,7 +148,9 @@ class Live {
     })
     // This also follows every failed attempt to connect.
     socket.addEventListener('close', () => {
-      if (this.#socket === socket) this.status = 'disconnected'
+      if (this.#socket !== socket) return
+      this.status = 'disconnected'
+      this.voice.close()
     })
   }
 
@@ -171,10 +183,15 @@ class Live {
         this.doors.clear()
         for (const door of message.doors) this.doors.set(door.room, door)
         this.status = 'connected'
+        this.voice.open(message.settings.voice)
         break
       case 'person':
         this.people = [...this.#without(message.username), message]
         this.#place(message.username, message)
+        // Nobody should be heard who may have left their desk (STA-1).
+        if (message.username === this.username && message.status === 'away') {
+          this.voice.mute('Your microphone was muted because you were away.')
+        }
         break
       case 'moved':
         this.#place(message.username, message)
@@ -195,14 +212,23 @@ class Live {
       case 'door':
         this.#changeDoor(message)
         break
+      case 'voice_answer':
+        this.voice.accept(message.answer)
+        break
+      case 'connected':
+        this.voice.setConnections(message.people)
+        break
       case 'signed_out':
       case 'first_visit':
       case 'entered_elsewhere':
         // The service hangs up now, which is not a problem to report.
         this.#socket = undefined
         this.status = message.type
+        this.voice.close()
         break
     }
+    // The map does this for every picture, but there are none while the page is hidden.
+    if (document.hidden) this.voice.updateVolumes()
   }
 
   /** Walks to someone, and tells how that ends (MAP-6). */
@@ -286,7 +312,7 @@ class Live {
   }
 
   #send(message: {
-    type: 'move' | 'emote' | 'lock' | 'knock' | 'let_in' | 'active'
+    type: 'move' | 'emote' | 'lock' | 'knock' | 'let_in' | 'active' | 'open_voice'
     [key: string]: unknown
   }) {
     // While the connection is closing, there is nobody to tell.

@@ -164,7 +164,8 @@ fn assert_starts(run: &Run) {
 async fn starts_on_a_server_without_the_database_and_starts_again() {
     let database = TestDatabase::new("start").await;
     let folder = folder("start");
-    write_config(&folder, &database.config());
+    let config = database.config();
+    write_config(&folder, &config);
     let first = run(&folder, &[]);
     assert_starts(&first);
     let texts: Vec<_> = first.entries().iter().map(|entry| entry.1).collect();
@@ -185,7 +186,13 @@ async fn starts_on_a_server_without_the_database_and_starts_again() {
     assert_starts(&second);
     assert!(start.elapsed() < Duration::from_secs(30));
     // Nothing else is new, so nothing else is logged.
-    let expected = [("INFO", STARTING), ("INFO", READY.trim_end())];
+    let port = Config::parse(&config).unwrap().voice.port;
+    let voice = format!("Apps send voice to 127.0.0.1, port {port}, with UDP and TCP");
+    let expected = [
+        ("INFO", STARTING),
+        ("INFO", &voice),
+        ("INFO", READY.trim_end()),
+    ];
     assert_eq!(second.entries(), expected);
 }
 
@@ -287,7 +294,7 @@ async fn a_backup_can_be_restored_to_a_clean_server() {
     write_config(&folder, &clean.config());
     let run = run(&folder, &[]);
     assert_starts(&run);
-    assert_eq!(run.entries().len(), 2, "{}", run.log);
+    assert_eq!(run.entries().len(), 3, "{}", run.log);
     assert_eq!(contents(&clean).await, before);
     // New rows get new numbers, so they do not clash with the restored ones.
     new_user(&clean, "newcomer").await;
@@ -297,13 +304,17 @@ async fn a_backup_can_be_restored_to_a_clean_server() {
 async fn stops_before_it_uses_the_database_when_the_port_is_taken() {
     let database = TestDatabase::new("port_taken").await;
     let folder = folder("port_taken");
-    let config = database.config();
-    write_config(&folder, &config);
-    let port = Config::parse(&config).unwrap().server.port;
-    let _other = TcpListener::bind(("127.0.0.1", port)).unwrap();
-
-    let expected = format!("Cannot listen on 127.0.0.1, port {port}");
-    assert_stops(&run(&folder, &[]), &expected);
+    let text = database.config();
+    write_config(&folder, &text);
+    let config = Config::parse(&text).unwrap();
+    for (port, what) in [
+        (config.server.port, "listen on"),
+        (config.voice.port, "listen for voice on"),
+    ] {
+        let _other = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let expected = format!("Cannot {what} 127.0.0.1, port {port}");
+        assert_stops(&run(&folder, &[]), &expected);
+    }
 
     let created = database
         .admin("postgres")
@@ -332,10 +343,13 @@ async fn stops_without_showing_a_password_that_is_wrong() {
 fn stops_when_there_is_no_database_server() {
     let folder = folder("no_server");
     // Nothing can listen on port 1 without special rights.
-    let port = free_port();
+    let (port, voice_port) = (free_port(), free_port());
     write_config(
         &folder,
-        &format!("{VALID}database.port = 1\nserver.port = {port}"),
+        &format!(
+            "{VALID}database.port = 1\nserver.port = {port}\nvoice.address = '127.0.0.1'\n\
+             voice.port = {voice_port}"
+        ),
     );
     assert_stops(&run(&folder, &[]), "on localhost, port 1");
 }

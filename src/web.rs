@@ -19,11 +19,13 @@ use axum::routing::{get, post};
 use rust_embed::Embed;
 use toasty::Db;
 use tokio::net::{TcpListener, TcpSocket};
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 
 use crate::accounts::Accounts;
 use crate::config::{self, Config};
 use crate::live::{self, Live};
+use crate::relay::Command;
 use crate::{health, sign_in};
 
 /// Connections that can wait until the service accepts them.
@@ -99,20 +101,28 @@ impl Display for PortError {
 
 impl Error for PortError {}
 
-/// Answers everyone who connects, for as long as the service runs.
+/// Answers everyone who connects, for as long as the service runs. The relay is told whose
+/// voice to pass on.
 pub async fn serve(
     listener: TcpListener,
     config: &Config,
     db: Db,
     is_up: watch::Receiver<bool>,
+    relay: UnboundedSender<Command>,
 ) -> io::Result<()> {
-    let service = router(config, db, is_up).into_make_service_with_connect_info::<SocketAddr>();
+    let service =
+        router(config, db, is_up, relay).into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, service).await
 }
 
-fn router(config: &Config, db: Db, is_up: watch::Receiver<bool>) -> Router {
+fn router(
+    config: &Config,
+    db: Db,
+    is_up: watch::Receiver<bool>,
+    relay: UnboundedSender<Command>,
+) -> Router {
     let accounts = Arc::new(Accounts::new(db, config));
-    let live = Live::new(accounts.clone(), config);
+    let live = Live::new(accounts.clone(), config, relay);
     Router::new()
         .route("/health", get(health::answer).with_state(is_up))
         .route("/live", get(live::connect).with_state(live.clone()))

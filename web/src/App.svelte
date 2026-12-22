@@ -13,6 +13,12 @@
     if (live.status === 'connected' || live.status === 'in_line') isDeleted = false
   })
 
+  /** Also lets the voices play, if the browser has waited for this. */
+  function act() {
+    live.noteActivity()
+    live.voice.unblock()
+  }
+
   /** Browsers also report a pointer that stays where it is while the page changes. */
   function movePointer(event: PointerEvent) {
     if (event.movementX || event.movementY) live.noteActivity()
@@ -21,8 +27,9 @@
 
 <!-- Everything the user does in the app counts, also in line and in dialogs (STA-1). -->
 <svelte:window
-  onkeydowncapture={() => live.noteActivity()}
-  onpointerdowncapture={() => live.noteActivity()}
+  onkeydowncapture={act}
+  onpointerdowncapture={act}
+  onpointerupcapture={() => live.voice.unblock()}
   onpointermovecapture={movePointer}
 />
 

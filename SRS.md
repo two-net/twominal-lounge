@@ -366,6 +366,8 @@ The numbers below are starting values to tune during testing. With them, a knock
 | `session.days` | 30 | Days a device stays signed in without use |
 | `presence.away_minutes` | 10 | Minutes without activity before a user is Away |
 | `chat.retention_days` | 30 | Days that lounge and direct messages are kept |
+| `voice.address` | This computer's address | Public IP address that the apps send voice, video and shares to |
+| `voice.port` | 8081 | Port for voice, video and shares, for both UDP and TCP |
 | `voice.full_volume_tiles` | 3 | Distance up to which voices are at full volume |
 | `voice.range_tiles` | 6 | Distance at which voices reach silence and connections end |
 | `voice.max_people` | 10 | Most people in a meeting room; elsewhere, a user plus everyone they are connected to |

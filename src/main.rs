@@ -5,6 +5,7 @@ use toasty::Db;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use twominal_lounge::config::Config;
+use twominal_lounge::voice::Voice;
 use twominal_lounge::web::{self, Port};
 use twominal_lounge::{cleanup, database, health, log};
 
@@ -22,22 +23,29 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
-    let (config, db, listener) = prepare().await?;
+    let (config, db, listener, voice) = prepare().await?;
     tracing::info!("Twominal Lounge is ready");
     // The database has just answered.
     let (report, is_up) = watch::channel(true);
+    let relay = voice.commands();
+    // On its own, so that nothing else holds up the voices.
+    let voice = tokio::spawn(voice.run());
     tokio::select! {
-        result = web::serve(listener, &config, db.clone(), is_up) => Ok(result?),
+        result = web::serve(listener, &config, db.clone(), is_up, relay) => Ok(result?),
+        // It never ends by itself.
+        _ = voice => Err("voice does not work any more".into()),
         never = cleanup::run(db.clone(), &config) => never,
         never = health::run(db, report) => never,
     }
 }
 
 /// Everything that must succeed before users are let in.
-async fn prepare() -> Result<(Config, Db, TcpListener), Box<dyn Error>> {
+async fn prepare() -> Result<(Config, Db, TcpListener, Voice), Box<dyn Error>> {
     let config = Config::load()?;
     let port = Port::reserve(&config.server)?;
+    let voice = Voice::reserve(&config).await?;
     let db = database::open(&config.database).await?;
     let listener = port.open()?;
-    Ok((config, db, listener))
+    voice.log_address();
+    Ok((config, db, listener, voice))
 }

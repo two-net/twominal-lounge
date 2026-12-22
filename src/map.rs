@@ -115,6 +115,11 @@ impl Map {
         area.map_or(AreaKind::LoungeFloor, |area| area.kind)
     }
 
+    /// Tells areas apart. The lounge floor has no number.
+    pub fn area_number(&self, tile: Tile) -> Option<usize> {
+        self.areas.iter().position(|area| area.contains(tile))
+    }
+
     /// The names of all meeting rooms.
     pub fn meeting_rooms(&self) -> impl Iterator<Item = &str> {
         let areas = self.areas.iter();
@@ -338,6 +343,8 @@ pub(crate) mod tests {
         let map = small();
         assert_eq!(map.area(tile(3, 1)), AreaKind::LoungeFloor);
         assert_eq!(map.area(tile(4, 1)), AreaKind::MeetingRoom);
+        assert_eq!(map.area_number(tile(3, 1)), None);
+        assert_eq!(map.area_number(tile(4, 1)), Some(0));
         assert_eq!(map.meeting_room(tile(3, 1)), None);
         assert_eq!(map.meeting_room(tile(4, 1)), Some("Room"));
 

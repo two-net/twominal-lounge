@@ -2,6 +2,9 @@
 //! While the lounge is full, new arrivals wait in line (MAP-10). Meeting rooms can be
 //! full too (VOC-4), or locked (MAP-9).
 //!
+//! Where people are also decides who can hear each other (VOC-1), so this tells
+//! [`crate::relay`] whose voice to pass on to whom.
+//!
 //! The service decides positions, not the apps (SEC-2): [`Visit::walk`] lets nobody
 //! through a wall, onto a taken seat or into a closed room, and nobody walk faster than
 //! others.
@@ -9,17 +12,20 @@
 //! This is kept in memory only, because the database holds nothing of the kind
 //! (DAT-1) and only one copy of the service runs (ARC-4).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Notify, broadcast, watch};
 
+use crate::connections::{Pair, Rules, Slots, Someone};
 use crate::doors::Door;
 use crate::map::{AreaKind, Facing, Map, Tile};
 use crate::models::Appearance;
+use crate::relay::{self, Command};
 
 /// News that a busy connection can catch up on, which is 4 seconds of 200 people
 /// walking. One that misses more starts over with [`Visits::watch`].
@@ -36,6 +42,10 @@ const EMOTE_GAP: Duration = Duration::from_millis(500);
 /// How long it takes until someone can lock or unlock a door again, for the same
 /// reason.
 const LOCK_GAP: Duration = Duration::from_millis(500);
+
+/// How long it takes until an app can ask for another connection for voice. The service
+/// has to do much more for one than the app.
+const VOICE_GAP: Duration = Duration::from_secs(1);
 
 /// How much too early any of these may be. Networks hold messages up at times
 /// and then deliver several at once, and that is not cheating.
@@ -133,12 +143,23 @@ pub enum News {
     Door(Door),
 }
 
+/// Someone who a user is connected to, for the app of that user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Connection {
+    pub username: String,
+    /// Which of the voices that the app receives is theirs. The first one is 0.
+    pub slot: usize,
+}
+
 pub struct Visits {
     map: Map,
     /// Most people in the lounge at once.
     capacity: usize,
-    /// Most people in a meeting room at once.
-    max_people: usize,
+    /// Who is connected. This also has the most people in a meeting room at once.
+    rules: Rules,
+    /// Passes on the voices. Only used while `current` is locked, so that the commands are
+    /// in order.
+    relay: UnboundedSender<Command>,
     current: Mutex<Current>,
     /// Only used while `current` is locked, so that the news are in order.
     news: broadcast::Sender<News>,
@@ -154,6 +175,8 @@ struct Current {
     line: VecDeque<Arrival>,
     /// One for each meeting room. [`Visits::tidy_up`] keeps empty rooms unlocked.
     doors: Vec<Door>,
+    /// Everyone in the lounge who is connected. [`Visits::reconnect`] keeps this correct.
+    connections: HashSet<Pair>,
 }
 
 /// Someone on the way into the lounge.
@@ -163,8 +186,11 @@ struct Arrival {
     appearance: Appearance,
     level: u32,
     presence: Presence,
+    blocks: HashSet<u64>,
     /// Tells the visit about its place in line.
     place_in_line: watch::Sender<Option<usize>>,
+    /// Tells the visit who the user is connected to.
+    connected: watch::Sender<Vec<Connection>>,
     /// Tells the visit that it has ended.
     end: Arc<Notify>,
 }
@@ -173,6 +199,12 @@ struct Arrival {
 struct Place {
     person: Person,
     presence: Presence,
+    /// Those who the user has blocked, and those who have blocked them.
+    blocks: HashSet<u64>,
+    /// Whose voice the user hears, which are all those they are connected to.
+    slots: Slots,
+    /// Tells the visit about them.
+    connected: watch::Sender<Vec<Connection>>,
     /// When the last step or turn is over.
     ready_at: Instant,
     /// When the next emote may begin. This is separate, so that nobody has to wait
@@ -180,24 +212,34 @@ struct Place {
     emote_ready_at: Instant,
     /// When they may lock or unlock a door again.
     lock_ready_at: Instant,
+    /// When their app may ask for another connection for voice.
+    voice_ready_at: Instant,
     /// Tells the visit that it has ended.
     end: Arc<Notify>,
 }
 
 impl Visits {
-    pub fn new(map: Map, capacity: usize, max_people: usize) -> Self {
+    pub fn new(map: Map, capacity: usize, rules: Rules, relay: UnboundedSender<Command>) -> Self {
         let current = Current {
             people: HashMap::new(),
             line: VecDeque::new(),
             doors: map.meeting_rooms().map(Door::new).collect(),
+            connections: HashSet::new(),
         };
         Self {
             map,
             capacity,
-            max_people,
+            rules,
+            relay,
             current: Mutex::new(current),
             news: broadcast::Sender::new(NEWS_BACKLOG),
         }
+    }
+
+    /// The most people that anyone can be connected to, which is how many voices an app has
+    /// to be ready for.
+    pub fn slots(&self) -> usize {
+        self.rules.max_people.min(self.capacity) - 1
     }
 
     /// Starts a visit, which begins in line if the lounge is full. If the account has
@@ -212,9 +254,11 @@ impl Visits {
         appearance: Appearance,
         level: u32,
         do_not_disturb: bool,
+        blocks: HashSet<u64>,
     ) -> Visit<'_> {
         let end = Arc::new(Notify::new());
         let (sender, place_in_line) = watch::channel(None);
+        let (connected_sender, connected) = watch::channel(Vec::new());
         let arrival = Arrival {
             user_id,
             username,
@@ -224,7 +268,9 @@ impl Visits {
                 do_not_disturb,
                 is_away: false,
             },
+            blocks,
             place_in_line: sender,
+            connected: connected_sender,
             end: end.clone(),
         };
         let mut current = self.current.lock().unwrap();
@@ -241,10 +287,12 @@ impl Visits {
             current.line.push_back(arrival);
         }
         self.let_in(&mut current);
+        self.reconnect(&mut current);
         Visit {
             visits: self,
             user_id,
             place_in_line,
+            connected,
             end,
         }
     }
@@ -286,9 +334,13 @@ impl Visits {
         let place = Place {
             person: person.clone(),
             presence: arrival.presence,
+            blocks: arrival.blocks,
+            slots: Slots::new(self.slots()),
+            connected: arrival.connected,
             ready_at: now,
             emote_ready_at: now,
             lock_ready_at: now,
+            voice_ready_at: now,
             end: arrival.end,
         };
         let last = current.people.insert(arrival.user_id, place);
@@ -297,6 +349,61 @@ impl Visits {
             // This also reaches a visit that is not waiting for it right now.
             last.end.notify_one();
             self.tidy_up(current, &last.person.username, last.person.spot.tile);
+            let user_id = arrival.user_id;
+            self.tell_relay(Command::Leave { user_id });
+        }
+    }
+
+    fn tell_relay(&self, command: Command) {
+        // An error only means that the service is stopping.
+        let _ = self.relay.send(command);
+    }
+
+    /// Works out again who is connected, and tells the relay and everyone for whom that has
+    /// changed. Call this after every change to who is in the lounge, where they are, or
+    /// whether they want to be disturbed.
+    fn reconnect(&self, current: &mut Current) {
+        let Current {
+            people,
+            connections,
+            ..
+        } = current;
+        let everyone = people.iter().map(|(&user_id, place)| {
+            let tile = place.person.spot.tile;
+            Someone {
+                user_id,
+                tile,
+                area: self.map.area_number(tile),
+                is_in_meeting_room: self.map.area(tile) == AreaKind::MeetingRoom,
+                do_not_disturb: place.presence.do_not_disturb,
+                blocks: &place.blocks,
+            }
+        });
+        let everyone: Vec<_> = everyone.collect();
+        let latest = self.rules.connect(&everyone, connections);
+        let mut voices: HashMap<u64, HashSet<u64>> = HashMap::new();
+        for &(one, other) in &latest {
+            voices.entry(one).or_default().insert(other);
+            voices.entry(other).or_default().insert(one);
+        }
+        *connections = latest;
+
+        // Everyone, because someone who is connected to the same people as before can still
+        // be on another device, which knows nothing yet.
+        let has_changed = |(&user_id, place): (&u64, &mut Place)| {
+            let voices = voices.remove(&user_id).unwrap_or_default();
+            place.slots.fill(&voices).then_some(user_id)
+        };
+        let changed: Vec<_> = people.iter_mut().filter_map(has_changed).collect();
+        for user_id in changed {
+            let place = &people[&user_id];
+            let voices = place.slots.voices().to_vec();
+            let connected = voices.iter().zip(0..).filter_map(|(&voice, slot)| {
+                let username = people[&voice?].person.username.clone();
+                Some(Connection { username, slot })
+            });
+            place.connected.send_replace(connected.collect());
+            self.tell_relay(Command::Hear { user_id, voices });
         }
     }
 
@@ -345,6 +452,7 @@ impl Visits {
         if let Some(place) = people.get_mut(&user_id) {
             place.presence.do_not_disturb = is_on;
             self.update_status(place);
+            self.reconnect(&mut current);
         } else if let Some(waiting) = line.iter_mut().find(|other| other.user_id == user_id) {
             waiting.presence.do_not_disturb = is_on;
         }
@@ -382,6 +490,7 @@ pub struct Visit<'a> {
     visits: &'a Visits,
     user_id: u64,
     place_in_line: watch::Receiver<Option<usize>>,
+    connected: watch::Receiver<Vec<Connection>>,
     end: Arc<Notify>,
 }
 
@@ -390,6 +499,30 @@ impl Visit<'_> {
     /// is none once they are in the lounge.
     pub fn place_in_line(&self) -> watch::Receiver<Option<usize>> {
         self.place_in_line.clone()
+    }
+
+    /// Everyone who the user is connected to, and every change to that. In line, that is
+    /// nobody.
+    pub fn connected(&self) -> watch::Receiver<Vec<Connection>> {
+        self.connected.clone()
+    }
+
+    /// Asks the relay for a connection for voice, which replaces the last one. The answer
+    /// is among the events. Too many times at once are ignored.
+    pub fn open_voice(&self, offer: String, events: UnboundedSender<relay::Event>, now: Instant) {
+        let mut current = self.visits.current.lock().unwrap();
+        let Some(place) = self.place(&mut current.people) else {
+            return;
+        };
+        let Some(ready_at) = after(place.voice_ready_at, VOICE_GAP, now) else {
+            return;
+        };
+        place.voice_ready_at = ready_at;
+        self.visits.tell_relay(Command::Open {
+            user_id: self.user_id,
+            offer,
+            events,
+        });
     }
 
     /// Takes the user one step further, or turns them, and tells everyone. A step
@@ -409,7 +542,7 @@ impl Visit<'_> {
         let room = map.meeting_room(to.tile);
         let is_full = room.is_some() && {
             let inside = others().filter(|&tile| map.meeting_room(tile) == room);
-            inside.count() >= self.visits.max_people
+            inside.count() >= self.visits.rules.max_people
         };
         let Some(place) = self.place(people) else {
             return Ok(());
@@ -447,6 +580,7 @@ impl Visit<'_> {
         if to.tile != from.tile {
             let username = place.person.username.clone();
             self.visits.tidy_up(&mut current, &username, from.tile);
+            self.visits.reconnect(&mut current);
         }
         Ok(())
     }
@@ -557,10 +691,13 @@ impl Drop for Visit<'_> {
                 username: username.clone(),
             });
             self.visits.tidy_up(&mut current, &username, spot.tile);
+            let user_id = self.user_id;
+            self.visits.tell_relay(Command::Leave { user_id });
         }
         let line = &mut current.line;
         line.retain(|arrival| !Arc::ptr_eq(&arrival.end, &self.end));
         self.visits.let_in(&mut current);
+        self.visits.reconnect(&mut current);
     }
 }
 
@@ -574,6 +711,7 @@ fn after(ready_at: Instant, time: Duration, now: Instant) -> Option<Instant> {
 #[cfg(test)]
 mod tests {
     use futures_util::FutureExt;
+    use tokio::sync::mpsc;
 
     use super::*;
     use crate::doors::Knock;
@@ -599,16 +737,37 @@ mod tests {
     }
 
     fn visits_for(capacity: usize) -> Visits {
-        Visits::new(map::tests::small(), capacity, 100)
+        visits_with(capacity, 100)
     }
 
     /// A lounge with room for everyone, but only for some in the meeting room.
     fn visits_with_room_for(max_people: usize) -> Visits {
-        Visits::new(map::tests::small(), 100, max_people)
+        visits_with(100, max_people)
+    }
+
+    fn visits_with(capacity: usize, max_people: usize) -> Visits {
+        // Nobody reads the commands.
+        let (relay, _) = mpsc::unbounded_channel();
+        let rules = Rules {
+            range_tiles: 3.0,
+            max_people,
+        };
+        Visits::new(map::tests::small(), capacity, rules, relay)
     }
 
     fn enter<'a>(visits: &'a Visits, user_id: u64, username: &str) -> Visit<'a> {
-        visits.enter(user_id, username.to_owned(), APPEARANCE, 1, false)
+        enter_with(visits, user_id, username, &[])
+    }
+
+    /// Someone with blocks between them and others.
+    fn enter_with<'a>(
+        visits: &'a Visits,
+        user_id: u64,
+        username: &str,
+        blocks: &[u64],
+    ) -> Visit<'a> {
+        let blocks = blocks.iter().copied().collect();
+        visits.enter(user_id, username.to_owned(), APPEARANCE, 1, false, blocks)
     }
 
     fn spot(x: i32, y: i32, facing: Facing) -> Spot {
@@ -1463,5 +1622,165 @@ mod tests {
         assert_eq!(locks_at_once(now), 2);
         assert_eq!(locks_at_once(now + LOCK_GAP - MILLISECOND), 0);
         assert_eq!(locks_at_once(now + LOCK_GAP), 1);
+    }
+
+    /// Who a user is connected to, by slot.
+    fn connected(visit: &Visit) -> Vec<(String, usize)> {
+        let connected = visit.connected();
+        let connected = connected.borrow();
+        let people = connected
+            .iter()
+            .map(|other| (other.username.clone(), other.slot));
+        people.collect()
+    }
+
+    fn slots(expected: &[(&str, usize)]) -> Vec<(String, usize)> {
+        let expected = expected.iter().map(|&(name, slot)| (name.to_owned(), slot));
+        expected.collect()
+    }
+
+    #[test]
+    fn people_are_connected_while_they_are_near_each_other() {
+        // The room is 3 tiles away from the entrance.
+        let visits = visits();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        assert_eq!(connected(&first), slots(&[("two", 0)]));
+        assert_eq!(connected(&second), slots(&[("one", 0)]));
+
+        // The doorway is part of the lounge floor, and the tile behind it is not.
+        let now = walk_to_the_doorway(&first);
+        assert_eq!(connected(&first), slots(&[("two", 0)]));
+        first.walk(INSIDE, now).unwrap();
+        for visit in [&first, &second] {
+            assert_eq!(connected(visit), []);
+        }
+
+        // Inside, it does not matter how far apart they are, or whether they want to be
+        // disturbed.
+        let now = walk_inside(&second);
+        for (x, y) in [(5, 2), (5, 3), (5, 4)] {
+            let step = spot(x, y, Facing::Down);
+            second
+                .walk(step, now + y as u32 * map::DIAGONAL_STEP_TIME)
+                .unwrap();
+        }
+        visits.set_do_not_disturb(1, true);
+        assert_eq!(connected(&first), slots(&[("two", 1)]));
+        assert_eq!(connected(&second), slots(&[("one", 1)]));
+    }
+
+    #[test]
+    fn do_not_disturb_ends_connections_until_it_is_off() {
+        let visits = visits();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        visits.set_do_not_disturb(2, true);
+        assert_eq!((connected(&first), connected(&second)), (vec![], vec![]));
+        visits.set_do_not_disturb(2, false);
+        assert_eq!(connected(&first), slots(&[("two", 1)]));
+
+        // Someone who is away still hears others, and is heard.
+        second.set_away(true);
+        assert_eq!(connected(&first), slots(&[("two", 1)]));
+    }
+
+    #[test]
+    fn a_block_keeps_two_people_apart_whoever_enters_first() {
+        for [first_blocks, second_blocks] in [[&[2][..], &[]], [&[], &[1]]] {
+            let visits = visits();
+            let first = enter_with(&visits, 1, "one", first_blocks);
+            let second = enter_with(&visits, 2, "two", second_blocks);
+            let third = enter(&visits, 3, "three");
+            assert_eq!(connected(&first), slots(&[("three", 0)]));
+            assert_eq!(connected(&second), slots(&[("three", 0)]));
+            assert_eq!(connected(&third), slots(&[("one", 0), ("two", 1)]));
+        }
+    }
+
+    #[test]
+    fn nobody_is_told_again_who_they_are_connected_to() {
+        let visits = visits();
+        let first = enter(&visits, 1, "one");
+        let mut changes = first.connected();
+        assert!(!changes.has_changed().unwrap());
+        let second = enter(&visits, 2, "two");
+        assert!(changes.has_changed().unwrap());
+        changes.mark_unchanged();
+
+        let now = Instant::now();
+        second.walk(spot(2, 1, Facing::Right), now).unwrap();
+        second.walk(spot(2, 1, Facing::Up), now).unwrap();
+        // Nothing is different for others if someone continues on another device.
+        let other_device = enter(&visits, 2, "two");
+        assert_eq!(connected(&other_device), slots(&[("one", 0)]));
+        assert!(!changes.has_changed().unwrap());
+        drop(second);
+        assert!(!changes.has_changed().unwrap());
+
+        drop(other_device);
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(connected(&first), []);
+    }
+
+    #[test]
+    fn people_in_line_are_not_connected_until_they_enter() {
+        let visits = visits_for(2);
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let waiting = enter(&visits, 3, "three");
+        assert_eq!(connected(&waiting), []);
+        drop(second);
+        assert_eq!(connected(&waiting), slots(&[("one", 0)]));
+        assert_eq!(connected(&first), slots(&[("three", 0)]));
+    }
+
+    /// Everything that the relay was told since the last time, in short.
+    fn told(commands: &mut mpsc::UnboundedReceiver<Command>) -> Vec<String> {
+        let commands = std::iter::from_fn(|| commands.try_recv().ok());
+        let mut told: Vec<_> = commands
+            .map(|command| match command {
+                Command::Open { user_id, offer, .. } => format!("{user_id} opens {offer}"),
+                Command::Hear { user_id, voices } => format!("{user_id} hears {voices:?}"),
+                Command::Leave { user_id } => format!("{user_id} leaves"),
+            })
+            .collect();
+        // Those for different people can come in any order.
+        told.sort();
+        told
+    }
+
+    #[test]
+    fn the_relay_learns_whose_voice_to_pass_on() {
+        let (relay, mut commands) = mpsc::unbounded_channel();
+        let rules = Rules {
+            range_tiles: 3.0,
+            max_people: 3,
+        };
+        let visits = Visits::new(map::tests::small(), 100, rules, relay);
+        assert_eq!(visits.slots(), 2);
+        let first = enter(&visits, 1, "one");
+        assert_eq!(told(&mut commands), [""; 0]);
+        let second = enter(&visits, 2, "two");
+        let both = ["1 hears [Some(2), None]", "2 hears [Some(1), None]"];
+        assert_eq!(told(&mut commands), both);
+
+        // Only the latest device can use the voice of the user.
+        let (events, _events) = mpsc::unbounded_channel();
+        let now = Instant::now();
+        let third = enter(&visits, 2, "two");
+        assert_eq!(told(&mut commands), ["2 hears [Some(1), None]", "2 leaves"]);
+        second.open_voice("old".to_owned(), events.clone(), now);
+        assert_eq!(told(&mut commands), [""; 0]);
+        for offer in ["a", "b", "c"] {
+            third.open_voice(offer.to_owned(), events.clone(), now);
+        }
+        assert_eq!(told(&mut commands), ["2 opens a"]);
+        third.open_voice("d".to_owned(), events, now + VOICE_GAP);
+        assert_eq!(told(&mut commands), ["2 opens d"]);
+
+        drop(second);
+        assert_eq!(told(&mut commands), [""; 0]);
+        drop(third);
+        assert_eq!(told(&mut commands), ["1 hears [None, None]", "2 leaves"]);
+        drop(first);
+        assert_eq!(told(&mut commands), ["1 leaves"]);
     }
 }

@@ -11,6 +11,7 @@
   import { Sprites, type Stride } from './sprites'
   import { statuses } from './status'
   import StatusIcon from './StatusIcon.svelte'
+  import VoicePanel from './VoicePanel.svelte'
   import type { Me, Other } from './walking'
 
   /** The map with everyone on it, and what the user can do there. */
@@ -155,6 +156,7 @@
       last = now
       live.walker?.advance(passed)
       for (const other of live.others.values()) other.advance(passed)
+      live.voice.updateVolumes()
 
       // Whole pixels, or there would be gaps between the tiles. This changes with the
       // zoom of the browser, or on another screen.
@@ -340,6 +342,7 @@
     </p>
     <p>Emotes: {emoteHint}</p>
     <p role="status">{walkNews}</p>
+    <VoicePanel />
     <MeetingRoom focusMap={() => mapElement.focus()} />
     <div class="buttons">
       <button

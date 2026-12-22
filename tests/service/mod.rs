@@ -17,6 +17,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Message, handshake};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use twominal_lounge::config::Config;
+use twominal_lounge::voice::Voice;
 use twominal_lounge::{database, web};
 
 use crate::support::TestDatabase;
@@ -27,6 +28,8 @@ pub type LiveConnection = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub struct Service {
     pub address: SocketAddr,
+    /// Where apps send voice.
+    pub voice: SocketAddr,
     pub database: TestDatabase,
     /// A way to the database that does not go through the service.
     pub db: Db,
@@ -48,13 +51,22 @@ impl Service {
         let db = database::open(&config.database).await.unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let voice = Voice::reserve(&config).await.unwrap();
+        let voice_address = SocketAddr::new(config.voice.address.unwrap(), config.voice.port);
         let (report, is_up) = watch::channel(true);
         let task = tokio::spawn({
             let db = db.clone();
-            async move { web::serve(listener, &config, db, is_up).await.unwrap() }
+            let relay = voice.commands();
+            async move {
+                tokio::select! {
+                    result = web::serve(listener, &config, db, is_up, relay) => result.unwrap(),
+                    never = voice.run() => never,
+                }
+            }
         });
         Self {
             address,
+            voice: voice_address,
             database,
             db,
             report,
@@ -227,14 +239,25 @@ pub async fn next(connection: &mut LiveConnection) -> Value {
 }
 
 /// Whether a message is only about someone who enters, changes, moves, plays an emote
-/// or leaves, or about a door.
+/// or leaves, about a door, or about who can hear each other.
 pub fn is_news(message: &Value) -> bool {
-    let news = ["person", "moved", "emoted", "left", "door"];
+    let news = ["person", "moved", "emoted", "left", "door", "connected"];
     news.contains(&message["type"].as_str().unwrap())
 }
 
-/// The next message from the service.
+/// The next message from the service, apart from those about voice. They depend on who is
+/// nearby, which most tests are not about.
 pub async fn next_of_any_kind(connection: &mut LiveConnection) -> Value {
+    loop {
+        let message = next_with_voice(connection).await;
+        if message["type"] != "connected" {
+            return message;
+        }
+    }
+}
+
+/// The next message from the service, whatever it is about.
+pub async fn next_with_voice(connection: &mut LiveConnection) -> Value {
     let read = async {
         loop {
             if let Message::Text(text) = connection.next().await.unwrap().unwrap() {

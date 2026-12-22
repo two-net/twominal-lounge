@@ -18,7 +18,10 @@ These steps are for one Linux server with systemd, Docker and the Docker Compose
    database.user = "lounge"
    database.password = "a long password of your own"
    database.host = "database"
+   voice.address = "the public IP address of this server"
    ```
+
+   Browsers send voice straight to `voice.address`. It has to be an IP address, and not a name. If the server is behind a router, use the address of the router, and let it pass port 8081 on to the server.
 
 3. Start the database, and create the account. Enter the password from the config file when it asks:
 
@@ -46,6 +49,10 @@ These steps are for one Linux server with systemd, Docker and the Docker Compose
 
    Each network address can create 20 accounts an hour. Without the header, all visitors together can only create 20. The same happens to visitors who share an address, for example behind a second proxy or a CDN in front of this one.
 
+6. Let everyone reach port 8081, with both UDP and TCP. Voice goes through it, and it is encrypted. A firewall at your hosting provider may need a rule for this too.
+
+   To check it, open the lounge in two browsers that are in different networks, such as a computer and a phone with Wi-Fi turned off. Put both avatars next to each other, unmute one microphone, and listen on the other device.
+
 ## Update
 
 Make a backup first, so that there is a way back:
@@ -56,6 +63,8 @@ git pull
 docker compose up -d --build
 docker compose restart backup
 ```
+
+If your server is from before the lounge had voice, add `voice.address` to `config.toml` first, and open port 8081. Steps 2 and 6 of the set-up explain both. Without them, everything but voice works.
 
 The service applies new migrations by itself. An older version does not start with a database that a newer one has changed, so going back also means restoring that backup.
 

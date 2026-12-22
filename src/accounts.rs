@@ -1,5 +1,6 @@
 //! Accounts, and the devices that are signed in to them.
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::fmt::{self, Display};
 use std::net::IpAddr;
@@ -19,7 +20,7 @@ use crate::cleanup::days_before;
 use crate::config::{Config, is_username};
 use crate::database::has_code;
 use crate::limit::Limit;
-use crate::models::{Appearance, Message, Pet, SignIn, User};
+use crate::models::{Appearance, Block, Message, Pet, SignIn, User};
 
 /// Characters, not bytes (ACC-3).
 const MIN_PASSWORD_CHARS: usize = 12;
@@ -518,6 +519,19 @@ impl Accounts {
             .await?;
         transaction.commit().await?;
         Ok(id)
+    }
+
+    /// Those who a user has blocked, and those who have blocked them. Both are the same to
+    /// everything that keeps the two apart (MOD-1).
+    pub async fn blocks(&self, user_id: u64) -> toasty::Result<HashSet<u64>> {
+        let mut db = self.db.clone();
+        let blocks = Block::filter(Block::fields().blocker_id().eq(user_id));
+        let blocks = blocks.exec(&mut db).await?;
+        let blocked_by = Block::filter(Block::fields().blocked_id().eq(user_id));
+        let blocked_by = blocked_by.exec(&mut db).await?;
+        let blocks = blocks.into_iter().map(|block| block.blocked_id);
+        let blocked_by = blocked_by.into_iter().map(|block| block.blocker_id);
+        Ok(blocks.chain(blocked_by).collect())
     }
 
     /// Tells whose device this is, if it is still signed in, and notes that it

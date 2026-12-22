@@ -4,7 +4,7 @@
   import { statuses } from './status'
   import StatusIcon from './StatusIcon.svelte'
 
-  /** Everyone in the lounge, and what the user can do with each of them (MAP-6). */
+  /** Everyone in the lounge, and what the user can do with each of them (MAP-6, VOC-8). */
   let { id, onwalk, onclose }: {
     id: string
     onwalk: (username: string) => void
@@ -36,6 +36,10 @@
     const others = shown.filter(({ username }) => username !== live.username)
     return (others.find(({ username }) => username === latest) ?? others[0])?.username
   })
+
+  /** How loud the user wants to hear the person whose actions show. */
+  let volume = $derived(live.voice.volumeOf(opened))
+  let connected = $derived(new Set(live.voice.connections.map(({ username }) => username)))
 
   let field: HTMLInputElement
   let list: HTMLElement | undefined
@@ -77,6 +81,8 @@
   function press(event: KeyboardEvent) {
     if (event.ctrlKey || event.metaKey || event.altKey) return
     if (event.key === 'Escape') return onclose()
+    // The arrow keys change the volume there.
+    if (event.target instanceof HTMLInputElement && event.target.type === 'range') return
     const isInField = event.target === field
     const index = entryIndex(event.target as Element)
     if (index < 0 && !isInField) return
@@ -98,6 +104,7 @@
   <span class="details">
     <StatusIcon status={person.status} />
     {statuses[person.status].label} · {live.areas.get(person.username)}
+    {#if connected.has(person.username)}· <strong>Connected</strong>{/if}
   </span>
 {/snippet}
 
@@ -158,6 +165,25 @@
               {@attach (element) => element.scrollIntoView({ block: 'nearest' })}
             >
               <button onclick={() => onwalk(person.username)}>Walk to {person.username}</button>
+              <button
+                onclick={() => live.voice.setVolume(person.username, { isMuted: !volume.isMuted })}
+              >
+                {volume.isMuted ? 'Unmute' : 'Mute'} {person.username} for me
+              </button>
+              <label>
+                Volume for me
+                <input
+                  type="range"
+                  min="0"
+                  max="100"
+                  step="5"
+                  disabled={volume.isMuted}
+                  bind:value={
+                    () => Math.round(volume.level * 100),
+                    (percent) => live.voice.setVolume(person.username, { level: percent / 100 })
+                  }
+                />
+              </label>
             </div>
           {/if}
         {/if}
@@ -266,5 +292,19 @@
     flex-wrap: wrap;
     gap: 0.5rem;
     padding: 0.5rem 0.75rem 0.75rem;
+  }
+
+  .actions label {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.875rem;
+  }
+
+  .actions input {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
   }
 </style>

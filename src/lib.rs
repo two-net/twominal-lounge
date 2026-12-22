@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod cleanup;
 pub mod config;
+pub mod connections;
 pub mod database;
 pub mod doors;
 pub mod health;
@@ -10,6 +11,8 @@ pub mod live;
 pub mod log;
 pub mod map;
 pub mod models;
+pub mod relay;
 pub mod sign_in;
 pub mod visits;
+pub mod voice;
 pub mod web;
