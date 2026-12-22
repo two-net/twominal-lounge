@@ -4,4 +4,19 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+form_urlencoded = "1"
+jiff = "1"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio-postgres = "0.7"
+toasty = { version = "0.12", features = ["jiff", "migration", "postgresql", "serde"] }
+toasty-core = "0.12"
+toasty-driver-postgresql = "0.12"
 toml = "1"
+
+[dev-dependencies]
+postgresql_embedded = { version = "0.22", features = ["tokio"] }
+
+# Toasty's macros mention this system, which the compiler does not know yet.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("qnx"))'] }

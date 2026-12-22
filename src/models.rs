@@ -1,0 +1,212 @@
+//! Everything the service stores (DAT-1).
+//!
+//! The database schema and its migrations are generated from these types and
+//! never written by hand (DB-2). After a change here, run
+//!
+//! ```text
+//! toasty migrate generate --name what_changed
+//! ```
+//!
+//! and commit the new files in `toasty/` with it. The tool comes from
+//! `cargo install toasty-cli --version 0.12.0`. Services apply the new
+//! migration the next time they start.
+//!
+//! - Make a new field an `Option`, or add it to [`Avatar`] or [`Settings`]. A
+//!   migration cannot fill in a required column for rows that already exist.
+//! - PostgreSQL does not know how the tables are linked. Toasty deletes linked
+//!   rows itself, following the relations below, so delete through these types.
+
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use toasty::{Deferred, Embed, Json, Model};
+
+#[derive(Debug, Model)]
+pub struct User {
+    #[key]
+    #[auto]
+    pub id: u64,
+    /// The name as its owner writes it, which is the name others see.
+    pub username: String,
+    /// The name in lowercase, so that it is unique regardless of capitals.
+    #[unique]
+    pub username_lower: String,
+    pub password_hash: String,
+    pub recovery_code_hash: String,
+    #[column(type = jsonb)]
+    #[default(Json(Avatar::default()))]
+    pub avatar: Json<Avatar>,
+    /// The level is worked out from this and never stored (DAT-3).
+    #[default(0)]
+    pub total_exp: u64,
+    #[column(type = jsonb)]
+    #[default(Json(Settings::default()))]
+    pub settings: Json<Settings>,
+    #[default(Timestamp::now())]
+    pub signed_up_at: Timestamp,
+    pub last_visit_at: Option<Timestamp>,
+    pub muted_until: Option<Timestamp>,
+    pub banned_until: Option<Timestamp>,
+
+    #[has_many]
+    pub sign_ins: Deferred<Vec<SignIn>>,
+    #[has_many(pair = owner)]
+    pub pets: Deferred<Vec<Pet>>,
+    #[has_many(pair = sender)]
+    pub sent_messages: Deferred<Vec<Message>>,
+    #[has_many(pair = blocker)]
+    pub blocks: Deferred<Vec<Block>>,
+    #[has_many(pair = blocked)]
+    pub blocked_by: Deferred<Vec<Block>>,
+    #[has_many(pair = reporter)]
+    pub reports_made: Deferred<Vec<Report>>,
+    #[has_many(pair = reported)]
+    pub reports_received: Deferred<Vec<Report>>,
+}
+
+/// How a user's avatar looks: one ready-made part of each kind, and its colors.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Avatar {
+    pub skin: String,
+    pub hair: String,
+    pub outfit: String,
+    pub colors: Vec<String>,
+}
+
+/// The settings that follow a user to every device.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: Theme,
+    pub push_to_talk: bool,
+    pub push_to_talk_key: String,
+    /// Percent.
+    pub voice_volume: u8,
+    /// Percent.
+    pub effects_volume: u8,
+    pub reduced_motion: ReducedMotion,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: Theme::System,
+            push_to_talk: false,
+            push_to_talk_key: "V".to_owned(),
+            voice_volume: 100,
+            effects_volume: 50,
+            reduced_motion: ReducedMotion::System,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    System,
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReducedMotion {
+    System,
+    On,
+    Off,
+}
+
+/// A device that is signed in.
+#[derive(Debug, Model)]
+pub struct SignIn {
+    #[key]
+    #[auto]
+    pub id: u64,
+    #[index]
+    pub user_id: u64,
+    #[belongs_to]
+    pub user: Deferred<User>,
+    #[unique]
+    pub token_hash: Vec<u8>,
+    pub device_name: String,
+    #[default(Timestamp::now())]
+    pub last_used_at: Timestamp,
+}
+
+/// A user has at most one pet of each kind.
+#[derive(Debug, Model)]
+#[unique(owner_id, kind)]
+pub struct Pet {
+    #[key]
+    #[auto]
+    pub id: u64,
+    pub owner_id: u64,
+    #[belongs_to]
+    pub owner: Deferred<User>,
+    pub kind: String,
+    /// Empty once an admin has cleared it.
+    pub name: Option<String>,
+    pub is_out: bool,
+}
+
+/// A lounge or direct message. Nearby messages are never stored (DAT-2).
+#[derive(Debug, Model)]
+pub struct Message {
+    #[key]
+    #[auto]
+    pub id: u64,
+    #[index]
+    pub sender_id: u64,
+    #[belongs_to]
+    pub sender: Deferred<User>,
+    pub recipient: Recipient,
+    pub text: String,
+    #[default(Timestamp::now())]
+    pub sent_at: Timestamp,
+}
+
+/// Who a message is for.
+///
+/// This is not a relation on purpose. Toasty empties an optional relation when
+/// the other side is deleted, and a direct message without a recipient would
+/// look like one for the whole lounge.
+#[derive(Debug, Clone, PartialEq, Embed)]
+pub enum Recipient {
+    Lounge,
+    User { id: u64 },
+}
+
+#[derive(Debug, Model)]
+#[key(blocker_id, blocked_id)]
+pub struct Block {
+    pub blocker_id: u64,
+    #[belongs_to]
+    pub blocker: Deferred<User>,
+    #[index]
+    pub blocked_id: u64,
+    #[belongs_to]
+    pub blocked: Deferred<User>,
+}
+
+#[derive(Debug, Model)]
+pub struct Report {
+    #[key]
+    #[auto]
+    pub id: u64,
+    #[index]
+    pub reporter_id: u64,
+    #[belongs_to]
+    pub reporter: Deferred<User>,
+    #[index]
+    pub reported_id: u64,
+    #[belongs_to]
+    pub reported: Deferred<User>,
+    pub reason: String,
+    pub note: Option<String>,
+    /// A copy of the reported message, which stays after the original is gone.
+    pub message_text: Option<String>,
+    #[default(Timestamp::now())]
+    pub reported_at: Timestamp,
+    /// Empty until an admin has dealt with the report.
+    pub outcome: Option<String>,
+}
