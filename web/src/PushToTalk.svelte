@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { elsewhere, isDesktop } from './elsewhere.svelte'
+  import KeyElsewhere from './KeyElsewhere.svelte'
   import { isFree, keyLabel, keyName } from './keys'
   import { live } from './live.svelte'
   import { post } from './post'
@@ -15,6 +17,9 @@
   let isSaving = false
   /** Whether the next key that the user presses is the new one. */
   let isChoosing = $state(false)
+  $effect(() => {
+    if (isChoosing) return elsewhere.pause()
+  })
   /** What has become of a change. */
   let news = $state('')
 
@@ -93,6 +98,7 @@
     {isChoosing ? 'Press the new key, or Escape to cancel' : 'Change the key'}
   </button>
   <p role="status">{news}</p>
+  {#if isDesktop}<KeyElsewhere />{/if}
 </div>
 
 <style>

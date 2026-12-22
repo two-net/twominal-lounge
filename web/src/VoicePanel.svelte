@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
+  import { elsewhere, isDesktop } from './elsewhere.svelte'
   import { isTextField, keyLabel, keyName } from './keys'
   import { live } from './live.svelte'
 
@@ -20,20 +22,45 @@
   function press(event: KeyboardEvent) {
     if (!voice.pushToTalk.is_on) return
     // These belong to the browser. On a Mac, the key would never be reported as up.
-    if (event.ctrlKey || event.metaKey || event.altKey) return voice.release()
+    if (event.ctrlKey || event.metaKey || event.altKey) return voice.release('key')
     if (keyName(event.code) !== voice.pushToTalk.key || isTextField(event.target)) return
     event.preventDefault()
     // The key may be down for another reason, for example because it was just chosen.
-    if (!event.repeat) voice.hold()
+    if (!event.repeat) voice.hold('key')
   }
 
   function release(event: KeyboardEvent) {
-    if (keyName(event.code) === voice.pushToTalk.key) voice.release()
+    if (keyName(event.code) === voice.pushToTalk.key) voice.release('key')
   }
 
-  /** From here on, the key would type. */
+  /** From here on, the keys would type. */
   function moveFocus(event: FocusEvent) {
-    if (isTextField(event.target)) voice.release()
+    if (!isTextField(event.target)) return
+    voice.release('key')
+    voice.release('key_elsewhere')
+  }
+
+  /** The key for other apps also works in this one, with the same exception (PTT-7). */
+  function changeElsewhere(isHeld: boolean) {
+    // The desktop app has waited for the last word already.
+    if (!isHeld) return voice.release('key_elsewhere', true)
+    // On a Mac, the page still has the focus while the app is hidden.
+    const isInFront = document.hasFocus() && !document.hidden
+    const isTyping = isInFront && isTextField(document.activeElement)
+    if (!isTyping && !elsewhere.isChoosing) voice.hold('key_elsewhere')
+  }
+
+  $effect(() => {
+    if (isDesktop && voice.pushToTalk.is_on) return elsewhere.watch(changeElsewhere)
+  })
+
+  $effect(() => {
+    if (elsewhere.isWatched) untrack(() => voice.prepare())
+  })
+
+  /** The app does not always lose the focus when it is hidden, but the key is gone (PTT-6). */
+  function changeVisibility() {
+    if (document.hidden) voice.release('key', true)
   }
 </script>
 
@@ -41,8 +68,10 @@
   onkeydown={press}
   onkeyup={release}
   onfocusin={moveFocus}
-  onblur={() => voice.release(true)}
+  onblur={() => voice.release('key', true)}
+  onfocus={() => elsewhere.retry()}
 />
+<svelte:document onvisibilitychange={changeVisibility} />
 
 <div class="voice">
   <p role="status">{connected}</p>

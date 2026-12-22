@@ -1,0 +1,51 @@
+# The desktop app. It is not part of the service, so it has a lock file of its own.
+#
+# To try it on Windows, start the service on this computer, and then run `cargo tauri dev` here.
+#
+# On macOS, users only stay signed in if the address starts with https, so put a proxy in front
+# of the service. Permissions would go to the terminal with `cargo tauri dev`, so make an app:
+#
+#     cargo tauri build --debug --bundles app \
+#         --config '{"build":{"frontendDist":"https://YOUR-ADDRESS"}}'
+[package]
+name = "twominal-lounge-desktop"
+version = "0.1.0"
+edition = "2024"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+# Only for its table of keys. Tauri uses it already.
+tao = { version = "0.38", default-features = false, features = ["rwh_06", "serde"] }
+tauri = { version = "2", features = [] }
+
+# Tauri uses all of these already.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGRemoteOperation",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "bitflags",
+    "NSObject",
+    "NSProcessInfo",
+    "NSString",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = true

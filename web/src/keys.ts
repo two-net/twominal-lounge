@@ -54,6 +54,17 @@ export function keyLabel(name: string): string {
   return name.replace(/(?<=[a-z])(?=[A-Z\d])/g, ' ')
 }
 
+/** What the user calls keys that they hold together, for example `Control Left + Space`. */
+export function keysLabel(codes: string[]): string {
+  const isMac = navigator.userAgent.includes('Mac OS X')
+  return codes
+    .map((code) => {
+      const name = isMac ? code.replace(/^Alt/, 'Option') : code
+      return keyLabel(keyName(name.replace(/^Meta/, isMac ? 'Command' : 'Windows')))
+    })
+    .join(' + ')
+}
+
 /** Input fields that the user does not type in. */
 const controls = ['button', 'checkbox', 'color', 'file', 'image', 'radio', 'range', 'reset', 'submit']
 

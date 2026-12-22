@@ -1,3 +1,5 @@
+import { isDesktop } from './elsewhere.svelte'
+
 /** What the browser has to ask the user for. */
 export type InputName = 'microphone' | 'camera'
 
@@ -21,7 +23,8 @@ export async function explain(device: InputName, error: DOMException): Promise<s
 }
 
 async function howToAllow(device: InputName, error: DOMException): Promise<string> {
-  const state = await permission(device)
+  // The desktop app itself has nothing against it.
+  const state = isDesktop ? 'granted' : await permission(device)
   // Only Chrome and Edge say that it was the system. In the others, it shows because the
   // browser has nothing against it.
   if (/system/i.test(error.message) || state === 'granted') {
@@ -45,6 +48,7 @@ async function permission(device: InputName): Promise<PermissionState | undefine
 }
 
 function browser(): string {
+  if (isDesktop) return 'Twominal Lounge'
   // The names of the others are in there too, so the order matters.
   const { userAgent } = navigator
   if (userAgent.includes('Edg/')) return 'Edge'

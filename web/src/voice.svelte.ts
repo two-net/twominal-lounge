@@ -33,6 +33,9 @@ export interface PushToTalk {
   key: string
 }
 
+/** Which key for push to talk: the one in the app, or the one for other apps (PTT-7). */
+type Key = 'key' | 'key_elsewhere'
+
 /** What this needs from the live connection. */
 interface Surroundings {
   /** Sends an offer to the service, which answers with {@link Voice.accept}. */
@@ -115,8 +118,8 @@ export class Voice {
   #speakingAt = 0
   #timer: ReturnType<typeof setTimeout> | undefined
   #microphone: MediaStreamTrack | undefined
-  /** Whether the user holds the key for push to talk. */
-  #isHeld = false
+  /** The keys for push to talk that the user holds. */
+  #held = new Set<Key>()
   /** Mutes the microphone a moment after that. */
   #lastWord: ReturnType<typeof setTimeout> | undefined
   /** Lets go of the microphone. */
@@ -128,20 +131,25 @@ export class Voice {
     this.#surroundings = surroundings
   }
 
-  /** Starts at the beginning of a visit. */
+  /** Starts at the beginning of a visit, or over again during one. */
   open(settings: VoiceSettings) {
-    this.close()
+    this.#reset()
     this.#settings = settings
     this.#connect()
   }
 
   /** Ends everything at the end of a visit, and lets go of the microphone and the camera. */
   close() {
+    this.#reset()
+    this.#releaseMicrophone?.()
+    this.#setMicrophone(undefined)
+  }
+
+  /** Leaves the microphone open but muted, because of what {@link prepare} says. */
+  #reset() {
     this.#settings = undefined
     this.#disconnect()
     this.mute()
-    this.#releaseMicrophone?.()
-    this.#setMicrophone(undefined)
     this.turnOffCamera()
     this.connections = []
     this.isInterrupted = this.isBlocked = false
@@ -176,11 +184,20 @@ export class Voice {
     this.pushToTalk = pushToTalk
   }
 
-  /** The user has pressed the key for push to talk. The browser asks them the first time. */
-  hold() {
+  /**
+   * Opens the microphone, but leaves it muted until the user holds a key. On a Mac, it does
+   * not open while the window does not show, so it would be too late to wait for the key that
+   * works in other apps.
+   */
+  prepare() {
+    if (this.pushToTalk.is_on && !this.#microphone) this.#openMicrophone()
+  }
+
+  /** The user has pressed a key for push to talk. The browser asks them the first time. */
+  hold(key: Key) {
     if (!this.pushToTalk.is_on) return
     clearTimeout(this.#lastWord)
-    this.#isHeld = true
+    this.#held.add(key)
     if (this.isMuted) this.#openMicrophone()
   }
 
@@ -188,15 +205,17 @@ export class Voice {
    * The user has released the key, or it does not count any more. If the browser is asking
    * for the microphone, it goes on: most users have to let go of the key to answer.
    */
-  release(isAtOnce = false) {
+  release(key: Key, isAtOnce = false) {
     if (!this.pushToTalk.is_on) return
+    const wasHeld = this.#held.delete(key)
+    // The other key keeps the microphone open.
+    if (this.#held.size) return
     if (isAtOnce) {
       clearTimeout(this.#lastWord)
       this.#stopSending()
-    } else if (this.#isHeld) {
+    } else if (wasHeld) {
       this.#lastWord = setTimeout(() => this.#stopSending(), LAST_WORD_MS)
     }
-    this.#isHeld = false
   }
 
   #openMicrophone() {
@@ -210,7 +229,7 @@ export class Voice {
   /** Also takes over from another microphone, and nobody has to connect again (SET-1). */
   #receiveMicrophone({ track, problem }: Opened) {
     const { isAsking } = this
-    const isWanted = isAsking && (!this.pushToTalk.is_on || this.#isHeld)
+    const isWanted = isAsking && (!this.pushToTalk.is_on || !!this.#held.size)
     this.isAsking = false
     this.#setMicrophone(track)
     if (!track) {
@@ -235,12 +254,12 @@ export class Voice {
     this.#send(this.#microphoneSender, this.#microphone!)
   }
 
-  /** Also ends what holding the key has begun, so the user has to press it again. */
+  /** Also ends what holding a key has begun, so the user has to press it again. */
   mute(notice = '') {
     // The visit has ended before the user has answered, or they are away.
     if (this.isAsking) this.#releaseMicrophone?.()
     this.isAsking = false
-    this.#isHeld = false
+    this.#held.clear()
     clearTimeout(this.#lastWord)
     this.#stopSending(notice)
   }
