@@ -56,6 +56,15 @@ export function seatFacing({ x, y }: Tile): Facing | undefined {
   return seats[character(x, y)]
 }
 
+/** The name of the area that a tile is in. Doorways belong to the lounge floor. */
+export function areaName({ x, y }: Tile): string {
+  const area = map.areas.find(
+    (area) =>
+      x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height,
+  )
+  return area?.name ?? 'Lounge floor'
+}
+
 /**
  * Whether an avatar can walk to a tile next to it. This is not about sitting down, so
  * no way leads across a seat.
@@ -115,5 +124,20 @@ export function findPath(from: Tile, to: Tile): Tile[] {
 
   const path: Tile[] = []
   for (let tile = best; tile !== from; tile = previous.get(index(tile))!) path.unshift(tile)
+  return path
+}
+
+/**
+ * The shortest way to someone, without the tile where it starts. It ends beside them,
+ * or the avatars would cover each other. Only if that is in another area, such as in the
+ * doorway of their room, it goes all the way: people in different areas are never
+ * connected (VOC-1).
+ */
+export function findPathTo(from: Tile, person: Tile): Tile[] {
+  // Nobody can walk across a seat, so the way to someone who sits ends beside them.
+  const path = findPath(from, person)
+  const end = path.at(-1)
+  const beside = path.at(-2) ?? from
+  if (end?.x === person.x && end.y === person.y && areaName(beside) === areaName(person)) path.pop()
   return path
 }

@@ -5,6 +5,7 @@
   import { margin } from './furniture'
   import { live, type Person } from './live.svelte'
   import { character, height, isFree, map, width, type Facing } from './map'
+  import PeopleList from './PeopleList.svelte'
   import { Sprites, type Stride } from './sprites'
   import type { Me, Other } from './walking'
 
@@ -43,7 +44,11 @@
   let couldNotSignOut = $state(false)
   /** What the user is doing in a dialog. */
   let doing = $state<'change_avatar' | 'change_pet' | 'delete_account'>()
+  let isListOpen = $state(false)
+  /** What has become of the walk to someone. */
+  let walkNews = $state('')
   let mapElement: HTMLElement
+  let listButton: HTMLElement
   /** The top left corner of what is on the screen, in tiles. */
   let camera = { x: 0, y: 0 }
   /** The exact size of a tile on the page. */
@@ -66,6 +71,24 @@
     mapElement.focus()
   }
 
+  function closeList() {
+    isListOpen = false
+    listButton.focus()
+  }
+
+  /** The focus goes back to the map, so that the keys work on the way and after it. */
+  function walkToPerson(username: string) {
+    live.walkToPerson(username, (how) => {
+      walkNews = {
+        arrived: `You have reached ${username}.`,
+        left: `${username} has left the lounge.`,
+        stopped: '',
+      }[how]
+    })
+    walkNews = `Walking to ${username}…`
+    mapElement.focus()
+  }
+
   function press(event: KeyboardEvent) {
     // These belong to the browser. On a Mac, the keys that are down would never be
     // reported as up.
@@ -76,7 +99,10 @@
     if (!direction && !emote && !isInteract) return
     event.preventDefault()
     if (event.repeat) return
-    if (direction) live.walker?.press(direction)
+    if (direction) {
+      walkNews = ''
+      live.walker?.press(direction)
+    }
     if (emote) live.walker?.react(emote)
     if (isInteract) live.walker?.interact()
   }
@@ -88,6 +114,7 @@
 
   function click(event: PointerEvent) {
     if (event.button !== 0) return
+    walkNews = ''
     live.walker?.walkTo({
       x: Math.floor(camera.x + event.offsetX / tileSize),
       y: Math.floor(camera.y + event.offsetY / tileSize),
@@ -241,23 +268,29 @@
 
 <main>
   <h1 class="for-screen-readers">Twominal Lounge</h1>
-  <!-- An application handles keys and clicks by itself, but Svelte does not know that. -->
-  <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
-  <div
-    class="map"
-    tabindex="0"
-    role="application"
-    aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D. Press E beside a chair or sofa to sit. Emotes: {emoteHint}."
-    onkeydown={press}
-    onkeyup={release}
-    onblur={() => live.walker?.releaseAll()}
-    onpointerdown={click}
-    {@attach (element) => {
-      mapElement = element
-      mapElement.focus()
-    }}
-  >
-    <canvas {@attach start}></canvas>
+  <div class="row">
+    <!-- An application handles keys and clicks by itself, but Svelte does not know that. -->
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+    <div
+      class="map"
+      tabindex="0"
+      role="application"
+      aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D. Press E beside a chair or sofa to sit. Emotes: {emoteHint}."
+      onkeydown={press}
+      onkeyup={release}
+      onblur={() => live.walker?.releaseAll()}
+      onpointerdown={click}
+      {@attach (element) => {
+        mapElement = element
+        mapElement.focus()
+      }}
+    >
+      <canvas {@attach start}></canvas>
+    </div>
+
+    {#if isListOpen}
+      <PeopleList id="people" onwalk={walkToPerson} onclose={closeList} />
+    {/if}
   </div>
 
   <div class="panel">
@@ -267,7 +300,18 @@
       or sofa to sit.
     </p>
     <p>Emotes: {emoteHint}</p>
+    <p role="status">{walkNews}</p>
     <div class="buttons">
+      <button
+        aria-expanded={isListOpen}
+        aria-controls={isListOpen ? 'people' : undefined}
+        onclick={() => (isListOpen = !isListOpen)}
+        {@attach (element) => {
+          listButton = element
+        }}
+      >
+        People ({live.people.length})
+      </button>
       <button onclick={() => (doing = 'change_avatar')}>Change avatar</button>
       <button onclick={() => (doing = 'change_pet')}>Change pet</button>
       <button onclick={signOut}>Sign out</button>
@@ -299,10 +343,16 @@
     inset: 0;
   }
 
+  .row {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+  }
+
   .map {
     position: relative;
     flex: 1;
-    min-height: 0;
+    min-width: 0;
   }
 
   /* Inside, because the map goes up to the edge of the page. */

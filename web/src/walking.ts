@@ -1,5 +1,13 @@
 import { EMOTE_MS, type Emote } from './emotes'
-import { canStep, directions, findPath, seatFacing, type Facing, type Tile } from './map'
+import {
+  canStep,
+  directions,
+  findPath,
+  findPathTo,
+  seatFacing,
+  type Facing,
+  type Tile,
+} from './map'
 
 /**
  * Where someone is, or will be at the end of the step that they are taking. Whoever is
@@ -131,6 +139,21 @@ export interface Surroundings {
 }
 
 /**
+ * How a walk to someone ends: beside them, because they have left the lounge, or because
+ * the user has done something else.
+ */
+export type WalkEnd = 'arrived' | 'left' | 'stopped'
+
+/** Someone that the user walks to. */
+interface Target {
+  /** Where this person is by now, or nothing if they have left. */
+  find: () => Tile | undefined
+  /** Where the path leads to. */
+  tile?: Tile
+  onend: (how: WalkEnd) => void
+}
+
+/**
  * The avatar of the user. It walks at once and tells the service about it, which
  * puts it back if that was not possible.
  */
@@ -140,8 +163,9 @@ export class Me extends Walker {
   #held: Facing[] = []
   /** A key that was pressed since the last step, even if it is up again. */
   #pressed: Facing | undefined
-  /** The way to the spot that the user has clicked. */
+  /** The way to the spot that the user has clicked, or to `#target`. */
   #path: Tile[] = []
+  #target: Target | undefined
   /** Whether the user wants to sit down after this step. */
   #wantsSeat = false
   /** Where the avatar has sat down from. */
@@ -157,7 +181,7 @@ export class Me extends Walker {
     this.#surroundings = surroundings
   }
 
-  /** The tile that the avatar is on its way to after a click. */
+  /** The tile that the avatar is on its way to, unless the user steers it with the keys. */
   get goal(): Tile | undefined {
     return this.#path.at(-1)
   }
@@ -178,7 +202,17 @@ export class Me extends Walker {
 
   /** Walks to a tile, or as close to it as possible (MAP-2). */
   walkTo(tile: Tile) {
+    this.#stop()
     this.#path = findPath(this.#spot, tile)
+  }
+
+  /**
+   * Walks to someone, and follows them if they walk on (MAP-6). `onend` is called once,
+   * when that is over.
+   */
+  walkToPerson(find: Target['find'], onend: Target['onend']) {
+    this.#stop()
+    this.#target = { find, onend }
   }
 
   /** Sits down, if there is a free seat beside the avatar (MAP-7). */
@@ -193,7 +227,7 @@ export class Me extends Walker {
 
   putBack(spot: Spot) {
     this.#spot = spot
-    this.#path = []
+    this.#stop()
     this.jump(spot)
   }
 
@@ -230,7 +264,7 @@ export class Me extends Walker {
       this.#besideSeat = this.#spot
       // Keys that are still down would make the avatar stand up again.
       this.releaseAll()
-      this.#path = []
+      this.#stop()
       return seat
     }
 
@@ -239,7 +273,7 @@ export class Me extends Walker {
     const horizontal = keys.findLast((key) => key === 'left' || key === 'right')
     const vertical = keys.findLast((key) => key === 'up' || key === 'down')
     if (horizontal || vertical) {
-      this.#path = []
+      this.#stop()
       const x = horizontal ? directions[horizontal].x : 0
       const y = vertical ? directions[vertical].y : 0
       // Along a wall, only one of the two keys leads somewhere.
@@ -247,8 +281,30 @@ export class Me extends Walker {
       return step ?? this.#standUp() ?? this.#turn(keys.at(-1)!)
     }
 
+    this.#follow()
     const tile = this.#path.shift()
     return tile && this.#step(tile.x - this.#spot.x, tile.y - this.#spot.y)
+  }
+
+  /** Keeps the path leading to the person that the user walks to, if there is one. */
+  #follow() {
+    const target = this.#target
+    if (!target) return
+    const tile = target.find()
+    if (!tile) return this.#stop('left')
+    if (tile.x !== target.tile?.x || tile.y !== target.tile.y) {
+      target.tile = tile
+      this.#path = findPathTo(this.#spot, tile)
+    }
+    if (!this.#path.length) this.#stop('arrived')
+  }
+
+  /** Forgets where the avatar was going. */
+  #stop(how: WalkEnd = 'stopped') {
+    const target = this.#target
+    this.#target = undefined
+    this.#path = []
+    target?.onend(how)
   }
 
   #step(x: number, y: number): Spot | undefined {

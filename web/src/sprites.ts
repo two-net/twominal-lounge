@@ -3,8 +3,8 @@ import type { Look } from './appearance'
 import AvatarPicture from './AvatarPicture.svelte'
 import { animate, gestures, type Emote, type Gesture } from './emotes'
 import { drawFurniture, margin } from './furniture'
-import type { PersonStatus } from './live.svelte'
 import { character, type Facing } from './map'
+import { statuses, type PersonStatus } from './status'
 
 /** The size of `AvatarPicture`, and how far down the feet are. */
 const AVATAR_WIDTH = 64
@@ -50,11 +50,6 @@ const MOST_PICTURES = 400
 const MOST_EMOTES = 200
 
 const FONT = 'system-ui, sans-serif'
-
-const statuses: Record<PersonStatus, string> = {
-  available: 'Available',
-  in_meeting: 'In a meeting',
-}
 
 /**
  * Pictures that are drawn once and then copied to the map in every frame, which is
@@ -206,7 +201,7 @@ export class Sprites {
       const size = this.tile * 0.26
       const nameFont = `600 ${size}px ${FONT}`
       const smallFont = `${size * 0.85}px ${FONT}`
-      const small = `${statuses[status]} · Level ${level}`
+      const small = `${statuses[status].label} · Level ${level}`
 
       const [, measure] = picture(1, 1)
       measure.font = nameFont
@@ -248,7 +243,6 @@ function drawShadow(context: CanvasRenderingContext2D, x: number, y: number, sca
   context.fill()
 }
 
-/** The icons have different shapes too, because color is never the only signal. */
 function drawStatus(
   context: CanvasRenderingContext2D,
   status: PersonStatus,
@@ -256,20 +250,13 @@ function drawStatus(
   y: number,
   radius: number,
 ) {
-  context.beginPath()
-  if (status === 'available') {
-    context.fillStyle = '#5fd08a'
-    context.arc(x, y, radius, 0, 2 * Math.PI)
-    context.fill()
-    return
-  }
-  // A speech bubble
-  context.fillStyle = '#f5b04c'
-  context.roundRect(x - radius, y - radius, 2 * radius, 1.5 * radius, radius * 0.4)
-  context.moveTo(x - radius * 0.5, y + radius * 0.4)
-  context.lineTo(x - radius * 0.5, y + radius * 1.1)
-  context.lineTo(x + radius * 0.3, y + radius * 0.4)
-  context.fill()
+  const { color, icon } = statuses[status]
+  context.save()
+  context.translate(x, y)
+  context.scale(radius, radius)
+  context.fillStyle = color
+  context.fill(new Path2D(icon))
+  context.restore()
 }
 
 function picture(width: number, height: number): [HTMLCanvasElement, CanvasRenderingContext2D] {

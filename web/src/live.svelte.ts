@@ -1,6 +1,9 @@
+import { SvelteMap } from 'svelte/reactivity'
 import type { Appearance } from './appearance'
 import type { Emote } from './emotes'
-import { Me, Other, type Spot } from './walking'
+import { areaName } from './map'
+import type { PersonStatus } from './status'
+import { Me, Other, type Spot, type WalkEnd } from './walking'
 
 /** The settings that the service sends to its apps. See `src/live.rs`. */
 export interface AppSettings {
@@ -14,9 +17,6 @@ export interface Person extends Appearance {
   level: number
   status: PersonStatus
 }
-
-/** Tells others whether someone is free (STA-1). */
-export type PersonStatus = 'available' | 'in_meeting'
 
 type ServiceMessage =
   | { type: 'welcome'; username: string; settings: AppSettings; people: (Person & Spot)[] }
@@ -54,6 +54,11 @@ class Live {
   people = $state.raw<Person[]>([])
   /** The user of this app, as everyone sees them. */
   me = $derived(this.people.find((person) => person.username === this.username))
+  /**
+   * The name of the area that everyone is in, by username. Unlike the exact place, this
+   * changes rarely, so Svelte can watch it.
+   */
+  areas = new SvelteMap<string, string>()
   /** Where the user of this app is. */
   walker: Me | undefined
   /** Where everyone else is, by username. */
@@ -75,6 +80,7 @@ class Live {
     // The next visit starts at the entrance.
     this.walker = undefined
     this.others.clear()
+    this.areas.clear()
     this.#putBacks = 0
     // The address has no scheme on purpose: from an https page, the browser
     // then always makes an encrypted connection.
@@ -98,6 +104,7 @@ class Live {
         for (const username of this.others.keys()) {
           if (!message.people.some((person) => person.username === username)) {
             this.others.delete(username)
+            this.areas.delete(username)
           }
         }
         for (const person of message.people) this.#place(person.username, person)
@@ -121,6 +128,7 @@ class Live {
       case 'left':
         this.people = this.#without(message.username)
         this.others.delete(message.username)
+        this.areas.delete(message.username)
         break
       case 'signed_out':
       case 'first_visit':
@@ -132,11 +140,17 @@ class Live {
     }
   }
 
+  /** Walks to someone, and tells how that ends (MAP-6). */
+  walkToPerson(username: string, onend: (how: WalkEnd) => void) {
+    this.walker?.walkToPerson(() => this.others.get(username)?.tile, onend)
+  }
+
   #without(username: string) {
     return this.people.filter((person) => person.username !== username)
   }
 
   #place(username: string, spot: Spot) {
+    this.areas.set(username, areaName(spot))
     if (username === this.username) {
       // After that, this app knows first. The service only speaks up if it does not
       // agree.
