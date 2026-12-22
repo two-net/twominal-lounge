@@ -1,0 +1,126 @@
+//! The network port, and what the service answers on it: the web app and the
+//! live connection.
+//!
+//! The service speaks plain http. The hosting in front of it provides the https
+//! address, which encrypts the web app and the live connection alike (SEC-1).
+
+use std::error::Error;
+use std::fmt::{self, Display};
+use std::io;
+use std::net::SocketAddr;
+
+use axum::Router;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::{StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use rust_embed::Embed;
+use tokio::net::{TcpListener, TcpSocket};
+
+use crate::config::{self, Config};
+use crate::live;
+
+/// Connections that can wait until the service accepts them.
+const BACKLOG: u32 = 1024;
+
+/// The files of the web app, which `build.rs` puts together.
+#[derive(Embed)]
+#[folder = "$OUT_DIR/web"]
+struct WebApp;
+
+/// The configured port, reserved for this program.
+///
+/// Reserving it is a step of its own, so that a second copy of the program
+/// stops before it touches the database (ARC-4), and yet nobody can connect
+/// until the database is ready (DB-3).
+pub struct Port {
+    address: SocketAddr,
+    socket: TcpSocket,
+}
+
+impl Port {
+    pub fn reserve(config: &config::Server) -> Result<Self, PortError> {
+        let address = SocketAddr::new(config.address, config.port);
+        let reserve = || {
+            let socket = match address {
+                SocketAddr::V4(_) => TcpSocket::new_v4()?,
+                SocketAddr::V6(_) => TcpSocket::new_v6()?,
+            };
+            // Without this, Linux and macOS refuse the port for a while after
+            // a restart. On Windows, it would let two programs share the port.
+            #[cfg(unix)]
+            socket.set_reuseaddr(true)?;
+            socket.bind(address)?;
+            Ok(socket)
+        };
+        match reserve() {
+            Ok(socket) => Ok(Self { address, socket }),
+            Err(error) => Err(PortError::new(address, &error)),
+        }
+    }
+
+    /// Lets people connect.
+    pub fn open(self) -> Result<TcpListener, PortError> {
+        self.socket
+            .listen(BACKLOG)
+            .map_err(|error| PortError::new(self.address, &error))
+    }
+}
+
+/// Why the port could not be used, ready to show to the operator.
+#[derive(Debug)]
+pub struct PortError(String);
+
+impl PortError {
+    fn new(address: SocketAddr, error: &io::Error) -> Self {
+        Self(format!(
+            "Cannot listen on {}, port {}: {error}. These are `server.address` and `server.port` \
+             in the config file",
+            address.ip(),
+            address.port()
+        ))
+    }
+}
+
+impl Display for PortError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for PortError {}
+
+/// Answers everyone who connects, for as long as the service runs.
+pub async fn serve(listener: TcpListener, config: &Config) -> io::Result<()> {
+    axum::serve(listener, router(config)).await
+}
+
+fn router(config: &Config) -> Router {
+    Router::new()
+        .route("/live", get(live::connect))
+        .with_state(live::welcome(config))
+        .fallback(get(file))
+}
+
+/// Answers with a file of the web app.
+async fn file(uri: Uri) -> Response {
+    let path = match uri.path().trim_start_matches('/') {
+        "" => "index.html",
+        path => path,
+    };
+    let Some(file) = WebApp::get(path) else {
+        return (StatusCode::NOT_FOUND, "There is nothing at this address").into_response();
+    };
+    // The names in this folder change with the contents. Everything else has to
+    // be checked each time, or a reload could bring back an old version.
+    let caching = if path.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    let headers = [
+        (CONTENT_TYPE, file.metadata.mimetype()),
+        (CACHE_CONTROL, caching),
+    ];
+    (headers, file.data).into_response()
+}

@@ -1,5 +1,6 @@
 //! A temporary PostgreSQL server for tests. The first run downloads it.
 
+use std::net::TcpListener;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -9,6 +10,12 @@ use tokio_postgres::{Client, NoTls};
 
 /// Has every symbol that means something in a URL.
 pub const PASSWORD: &str = r#"hunter2 é%41:/?#[]@!$&()*+,;="\"#;
+
+/// A port on this computer that nothing uses at the moment.
+pub fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
 
 /// An account that can create databases, and a database that does not exist yet.
 pub struct TestDatabase {
@@ -35,12 +42,14 @@ impl TestDatabase {
         format!("\"{}\"", self.name.replace('"', "\"\""))
     }
 
-    /// The text of a config file that uses this database.
+    /// The text of a config file that uses this database and a free port.
     pub fn config(&self) -> String {
         let port = self.server.settings().port;
         let name = &self.name;
+        let server_port = free_port();
         format!(
-            "database.port = {port}\ndatabase.name = '{name}'\ndatabase.user = '{name}'\n\
+            "server.address = '127.0.0.1'\nserver.port = {server_port}\n\
+             database.port = {port}\ndatabase.name = '{name}'\ndatabase.user = '{name}'\n\
              database.password = '{PASSWORD}'\n"
         )
     }

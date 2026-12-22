@@ -35,7 +35,13 @@ database.password = ""
 
 # --- Server ---
 
-# Network address the service listens on
+# Network address the service listens on.
+#
+# The service itself speaks plain http. The hosting in front of it has to provide
+# the https address, and has to let WebSockets through for the live connection.
+# Browsers do not enter the lounge from an address without https. If the hosting
+# runs on the same computer, use "127.0.0.1" here, so that nobody can go around
+# it.
 #server.address = "0.0.0.0"
 
 # Port the service listens on

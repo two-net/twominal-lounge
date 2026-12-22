@@ -3,12 +3,15 @@
 mod support;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use support::TestDatabase;
+use support::{TestDatabase, free_port};
+use twominal_lounge::config::Config;
 
 /// Complete, but for tests that stop before the database is used.
 const VALID: &str = "database.user = 'lounge'\ndatabase.password = 'hunter2-secret'\n";
@@ -46,6 +49,8 @@ struct Run {
     code: Option<i32>,
     stdout: String,
     stderr: String,
+    /// What it answered at its address, if it was ready.
+    page: String,
 }
 
 /// Copies the program into the folder and runs it there.
@@ -74,7 +79,9 @@ fn run_program(program: &Path, env: &[(&str, &str)]) -> Run {
     BufReader::new(child.stdout.take().unwrap())
         .read_line(&mut stdout)
         .unwrap();
+    let mut page = String::new();
     if stdout == READY {
+        page = open_page(program);
         child.kill().unwrap();
     }
     let mut stderr = String::new();
@@ -84,7 +91,24 @@ fn run_program(program: &Path, env: &[(&str, &str)]) -> Run {
         code: child.wait().unwrap().code(),
         stdout,
         stderr,
+        page,
     }
+}
+
+/// Opens the address in the config file next to the program, as a browser does.
+fn open_page(program: &Path) -> String {
+    let config = program
+        .canonicalize()
+        .unwrap()
+        .with_file_name("config.toml");
+    let server = Config::parse(&fs::read_to_string(config).unwrap())
+        .unwrap()
+        .server;
+    let mut connection = TcpStream::connect((server.address, server.port)).unwrap();
+    connection.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+    let mut page = String::new();
+    connection.read_to_string(&mut page).unwrap();
+    page
 }
 
 /// Checks that the service stopped, and that its message has `expected` in it
@@ -100,6 +124,8 @@ fn assert_stops(run: &Run, expected: &str) {
 fn assert_starts(run: &Run) {
     assert_eq!(run.stdout, READY, "{}", run.stderr);
     assert_eq!(run.stderr, "");
+    let title = "<title>Twominal Lounge</title>";
+    assert!(run.page.contains(title), "{}", run.page);
 }
 
 #[tokio::test]
@@ -117,7 +143,33 @@ async fn starts_on_a_server_without_the_database_and_starts_again() {
         .unwrap();
     assert_eq!(tables.len(), 1);
 
+    let start = Instant::now();
     assert_starts(&run(&folder, &[]));
+    assert!(start.elapsed() < Duration::from_secs(30));
+}
+
+#[tokio::test]
+async fn stops_before_it_uses_the_database_when_the_port_is_taken() {
+    let database = TestDatabase::new("port_taken").await;
+    let folder = folder("port_taken");
+    let config = database.config();
+    write_config(&folder, &config);
+    let port = Config::parse(&config).unwrap().server.port;
+    let _other = TcpListener::bind(("127.0.0.1", port)).unwrap();
+
+    let expected = format!("Cannot listen on 127.0.0.1, port {port}");
+    assert_stops(&run(&folder, &[]), &expected);
+
+    let created = database
+        .admin("postgres")
+        .await
+        .query(
+            "SELECT FROM pg_database WHERE datname = $1",
+            &[&database.name],
+        )
+        .await
+        .unwrap();
+    assert!(created.is_empty());
 }
 
 #[tokio::test]
@@ -135,7 +187,11 @@ async fn stops_without_showing_a_password_that_is_wrong() {
 fn stops_when_there_is_no_database_server() {
     let folder = folder("no_server");
     // Nothing can listen on port 1 without special rights.
-    write_config(&folder, &format!("{VALID}database.port = 1"));
+    let port = free_port();
+    write_config(
+        &folder,
+        &format!("{VALID}database.port = 1\nserver.port = {port}"),
+    );
     assert_stops(&run(&folder, &[]), "on localhost, port 1");
 }
 
