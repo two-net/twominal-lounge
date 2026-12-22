@@ -26,6 +26,13 @@ export interface PersonalVolume {
   isMuted: boolean
 }
 
+/** Whether the user is only heard while they hold a key (PTT-3). See `src/models.rs`. */
+export interface PushToTalk {
+  is_on: boolean
+  /** The name of the key. See `keyName`. */
+  key: string
+}
+
 /** What this needs from the live connection. */
 interface Surroundings {
   /** Sends an offer to the service, which answers with {@link Voice.accept}. */
@@ -44,6 +51,9 @@ const RETRY_MS = 2000
 
 /** How long a connection can take, or be interrupted, before there is a new one. */
 const PATIENCE_MS = 10_000
+
+/** How long sound carries on after the key is released, or it would cut off words (PTT-5). */
+const LAST_WORD_MS = 200
 
 /** How often to look who is speaking. */
 const SPEAKING_MS = 50
@@ -66,8 +76,10 @@ const NORMAL: PersonalVolume = { level: 1, isMuted: false }
 export class Voice {
   /** Everyone who the user is connected to. */
   connections = $state.raw<Connection[]>([])
-  /** The microphone is muted on every arrival (VOC-5). */
+  /** The microphone is muted on every arrival (VOC-5), and until the user holds the key. */
   isMuted = $state(true)
+  /** Off by default (PTT-1). Change it with {@link setPushToTalk}. */
+  pushToTalk = $state.raw<PushToTalk>({ is_on: false, key: 'V' })
   /** Whether the browser is asking the user for the microphone. */
   isAsking = $state(false)
   /** Whether voices cannot get through now, although they should. */
@@ -103,6 +115,10 @@ export class Voice {
   #speakingAt = 0
   #timer: ReturnType<typeof setTimeout> | undefined
   #microphone: MediaStreamTrack | undefined
+  /** Whether the user holds the key for push to talk. */
+  #isHeld = false
+  /** Mutes the microphone a moment after that. */
+  #lastWord: ReturnType<typeof setTimeout> | undefined
   /** Lets go of the microphone. */
   #releaseMicrophone: (() => void) | undefined
   /** Lets go of the camera. */
@@ -150,7 +166,40 @@ export class Voice {
 
   /** Mutes or unmutes the microphone. The browser asks the user the first time. */
   toggleMicrophone() {
-    if (!this.isMuted) return this.mute()
+    if (this.isMuted) this.#openMicrophone()
+    else this.mute()
+  }
+
+  /** Always leaves the microphone muted (PTT-8). */
+  setPushToTalk(pushToTalk: PushToTalk) {
+    this.mute()
+    this.pushToTalk = pushToTalk
+  }
+
+  /** The user has pressed the key for push to talk. The browser asks them the first time. */
+  hold() {
+    if (!this.pushToTalk.is_on) return
+    clearTimeout(this.#lastWord)
+    this.#isHeld = true
+    if (this.isMuted) this.#openMicrophone()
+  }
+
+  /**
+   * The user has released the key, or it does not count any more. If the browser is asking
+   * for the microphone, it goes on: most users have to let go of the key to answer.
+   */
+  release(isAtOnce = false) {
+    if (!this.pushToTalk.is_on) return
+    if (isAtOnce) {
+      clearTimeout(this.#lastWord)
+      this.#stopSending()
+    } else if (this.#isHeld) {
+      this.#lastWord = setTimeout(() => this.#stopSending(), LAST_WORD_MS)
+    }
+    this.#isHeld = false
+  }
+
+  #openMicrophone() {
     if (this.isAsking) return
     this.notice = ''
     if (this.#microphone) return this.#unmute()
@@ -161,12 +210,13 @@ export class Voice {
   /** Also takes over from another microphone, and nobody has to connect again (SET-1). */
   #receiveMicrophone({ track, problem }: Opened) {
     const { isAsking } = this
+    const isWanted = isAsking && (!this.pushToTalk.is_on || this.#isHeld)
     this.isAsking = false
     this.#setMicrophone(track)
     if (!track) {
       this.mute(problem)
       if (isAsking) this.notice = problem
-    } else if (isAsking || !this.isMuted) {
+    } else if (isWanted || !this.isMuted) {
       this.#unmute()
     } else {
       track.enabled = false
@@ -185,11 +235,18 @@ export class Voice {
     this.#send(this.#microphoneSender, this.#microphone!)
   }
 
-  /** From here on, nothing from the microphone leaves this computer. */
+  /** Also ends what holding the key has begun, so the user has to press it again. */
   mute(notice = '') {
     // The visit has ended before the user has answered, or they are away.
     if (this.isAsking) this.#releaseMicrophone?.()
     this.isAsking = false
+    this.#isHeld = false
+    clearTimeout(this.#lastWord)
+    this.#stopSending(notice)
+  }
+
+  /** From here on, nothing from the microphone leaves this computer. */
+  #stopSending(notice = '') {
     if (this.isMuted) return
     this.isMuted = true
     this.notice = notice

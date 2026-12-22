@@ -14,6 +14,7 @@ export default defineConfig({
       '/delete-account': 'http://localhost:8080',
       '/appearance': 'http://localhost:8080',
       '/do-not-disturb': 'http://localhost:8080',
+      '/push-to-talk': 'http://localhost:8080',
     },
   },
 })

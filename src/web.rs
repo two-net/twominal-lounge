@@ -132,7 +132,11 @@ fn router(
         )
         .route(
             "/do-not-disturb",
-            post(live::set_do_not_disturb).with_state(live),
+            post(live::set_do_not_disturb).with_state(live.clone()),
+        )
+        .route(
+            "/push-to-talk",
+            post(live::set_push_to_talk).with_state(live),
         )
         .route("/sign-up", post(sign_in::sign_up))
         .route("/sign-in", post(sign_in::sign_in))

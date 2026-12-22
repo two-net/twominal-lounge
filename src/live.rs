@@ -27,7 +27,7 @@ use crate::database::reason;
 use crate::doors::Door;
 use crate::level::Levels;
 use crate::map::Map;
-use crate::models::{Appearance, User};
+use crate::models::{Appearance, PushToTalk, User};
 use crate::relay::{self, Command};
 use crate::sign_in;
 use crate::visits::{Connection, Emote, News, Person, Spot, Visits};
@@ -115,6 +115,9 @@ enum ServiceMessage<'a> {
     Welcome {
         username: &'a str,
         settings: AppSettings,
+        /// As it was when the device connected. Only its app can have changed it since then,
+        /// and knows about it.
+        push_to_talk: PushToTalk,
         /// Everyone in the lounge, with the user of this device.
         people: Vec<Person>,
         /// The meeting rooms that are locked. All others are open.
@@ -279,6 +282,22 @@ pub async fn set_do_not_disturb(
     }
 }
 
+/// Changes whether the user talks only while they hold a key, and which one. Nobody else has
+/// to know.
+pub async fn set_push_to_talk(
+    State(live): State<Live>,
+    headers: HeaderMap,
+    Json(push_to_talk): Json<PushToTalk>,
+) -> Response {
+    let Some(token) = sign_in::token(&headers) else {
+        return Refusal::SignedOut.into_response();
+    };
+    match live.accounts.set_push_to_talk(&token, push_to_talk).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
 /// Turns the request of an app into a live connection.
 pub async fn connect(
     State(live): State<Live>,
@@ -355,6 +374,7 @@ async fn run(
         let welcome = ServiceMessage::Welcome {
             username: &user.username,
             settings: live.settings,
+            push_to_talk: user.settings.0.push_to_talk(),
             people,
             doors,
         };

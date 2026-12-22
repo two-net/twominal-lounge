@@ -183,6 +183,25 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    pub fn push_to_talk(&self) -> PushToTalk {
+        PushToTalk {
+            is_on: self.push_to_talk,
+            key: self.push_to_talk_key.clone(),
+        }
+    }
+}
+
+/// Whether the microphone only sends sound while the user holds a key, and which one
+/// (PTT-1, PTT-4).
+///
+/// The web app names the key in `web/src/keys.ts`. The service only keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushToTalk {
+    pub is_on: bool,
+    pub key: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Theme {

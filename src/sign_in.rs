@@ -143,7 +143,9 @@ pub async fn delete_account(
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
         let status = match &self {
-            Self::InvalidUsername | Self::InvalidPassword => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::InvalidUsername | Self::InvalidPassword | Self::InvalidKey => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             Self::UsernameTaken => StatusCode::CONFLICT,
             Self::WrongPassword
             | Self::WrongOwnPassword

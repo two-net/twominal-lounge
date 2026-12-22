@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isTextField, keyLabel, keyName } from './keys'
   import { live } from './live.svelte'
 
   /** The microphone, the camera, and who can hear and see the user. */
@@ -14,17 +15,56 @@
     usernames.sort(new Intl.Collator('en').compare)
     return usernames.length ? `Connected to ${names.format(usernames)}` : 'Connected to nobody'
   })
+
+  /** Holding the key works wherever the focus is, except where the user types (SET-3). */
+  function press(event: KeyboardEvent) {
+    if (!voice.pushToTalk.is_on) return
+    // These belong to the browser. On a Mac, the key would never be reported as up.
+    if (event.ctrlKey || event.metaKey || event.altKey) return voice.release()
+    if (keyName(event.code) !== voice.pushToTalk.key || isTextField(event.target)) return
+    event.preventDefault()
+    // The key may be down for another reason, for example because it was just chosen.
+    if (!event.repeat) voice.hold()
+  }
+
+  function release(event: KeyboardEvent) {
+    if (keyName(event.code) === voice.pushToTalk.key) voice.release()
+  }
+
+  /** From here on, the key would type. */
+  function moveFocus(event: FocusEvent) {
+    if (isTextField(event.target)) voice.release()
+  }
 </script>
+
+<svelte:window
+  onkeydown={press}
+  onkeyup={release}
+  onfocusin={moveFocus}
+  onblur={() => voice.release(true)}
+/>
 
 <div class="voice">
   <p role="status">{connected}</p>
-  <button disabled={voice.isAsking} onclick={() => voice.toggleMicrophone()}>
+  <!-- With push to talk, the key replaces it, and it only shows whether sound is sent (PTT-9). -->
+  <button
+    class={{ indicator: voice.pushToTalk.is_on }}
+    disabled={voice.isAsking || voice.pushToTalk.is_on}
+    onclick={() => voice.toggleMicrophone()}
+  >
     <svg viewBox="0 0 16 16" aria-hidden="true">
       <rect x="5.5" y="1" width="5" height="8.5" rx="2.5" />
       <path d="M3 7.5a5 5 0 0 0 10 0M8 12.5V15" />
       {#if voice.isMuted}<path class="gap" d="M2 2l12 12" /><path d="M2 2l12 12" />{/if}
     </svg>
-    {voice.isMuted ? 'Unmute' : 'Mute'} microphone
+    {#if voice.pushToTalk.is_on}
+      <span class="either">
+        <span class={{ hidden: !voice.isMuted }}>Hold {keyLabel(voice.pushToTalk.key)} to talk</span>
+        <span class={{ hidden: voice.isMuted }}>Microphone on</span>
+      </span>
+    {:else}
+      {voice.isMuted ? 'Unmute' : 'Mute'} microphone
+    {/if}
   </button>
   <button disabled={voice.isAskingForCamera} onclick={() => voice.toggleCamera()}>
     <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -61,6 +101,24 @@
     display: inline-flex;
     align-items: center;
     gap: 0.375rem;
+  }
+
+  /* It is there to be read. */
+  .indicator {
+    color: ButtonText;
+  }
+
+  /* As wide as the longer one, so that nothing moves with every word. */
+  .either {
+    display: grid;
+  }
+
+  .either > * {
+    grid-area: 1 / 1;
+  }
+
+  .hidden {
+    visibility: hidden;
   }
 
   svg {

@@ -5,7 +5,7 @@ import type { Emote } from './emotes'
 import { areaName, doorwayAt, meetingRoom } from './map'
 import type { PersonStatus } from './status'
 import { recall, remember } from './storage'
-import { Voice, type Connection, type VoiceSettings } from './voice.svelte'
+import { Voice, type Connection, type PushToTalk, type VoiceSettings } from './voice.svelte'
 import { Me, Other, type Spot, type WalkEnd } from './walking'
 
 /** The settings that the service sends to its apps. See `src/live.rs`. */
@@ -36,6 +36,7 @@ type ServiceMessage =
       type: 'welcome'
       username: string
       settings: AppSettings
+      push_to_talk: PushToTalk
       people: (Person & Spot)[]
       doors: Door[]
     }
@@ -215,6 +216,8 @@ class Live {
         for (const person of message.people) this.#place(person.username, person)
         this.doors.clear()
         for (const door of message.doors) this.doors.set(door.room, door)
+        // If this comes again during a visit, the service does not know the latest.
+        if (this.status !== 'connected') this.voice.setPushToTalk(message.push_to_talk)
         this.status = 'connected'
         this.voice.open(message.settings.voice)
         break

@@ -2,10 +2,11 @@
   import CameraTiles from './CameraTiles.svelte'
   import ChangeAppearance from './ChangeAppearance.svelte'
   import DeleteAccount from './DeleteAccount.svelte'
-  import { emotes, type Emote } from './emotes'
+  import { emotes } from './emotes'
   import { drawLock, margin } from './furniture'
+  import { emoteKeys, INTERACT_KEY, walkKeys } from './keys'
   import { live, type Person } from './live.svelte'
-  import { character, doorways, height, isFree, map, width, type Facing } from './map'
+  import { character, doorways, height, isFree, map, width } from './map'
   import MeetingRoom from './MeetingRoom.svelte'
   import PeopleList from './PeopleList.svelte'
   import { post } from './post'
@@ -22,21 +23,6 @@
 
   /** The size of a tile on the page, more or less. */
   const TILE = 48
-
-  // By position on the keyboard, so that they are next to each other on every one.
-  const keys: Record<string, Facing> = {
-    ArrowUp: 'up',
-    ArrowDown: 'down',
-    ArrowLeft: 'left',
-    ArrowRight: 'right',
-    KeyW: 'up',
-    KeyS: 'down',
-    KeyA: 'left',
-    KeyD: 'right',
-  }
-  const emoteKeys: Record<string, Emote> = Object.fromEntries(
-    emotes.map((emote, index) => [`Digit${index + 1}`, emote]),
-  )
 
   const emoteHint = emotes.map((emote, index) => `${index + 1} ${emote}`).join(', ')
 
@@ -117,9 +103,9 @@
     // These belong to the browser. On a Mac, the keys that are down would never be
     // reported as up.
     if (event.ctrlKey || event.metaKey || event.altKey) return live.walker?.releaseAll()
-    const direction = keys[event.code]
+    const direction = walkKeys[event.code]
     const emote = emoteKeys[event.code]
-    const isInteract = event.code === 'KeyE'
+    const isInteract = event.code === INTERACT_KEY
     if (!direction && !emote && !isInteract) return
     event.preventDefault()
     if (event.repeat) return
@@ -135,7 +121,7 @@
   }
 
   function release(event: KeyboardEvent) {
-    const direction = keys[event.code]
+    const direction = walkKeys[event.code]
     if (direction) live.walker?.release(direction)
   }
 

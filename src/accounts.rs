@@ -20,7 +20,7 @@ use crate::cleanup::days_before;
 use crate::config::{Config, is_username};
 use crate::database::has_code;
 use crate::limit::Limit;
-use crate::models::{Appearance, Block, Message, Pet, SignIn, User};
+use crate::models::{Appearance, Block, Message, Pet, PushToTalk, Settings, SignIn, User};
 
 /// Characters, not bytes (ACC-3).
 const MIN_PASSWORD_CHARS: usize = 12;
@@ -35,6 +35,9 @@ const MAX_WRONG_CODES: usize = 5;
 
 /// New accounts for each network address in an hour (SEC-5).
 const MAX_SIGN_UPS: usize = 20;
+
+/// More than the longest name that browsers have for a key.
+const MAX_KEY_LENGTH: usize = 32;
 
 /// Sign-outs that a busy connection can catch up on. One that misses more looks
 /// in the database instead.
@@ -130,6 +133,7 @@ pub struct SignedIn {
 pub enum Refusal {
     InvalidUsername,
     InvalidPassword,
+    InvalidKey,
     UsernameTaken,
     WrongPassword,
     /// From someone who is signed in already.
@@ -150,6 +154,7 @@ impl Display for Refusal {
                 "A username has 3 to 20 characters: letters A to Z, digits and underscores."
             }
             Self::InvalidPassword => "A password has at least 12 characters.",
+            Self::InvalidKey => "This key does not work here. Choose another one.",
             Self::UsernameTaken => "This username is taken. Choose another one.",
             // The same for a name that nobody has.
             Self::WrongPassword => "The username or the password is wrong.",
@@ -499,6 +504,33 @@ impl Accounts {
 
     /// Turns Do not disturb on or off for the user of a device, and returns who that is.
     pub async fn set_do_not_disturb(&self, token: &Token, is_on: bool) -> Result<u64, Refusal> {
+        let change = |settings: &mut Settings| settings.do_not_disturb = is_on;
+        self.change_settings(token, change).await
+    }
+
+    /// Changes how the user of a device talks, on every device.
+    pub async fn set_push_to_talk(
+        &self,
+        token: &Token,
+        PushToTalk { is_on, key }: PushToTalk,
+    ) -> Result<u64, Refusal> {
+        let is_name = key.bytes().all(|byte| byte.is_ascii_alphanumeric());
+        if !is_name || !(1..=MAX_KEY_LENGTH).contains(&key.len()) {
+            return Err(Refusal::InvalidKey);
+        }
+        let change = |settings: &mut Settings| {
+            settings.push_to_talk = is_on;
+            settings.push_to_talk_key = key;
+        };
+        self.change_settings(token, change).await
+    }
+
+    /// Changes some settings of the user of a device, and returns the ID of the user.
+    async fn change_settings(
+        &self,
+        token: &Token,
+        change: impl FnOnce(&mut Settings),
+    ) -> Result<u64, Refusal> {
         let Some(User { id, .. }) = self.resume(token).await? else {
             return Err(Refusal::SignedOut);
         };
@@ -511,7 +543,7 @@ impl Accounts {
             return Err(Refusal::SignedOut);
         };
         let Json(mut settings) = settings;
-        settings.do_not_disturb = is_on;
+        change(&mut settings);
         User::filter_by_id(id)
             .update()
             .settings(Json(settings))
