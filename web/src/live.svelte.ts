@@ -1,13 +1,13 @@
 import { SvelteMap } from 'svelte/reactivity'
 import type { Appearance } from './appearance'
 import type { Emote } from './emotes'
-import { areaName } from './map'
+import { areaName, doorwayAt, meetingRoom } from './map'
 import type { PersonStatus } from './status'
 import { Me, Other, type Spot, type WalkEnd } from './walking'
 
 /** The settings that the service sends to its apps. See `src/live.rs`. */
 export interface AppSettings {
-  voice: { full_volume_tiles: number; range_tiles: number }
+  voice: { full_volume_tiles: number; range_tiles: number; max_people: number }
   share: { fade_seconds: number }
 }
 
@@ -18,14 +18,30 @@ export interface Person extends Appearance {
   status: PersonStatus
 }
 
+/** The door of a meeting room (MAP-9). */
+export interface Door {
+  /** The name of the room. */
+  room: string
+  is_locked: boolean
+  /** Those who wait in the doorway of a locked room. */
+  knocks: { username: string; is_let_in: boolean }[]
+}
+
 type ServiceMessage =
   | { type: 'in_line'; place: number }
-  | { type: 'welcome'; username: string; settings: AppSettings; people: (Person & Spot)[] }
+  | {
+      type: 'welcome'
+      username: string
+      settings: AppSettings
+      people: (Person & Spot)[]
+      doors: Door[]
+    }
   | ({ type: 'person' } & Person & Spot)
   | ({ type: 'moved'; username: string } & Spot)
   | { type: 'emoted'; username: string; emote: Emote }
   | ({ type: 'put_back' } & Spot)
   | { type: 'left'; username: string }
+  | ({ type: 'door' } & Door)
   | { type: 'first_visit' }
   | { type: 'signed_out' }
   | { type: 'entered_elsewhere' }
@@ -67,6 +83,22 @@ class Live {
    * changes rarely, so Svelte can watch it.
    */
   areas = new SvelteMap<string, string>()
+  /** The doors that are locked, by the name of their room. All others are open. */
+  doors = new SvelteMap<string, Door>()
+  /** The name of the meeting room that the user of this app is in. */
+  room = $state<string>()
+  /** The name of the meeting room whose doorway the user of this app is in. */
+  doorway = $state<string>()
+  /** The knock of the user, for as long as they are in the doorway. */
+  #knock = $derived(
+    this.doors.get(this.doorway ?? '')?.knocks.find(({ username }) => username === this.username),
+  )
+  /** Whether knocking is what the user has to do to get in. */
+  canKnock = $derived(
+    this.doors.has(this.doorway ?? '') && !this.isFull(this.doorway!) && !this.#knock,
+  )
+  /** Whether someone has let in the user, who is still in the doorway. */
+  isLetIn = $derived(this.#knock?.is_let_in ?? false)
   /** Where the user of this app is. */
   walker: Me | undefined
   /** Where everyone else is, by username. */
@@ -90,6 +122,8 @@ class Live {
     this.walker = undefined
     this.others.clear()
     this.areas.clear()
+    this.doors.clear()
+    this.room = this.doorway = undefined
     this.#putBacks = 0
     // The address has no scheme on purpose: from an https page, the browser
     // then always makes an encrypted connection.
@@ -131,6 +165,8 @@ class Live {
           }
         }
         for (const person of message.people) this.#place(person.username, person)
+        this.doors.clear()
+        for (const door of message.doors) this.doors.set(door.room, door)
         this.status = 'connected'
         break
       case 'person':
@@ -153,6 +189,9 @@ class Live {
         this.others.delete(message.username)
         this.areas.delete(message.username)
         break
+      case 'door':
+        this.#changeDoor(message)
+        break
       case 'signed_out':
       case 'first_visit':
       case 'entered_elsewhere':
@@ -168,6 +207,45 @@ class Live {
     this.walker?.walkToPerson(() => this.others.get(username)?.tile, onend)
   }
 
+  /** Whether nobody else can enter a meeting room (VOC-4). */
+  isFull(room: string): boolean {
+    const inside = [...this.areas.values()].filter((area) => area === room)
+    return !!this.settings && inside.length >= this.settings.voice.max_people
+  }
+
+  /** Locks or unlocks the meeting room that the user is in. */
+  lock(isLocked: boolean) {
+    this.#send({ type: 'lock', is_locked: isLocked })
+  }
+
+  /** Knocks on the locked door that the user is at. */
+  knock() {
+    this.#send({ type: 'knock' })
+  }
+
+  /** Lets in someone who has knocked on the door of the room that the user is in. */
+  letIn(username: string) {
+    this.#send({ type: 'let_in', username })
+  }
+
+  #canEnter(room: string): boolean {
+    const door = this.doors.get(room)
+    const isLetIn = door?.knocks.some((knock) => knock.is_let_in && knock.username === this.username)
+    return !this.isFull(room) && (!door || !!isLetIn)
+  }
+
+  #changeDoor(door: Door) {
+    const hasKnocked = this.#knock && this.doorway === door.room
+    if (door.is_locked) this.doors.set(door.room, door)
+    else this.doors.delete(door.room)
+    // Whoever has knocked wants to go in. They may be on their way to somewhere else by
+    // now, and the service does not know yet.
+    const doorway = this.walker && doorwayAt(this.walker.tile)
+    if (hasKnocked && doorway?.room === door.room && this.#canEnter(door.room)) {
+      this.walker?.walkTo(doorway.inside)
+    }
+  }
+
   #without(username: string) {
     return this.people.filter((person) => person.username !== username)
   }
@@ -175,6 +253,8 @@ class Live {
   #place(username: string, spot: Spot) {
     this.areas.set(username, areaName(spot))
     if (username === this.username) {
+      this.room = meetingRoom(spot)
+      this.doorway = doorwayAt(spot)?.room
       // After that, this app knows first. The service only speaks up if it does not
       // agree.
       this.walker ??= new Me(spot, {
@@ -185,6 +265,10 @@ class Live {
         isTaken: (seat) => {
           return [...this.others.values()].some(({ tile }) => tile.x === seat.x && tile.y === seat.y)
         },
+        canPass: (from, to) => {
+          const room = meetingRoom(to)
+          return !room || room === meetingRoom(from) || this.#canEnter(room)
+        },
       })
       return
     }
@@ -193,7 +277,10 @@ class Live {
     else this.others.set(username, new Other(spot))
   }
 
-  #send(message: { type: 'move' | 'emote'; [key: string]: unknown }) {
+  #send(message: {
+    type: 'move' | 'emote' | 'lock' | 'knock' | 'let_in'
+    [key: string]: unknown
+  }) {
     // While the connection is closing, there is nobody to tell.
     if (this.#socket?.readyState === WebSocket.OPEN) this.#socket.send(JSON.stringify(message))
   }

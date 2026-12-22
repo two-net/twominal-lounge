@@ -56,13 +56,44 @@ export function seatFacing({ x, y }: Tile): Facing | undefined {
   return seats[character(x, y)]
 }
 
-/** The name of the area that a tile is in. Doorways belong to the lounge floor. */
-export function areaName({ x, y }: Tile): string {
-  const area = map.areas.find(
+function areaAt({ x, y }: Tile) {
+  return map.areas.find(
     (area) =>
       x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height,
   )
-  return area?.name ?? 'Lounge floor'
+}
+
+/** The name of the area that a tile is in. Doorways belong to the lounge floor. */
+export function areaName(tile: Tile): string {
+  return areaAt(tile)?.name ?? 'Lounge floor'
+}
+
+/** The name of the meeting room that a tile is in. */
+export function meetingRoom(tile: Tile): string | undefined {
+  const area = areaAt(tile)
+  return area?.kind === 'meeting_room' ? area.name : undefined
+}
+
+/** The tile that leads into a meeting room, which is the only way in. */
+export interface Doorway extends Tile {
+  /** The name of the room. */
+  room: string
+  /** The tile behind the door. */
+  inside: Tile
+}
+
+export const doorways: Doorway[] = map.rows.flatMap((row, y) =>
+  [...row].flatMap((_, x) => {
+    if (!isFree(x, y) || areaAt({ x, y })) return []
+    const sides = Object.values(directions).map((side) => ({ x: x + side.x, y: y + side.y }))
+    const inside = sides.find(meetingRoom)
+    return inside ? [{ x, y, room: meetingRoom(inside)!, inside }] : []
+  }),
+)
+
+/** The doorway that a tile is, if it is one. */
+export function doorwayAt({ x, y }: Tile): Doorway | undefined {
+  return doorways.find((doorway) => doorway.x === x && doorway.y === y)
 }
 
 /**

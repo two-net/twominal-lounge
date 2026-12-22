@@ -227,9 +227,10 @@ pub async fn next(connection: &mut LiveConnection) -> Value {
 }
 
 /// Whether a message is only about someone who enters, changes, moves, plays an emote
-/// or leaves.
+/// or leaves, or about a door.
 pub fn is_news(message: &Value) -> bool {
-    ["person", "moved", "emoted", "left"].contains(&message["type"].as_str().unwrap())
+    let news = ["person", "moved", "emoted", "left", "door"];
+    news.contains(&message["type"].as_str().unwrap())
 }
 
 /// The next message from the service.

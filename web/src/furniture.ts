@@ -160,6 +160,40 @@ function water(context: CanvasRenderingContext2D, same: Sides) {
   context.stroke()
 }
 
+/**
+ * Draws the closed door of a meeting room, on the edge between a tile and the one above
+ * it. The top left corner of the tile is at 0, 0, and its sides are 1 long.
+ */
+export function drawDoor(context: CanvasRenderingContext2D) {
+  context.lineWidth = 0.035
+  context.strokeStyle = INK
+  context.lineJoin = 'round'
+  outlined(context, '#a8754a', [0.02, -0.75, 0.96, 0.85], 0.04)
+  for (const left of [0.12, 0.54]) outlined(context, '#c08a5b', [left, -0.65, 0.34, 0.65], 0.03)
+  context.save()
+  context.translate(0.5, -0.3)
+  context.scale(0.17, 0.17)
+  drawLock(context, '#f5d04c', INK)
+  context.restore()
+}
+
+/** Draws a padlock that goes from -1 to 1. */
+export function drawLock(context: CanvasRenderingContext2D, fill: string, outline?: string) {
+  const shackle = new Path2D('M-.5-.1V-.45A.5.5 0 0 1 .5-.45V-.1')
+  const body = new Path2D('M-.8-.1H.8V1H-.8Z')
+  context.lineJoin = 'round'
+  if (outline) {
+    context.strokeStyle = outline
+    context.lineWidth = 0.6
+    context.stroke(shackle)
+    context.stroke(body)
+  }
+  context.strokeStyle = context.fillStyle = fill
+  context.lineWidth = 0.25
+  context.stroke(shackle)
+  context.fill(body)
+}
+
 function shadow(context: CanvasRenderingContext2D, y: number, width: number) {
   context.fillStyle = 'rgb(0 0 0 / 0.18)'
   context.beginPath()

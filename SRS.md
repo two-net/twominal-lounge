@@ -121,7 +121,7 @@ How to read it:
 - **MAP-6** A people list shows everyone in the lounge with their status and area. From it, a user can walk to someone, message them, block them or report them.
 - **MAP-7** Avatars can sit on chairs and sofas.
 - **MAP-8** An avatar is built from ready-made parts: skin, hair, outfit and colors. Every part is available from the start.
-- **MAP-9** Anyone in a meeting room can lock it. People outside can then only knock, and anyone inside can let them in. The room unlocks when the last person leaves.
+- **MAP-9** Anyone in a meeting room can lock it. People outside can then only knock, and anyone inside can let them in. Anyone inside can also unlock it, and it unlocks when the last person leaves.
 - **MAP-10** The lounge holds `lounge.capacity` people. When it is full, new arrivals see their place in line and are let in automatically.
 - **MAP-11** The map ships with each release. Users cannot edit it.
 

@@ -136,13 +136,15 @@ export interface Surroundings {
   emote(emote: Emote): void
   /** Whether someone else sits on a seat. */
   isTaken(seat: Tile): boolean
+  /** Whether no closed door is between two tiles next to each other. */
+  canPass(from: Tile, to: Tile): boolean
 }
 
 /**
- * How a walk to someone ends: beside them, because they have left the lounge, or because
- * the user has done something else.
+ * How a walk to someone ends: beside them, because they have left the lounge, at the
+ * closed door of the room where they are, or because the user has done something else.
  */
-export type WalkEnd = 'arrived' | 'left' | 'stopped'
+export type WalkEnd = 'arrived' | 'left' | 'blocked' | 'stopped'
 
 /** Someone that the user walks to. */
 interface Target {
@@ -179,6 +181,11 @@ export class Me extends Walker {
     super(spot)
     this.#spot = this.#besideSeat = spot
     this.#surroundings = surroundings
+  }
+
+  /** Where the user is, or will be at the end of the step in progress. */
+  get tile(): Tile {
+    return this.#spot
   }
 
   /** The tile that the avatar is on its way to, unless the user steers it with the keys. */
@@ -283,7 +290,11 @@ export class Me extends Walker {
 
     this.#follow()
     const tile = this.#path.shift()
-    return tile && this.#step(tile.x - this.#spot.x, tile.y - this.#spot.y)
+    if (!tile) return
+    const step = this.#step(tile.x - this.#spot.x, tile.y - this.#spot.y)
+    // Paths lead around everything but closed doors.
+    if (!step) this.#stop('blocked')
+    return step
   }
 
   /** Keeps the path leading to the person that the user walks to, if there is one. */
@@ -309,11 +320,13 @@ export class Me extends Walker {
 
   #step(x: number, y: number): Spot | undefined {
     if ((!x && !y) || !canStep(this.#spot, x, y)) return
+    const to = { x: this.#spot.x + x, y: this.#spot.y + y }
+    if (!this.#surroundings.canPass(this.#spot, to)) return
     const horizontal = x && (x < 0 ? 'left' : 'right')
     const vertical = y && (y < 0 ? 'up' : 'down')
     // On the way to a corner, whoever faces one of its sides already keeps to it.
     const facing = (vertical === this.#spot.facing && vertical) || horizontal || vertical
-    return { x: this.#spot.x + x, y: this.#spot.y + y, facing: facing || this.#spot.facing }
+    return { ...to, facing: facing || this.#spot.facing }
   }
 
   /** A free seat beside the avatar. The one that it looks at is the first choice. */

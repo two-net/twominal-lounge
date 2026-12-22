@@ -46,6 +46,8 @@ pub enum AreaKind {
 /// The inside of a room, without its walls.
 #[derive(Debug, Deserialize)]
 struct Area {
+    /// Unique, so the messages between the service and the apps use it too.
+    name: String,
     kind: AreaKind,
     x: i32,
     y: i32,
@@ -104,9 +106,38 @@ impl Map {
         }
     }
 
+    fn area_at(&self, tile: Tile) -> Option<&Area> {
+        self.areas.iter().find(|area| area.contains(tile))
+    }
+
     pub fn area(&self, tile: Tile) -> AreaKind {
-        let area = self.areas.iter().find(|area| area.contains(tile));
+        let area = self.area_at(tile);
         area.map_or(AreaKind::LoungeFloor, |area| area.kind)
+    }
+
+    /// The names of all meeting rooms.
+    pub fn meeting_rooms(&self) -> impl Iterator<Item = &str> {
+        let areas = self.areas.iter();
+        let rooms = areas.filter(|area| area.kind == AreaKind::MeetingRoom);
+        rooms.map(|area| area.name.as_str())
+    }
+
+    /// The name of the meeting room that a tile is in.
+    pub fn meeting_room(&self, tile: Tile) -> Option<&str> {
+        let area = self.area_at(tile)?;
+        (area.kind == AreaKind::MeetingRoom).then_some(&area.name)
+    }
+
+    /// The name of the meeting room that a tile leads into, if it is a doorway. That is
+    /// the only way into the room.
+    pub fn doorway(&self, tile: Tile) -> Option<&str> {
+        if !self.is_free(tile) || self.area_at(tile).is_some() {
+            return None;
+        }
+        let Tile { x, y } = tile;
+        let sides = [(x, y - 1), (x, y + 1), (x - 1, y), (x + 1, y)];
+        let mut sides = sides.into_iter().map(|(x, y)| Tile { x, y });
+        sides.find_map(|side| self.meeting_room(side))
     }
 
     /// How long it takes to get from a free tile or a seat to a tile next to it.
@@ -172,7 +203,11 @@ pub(crate) mod tests {
                 "#######",
             ],
             "areas": [
-                { "kind": "meeting_room", "x": 4, "y": 1, "width": 2, "height": 4 },
+                {
+                    "name": "Room",
+                    "kind": "meeting_room",
+                    "x": 4, "y": 1, "width": 2, "height": 4,
+                },
             ],
         });
         Map::parse(&map.to_string())
@@ -303,5 +338,39 @@ pub(crate) mod tests {
         let map = small();
         assert_eq!(map.area(tile(3, 1)), AreaKind::LoungeFloor);
         assert_eq!(map.area(tile(4, 1)), AreaKind::MeetingRoom);
+        assert_eq!(map.meeting_room(tile(3, 1)), None);
+        assert_eq!(map.meeting_room(tile(4, 1)), Some("Room"));
+
+        assert_eq!(map.doorway(tile(3, 1)), Some("Room"));
+        // In front of it, inside, a wall of the room, and not on the map
+        for tile in [tile(2, 1), tile(4, 1), tile(3, 2), tile(i32::MIN, i32::MAX)] {
+            assert_eq!(map.doorway(tile), None, "{tile:?}");
+        }
+    }
+
+    #[test]
+    fn every_meeting_room_on_the_shipped_map_has_one_doorway() {
+        let map = Map::shipped();
+        let mut names: Vec<_> = map.areas.iter().map(|area| &area.name).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), map.areas.len(), "the names are not unique");
+
+        for room in map.meeting_rooms() {
+            let doorways = map.tiles().filter(|&tile| map.doorway(tile) == Some(room));
+            assert_eq!(doorways.count(), 1, "{room}");
+        }
+        // No step leads into a room from anywhere else, or past another door.
+        for from in map.tiles().filter(|&tile| map.is_free(tile)) {
+            for (x, y) in (-1..=1).flat_map(|x| (-1..=1).map(move |y| (x, y))) {
+                let to = tile(from.x + x, from.y + y);
+                let room = map.meeting_room(to);
+                if map.step_time(from, to).is_some() && room != map.meeting_room(from) {
+                    let rooms = [room, map.meeting_room(from)];
+                    let doors = [map.doorway(from), map.doorway(to)];
+                    assert!(rooms == doors, "{from:?} to {to:?}");
+                }
+            }
+        }
     }
 }

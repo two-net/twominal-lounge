@@ -2,6 +2,7 @@ pub mod accounts;
 pub mod cleanup;
 pub mod config;
 pub mod database;
+pub mod doors;
 pub mod health;
 pub mod level;
 pub mod limit;

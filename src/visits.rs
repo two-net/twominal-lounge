@@ -1,8 +1,10 @@
 //! Who is in the lounge, and where. An account has one visit at a time (ACC-7).
-//! While the lounge is full, new arrivals wait in line (MAP-10).
+//! While the lounge is full, new arrivals wait in line (MAP-10). Meeting rooms can be
+//! full too (VOC-4), or locked (MAP-9).
 //!
 //! The service decides positions, not the apps (SEC-2): [`Visit::walk`] lets nobody
-//! through a wall or onto a taken seat, and nobody walk faster than others.
+//! through a wall, onto a taken seat or into a closed room, and nobody walk faster than
+//! others.
 //!
 //! This is kept in memory only, because the database holds nothing of the kind
 //! (DAT-1) and only one copy of the service runs (ARC-4).
@@ -15,6 +17,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast, watch};
 
+use crate::doors::Door;
 use crate::map::{AreaKind, Facing, Map, Tile};
 use crate::models::Appearance;
 
@@ -30,7 +33,11 @@ const TURN_TIME: Duration = Duration::from_millis(100);
 /// The apps know this too, see `web/src/walking.ts`.
 const EMOTE_GAP: Duration = Duration::from_millis(500);
 
-/// How much too early a step or an emote may be. Networks hold messages up at times
+/// How long it takes until someone can lock or unlock a door again, for the same
+/// reason.
+const LOCK_GAP: Duration = Duration::from_millis(500);
+
+/// How much too early any of these may be. Networks hold messages up at times
 /// and then deliver several at once, and that is not cheating.
 const LEEWAY: Duration = Duration::from_millis(500);
 
@@ -103,25 +110,32 @@ pub enum News {
     Left {
         username: String,
     },
+    /// Someone has locked or unlocked a meeting room, or something about the knocks
+    /// there is new.
+    Door(Door),
 }
 
 pub struct Visits {
     map: Map,
     /// Most people in the lounge at once.
     capacity: usize,
+    /// Most people in a meeting room at once.
+    max_people: usize,
     current: Mutex<Current>,
     /// Only used while `current` is locked, so that the news are in order.
     news: broadcast::Sender<News>,
 }
 
-/// Everyone who has a visit. An account is in one of the two at most, and there is
-/// only a line while the lounge is full. [`Visits::let_in`] sees to that.
-#[derive(Default)]
+/// Everyone who has a visit, and the doors of the meeting rooms. An account is in the lounge or
+/// in line, but never both, and there is only a line while the lounge is full.
+/// [`Visits::let_in`] sees to that.
 struct Current {
     /// Those in the lounge, by user ID.
     people: HashMap<u64, Place>,
     /// Those who wait until someone leaves. The first one is next.
     line: VecDeque<Arrival>,
+    /// One for each meeting room. [`Visits::tidy_up`] keeps empty rooms unlocked.
+    doors: Vec<Door>,
 }
 
 /// Someone on the way into the lounge.
@@ -144,16 +158,24 @@ struct Place {
     /// When the next emote may begin. This is separate, so that nobody has to wait
     /// for an emote before they can walk.
     emote_ready_at: Instant,
+    /// When they may lock or unlock a door again.
+    lock_ready_at: Instant,
     /// Tells the visit that it has ended.
     end: Arc<Notify>,
 }
 
 impl Visits {
-    pub fn new(map: Map, capacity: usize) -> Self {
+    pub fn new(map: Map, capacity: usize, max_people: usize) -> Self {
+        let current = Current {
+            people: HashMap::new(),
+            line: VecDeque::new(),
+            doors: map.meeting_rooms().map(Door::new).collect(),
+        };
         Self {
             map,
             capacity,
-            current: Mutex::default(),
+            max_people,
+            current: Mutex::new(current),
             news: broadcast::Sender::new(NEWS_BACKLOG),
         }
     }
@@ -179,14 +201,17 @@ impl Visits {
             end: end.clone(),
         };
         let mut current = self.current.lock().unwrap();
-        let Current { people, line } = &mut *current;
-        if people.contains_key(&user_id) {
-            self.admit(people, arrival);
-        } else if let Some(waiting) = line.iter_mut().find(|other| other.user_id == user_id) {
+        if current.people.contains_key(&user_id) {
+            self.admit(&mut current, arrival);
+        } else if let Some(waiting) = current
+            .line
+            .iter_mut()
+            .find(|other| other.user_id == user_id)
+        {
             let last = mem::replace(waiting, arrival);
             last.end.notify_one();
         } else {
-            line.push_back(arrival);
+            current.line.push_back(arrival);
         }
         self.let_in(&mut current);
         Visit {
@@ -200,14 +225,13 @@ impl Visits {
     /// Lets in as many from the line as there is room for, and tells the others their
     /// place. Call this after every change to who is in the lounge or in line.
     fn let_in(&self, current: &mut Current) {
-        let Current { people, line } = current;
-        while people.len() < self.capacity
-            && let Some(first) = line.pop_front()
+        while current.people.len() < self.capacity
+            && let Some(first) = current.line.pop_front()
         {
             first.place_in_line.send_replace(None);
-            self.admit(people, first);
+            self.admit(current, first);
         }
-        for (arrival, place) in line.iter().zip(1..) {
+        for (arrival, place) in current.line.iter().zip(1..) {
             // Only those who have moved hear about it.
             arrival.place_in_line.send_if_modified(|last| {
                 let has_moved = *last != Some(place);
@@ -219,7 +243,7 @@ impl Visits {
 
     /// Puts someone at the entrance (MAP-4), and tells everyone. If the account is in
     /// the lounge already, that visit ends.
-    fn admit(&self, people: &mut HashMap<u64, Place>, arrival: Arrival) {
+    fn admit(&self, current: &mut Current, arrival: Arrival) {
         let tile = self.map.entrance(arrival.user_id);
         let person = Person {
             username: arrival.username,
@@ -236,20 +260,47 @@ impl Visits {
             person: person.clone(),
             ready_at: now,
             emote_ready_at: now,
+            lock_ready_at: now,
             end: arrival.end,
         };
-        if let Some(last) = people.insert(arrival.user_id, place) {
+        let last = current.people.insert(arrival.user_id, place);
+        self.announce(News::Person(person));
+        if let Some(last) = last {
             // This also reaches a visit that is not waiting for it right now.
             last.end.notify_one();
+            self.tidy_up(current, &last.person.username, last.person.spot.tile);
         }
-        self.announce(News::Person(person));
+    }
+
+    /// Ends the knock of someone who has just left a tile, and unlocks the meeting room
+    /// there if they were the last one in it. Call this whenever someone leaves a tile.
+    fn tidy_up(&self, current: &mut Current, username: &str, left: Tile) {
+        let Current { people, doors, .. } = current;
+        if let Some(room) = self.map.meeting_room(left) {
+            let mut others = people.values().map(|place| place.person.spot.tile);
+            if !others.any(|tile| self.map.meeting_room(tile) == Some(room)) {
+                self.change_door(doors, room, |door| door.set_lock(false));
+            }
+        } else if let Some(room) = self.map.doorway(left) {
+            self.change_door(doors, room, |door| door.forget(username));
+        }
+    }
+
+    /// Changes the door of a meeting room, and tells everyone if that made a difference.
+    fn change_door(&self, doors: &mut [Door], room: &str, change: impl FnOnce(&mut Door) -> bool) {
+        let door = doors.iter_mut().find(|door| door.room == room);
+        if let Some(door) = door
+            && change(door)
+        {
+            self.announce(News::Door(door.clone()));
+        }
     }
 
     /// Shows everyone the new appearance of a user, if they are in the lounge. If they
     /// are in line, they will enter with it.
     pub fn change(&self, user_id: u64, appearance: Appearance) {
         let mut current = self.current.lock().unwrap();
-        let Current { people, line } = &mut *current;
+        let Current { people, line, .. } = &mut *current;
         if let Some(place) = people.get_mut(&user_id) {
             place.person.appearance = appearance;
             self.announce(News::Person(place.person.clone()));
@@ -258,11 +309,13 @@ impl Visits {
         }
     }
 
-    /// Everyone who is in the lounge now, and the news from this moment on.
-    pub fn watch(&self) -> (Vec<Person>, broadcast::Receiver<News>) {
+    /// Everyone who is in the lounge now, the doors that are locked, and the news from
+    /// this moment on.
+    pub fn watch(&self) -> (Vec<Person>, Vec<Door>, broadcast::Receiver<News>) {
         let current = self.current.lock().unwrap();
         let people = current.people.values().map(|place| place.person.clone());
-        (people.collect(), self.news.subscribe())
+        let locked = current.doors.iter().filter(|door| door.is_locked).cloned();
+        (people.collect(), locked.collect(), self.news.subscribe())
     }
 
     fn announce(&self, news: News) {
@@ -293,13 +346,20 @@ impl Visit<'_> {
     pub fn walk(&self, to: Spot, now: Instant) -> Result<(), Spot> {
         let map = &self.visits.map;
         let mut current = self.visits.current.lock().unwrap();
+        let Current { people, doors, .. } = &mut *current;
+        let others = || {
+            let others = people.iter().filter(|&(&id, _)| id != self.user_id);
+            others.map(|(_, place)| place.person.spot.tile)
+        };
         let seat = map.seat(to.tile);
         // On the floor, avatars never block anyone (MAP-3).
-        let is_taken = seat.is_some()
-            && current.people.iter().any(|(&user_id, place)| {
-                user_id != self.user_id && place.person.spot.tile == to.tile
-            });
-        let Some(place) = self.place(&mut current) else {
+        let is_taken = seat.is_some() && others().any(|tile| tile == to.tile);
+        let room = map.meeting_room(to.tile);
+        let is_full = room.is_some() && {
+            let inside = others().filter(|&tile| map.meeting_room(tile) == room);
+            inside.count() >= self.visits.max_people
+        };
+        let Some(place) = self.place(people) else {
             return Ok(());
         };
         let person = &mut place.person;
@@ -310,6 +370,13 @@ impl Visit<'_> {
         // Everyone on a seat looks the way it does.
         if is_taken || seat.is_some_and(|facing| facing != to.facing) {
             return Err(from);
+        }
+        // Whoever is inside already can move around freely.
+        if room.is_some() && room != map.meeting_room(from.tile) {
+            let door = doors.iter().find(|door| Some(door.room.as_str()) == room);
+            if is_full || !door.is_some_and(|door| door.lets_in(&person.username)) {
+                return Err(from);
+            }
         }
 
         let time = match to.tile == from.tile {
@@ -328,13 +395,71 @@ impl Visit<'_> {
             person.status = status;
             self.visits.announce(News::Person(person.clone()));
         }
+        // Someone who only turns is still in the doorway.
+        if to.tile != from.tile {
+            let username = person.username.clone();
+            self.visits.tidy_up(&mut current, &username, from.tile);
+        }
         Ok(())
+    }
+
+    /// Locks or unlocks the meeting room that the user is in. Too many times at once are
+    /// ignored.
+    pub fn set_lock(&self, is_locked: bool, now: Instant) {
+        let mut current = self.visits.current.lock().unwrap();
+        let Current { people, doors, .. } = &mut *current;
+        let Some(place) = self.place(people) else {
+            return;
+        };
+        let Some(room) = self.visits.map.meeting_room(place.person.spot.tile) else {
+            return;
+        };
+        self.visits.change_door(doors, room, |door| {
+            // Only a change counts, so that nobody has to wait after someone else was
+            // faster.
+            if door.is_locked == is_locked {
+                return false;
+            }
+            let Some(ready_at) = after(place.lock_ready_at, LOCK_GAP, now) else {
+                return false;
+            };
+            place.lock_ready_at = ready_at;
+            door.set_lock(is_locked)
+        });
+    }
+
+    /// Knocks on the door of a locked meeting room, if the user is in its doorway. That
+    /// lasts until they leave the doorway.
+    pub fn knock(&self) {
+        let mut current = self.visits.current.lock().unwrap();
+        let Current { people, doors, .. } = &mut *current;
+        let Some(Place { person, .. }) = self.place(people) else {
+            return;
+        };
+        if let Some(room) = self.visits.map.doorway(person.spot.tile) {
+            let knock = |door: &mut Door| door.knock(&person.username);
+            self.visits.change_door(doors, room, knock);
+        }
+    }
+
+    /// Lets in someone who has knocked on the door of the meeting room that the user is
+    /// in. They still have to walk in, and cannot while the room is full.
+    pub fn let_in(&self, username: &str) {
+        let mut current = self.visits.current.lock().unwrap();
+        let Current { people, doors, .. } = &mut *current;
+        let Some(place) = self.place(people) else {
+            return;
+        };
+        if let Some(room) = self.visits.map.meeting_room(place.person.spot.tile) {
+            let let_in = |door: &mut Door| door.let_in(username);
+            self.visits.change_door(doors, room, let_in);
+        }
     }
 
     /// Shows everyone an emote of the user. Too many at once are ignored.
     pub fn emote(&self, emote: Emote, now: Instant) {
         let mut current = self.visits.current.lock().unwrap();
-        let Some(place) = self.place(&mut current) else {
+        let Some(place) = self.place(&mut current.people) else {
             return;
         };
         let Some(ready_at) = after(place.emote_ready_at, EMOTE_GAP, now) else {
@@ -347,8 +472,8 @@ impl Visit<'_> {
 
     /// The place of the user in the lounge, unless they are in line, or it belongs to
     /// another device by now.
-    fn place<'a>(&self, current: &'a mut Current) -> Option<&'a mut Place> {
-        let place = current.people.get_mut(&self.user_id);
+    fn place<'a>(&self, people: &'a mut HashMap<u64, Place>) -> Option<&'a mut Place> {
+        let place = people.get_mut(&self.user_id);
         place.filter(|place| Arc::ptr_eq(&place.end, &self.end))
     }
 
@@ -361,11 +486,14 @@ impl Visit<'_> {
 impl Drop for Visit<'_> {
     fn drop(&mut self) {
         let mut current = self.visits.current.lock().unwrap();
-        if self.place(&mut current).is_some()
+        if self.place(&mut current.people).is_some()
             && let Some(Place { person, .. }) = current.people.remove(&self.user_id)
         {
-            let username = person.username;
-            self.visits.announce(News::Left { username });
+            let Person { username, spot, .. } = person;
+            self.visits.announce(News::Left {
+                username: username.clone(),
+            });
+            self.visits.tidy_up(&mut current, &username, spot.tile);
         }
         let line = &mut current.line;
         line.retain(|arrival| !Arc::ptr_eq(&arrival.end, &self.end));
@@ -385,6 +513,7 @@ mod tests {
     use futures_util::FutureExt;
 
     use super::*;
+    use crate::doors::Knock;
     use crate::map;
     use crate::models::{Hair, HairColor, Look, Outfit, OutfitColor, PetKind, Skin};
 
@@ -407,7 +536,12 @@ mod tests {
     }
 
     fn visits_for(capacity: usize) -> Visits {
-        Visits::new(map::tests::small(), capacity)
+        Visits::new(map::tests::small(), capacity, 100)
+    }
+
+    /// A lounge with room for everyone, but only for some in the meeting room.
+    fn visits_with_room_for(max_people: usize) -> Visits {
+        Visits::new(map::tests::small(), 100, max_people)
     }
 
     fn enter<'a>(visits: &'a Visits, user_id: u64, username: &str) -> Visit<'a> {
@@ -461,7 +595,7 @@ mod tests {
         let visits = visits();
         let first = enter(&visits, 1, "one");
         let second = enter(&visits, 1, "one");
-        let (_, mut news) = visits.watch();
+        let (_, _, mut news) = visits.watch();
         // Until it has left, it cannot move the new visit either.
         let step = spot(2, 1, Facing::Right);
         assert_eq!(first.walk(step, Instant::now()), Ok(()));
@@ -483,7 +617,7 @@ mod tests {
     fn everyone_learns_who_enters_changes_and_leaves() {
         let visits = visits();
         let _first = enter(&visits, 1, "one");
-        let (people, mut news) = visits.watch();
+        let (people, _, mut news) = visits.watch();
         assert_eq!(people, [person("one")]);
 
         let second = enter(&visits, 2, "two");
@@ -531,7 +665,7 @@ mod tests {
         let visits = visits_for(2);
         let first = enter(&visits, 1, "one");
         let second = enter(&visits, 2, "two");
-        let (_, mut news) = visits.watch();
+        let (_, _, mut news) = visits.watch();
         let third = enter(&visits, 3, "three");
         let fourth = enter(&visits, 4, "four");
         let fifth = enter(&visits, 5, "five");
@@ -563,7 +697,7 @@ mod tests {
     fn leaving_the_line_moves_up_only_those_behind() {
         let visits = visits_for(1);
         let _inside = enter(&visits, 1, "one");
-        let (_, mut news) = visits.watch();
+        let (_, _, mut news) = visits.watch();
         let next = enter(&visits, 2, "two");
         let leaver = enter(&visits, 3, "three");
         let last = enter(&visits, 4, "four");
@@ -625,7 +759,7 @@ mod tests {
     fn someone_in_line_can_only_wait() {
         let visits = visits_for(1);
         let inside = enter(&visits, 1, "one");
-        let (_, mut news) = visits.watch();
+        let (_, _, mut news) = visits.watch();
         let waiting = enter(&visits, 2, "two");
         let now = Instant::now();
         assert_eq!(waiting.walk(spot(2, 1, Facing::Right), now), Ok(()));
@@ -650,7 +784,7 @@ mod tests {
     fn everyone_learns_who_walks_and_who_turns() {
         let visits = visits();
         let visit = enter(&visits, 1, "one");
-        let (_, mut news) = visits.watch();
+        let (_, _, mut news) = visits.watch();
         let now = Instant::now();
 
         for step in [spot(2, 1, Facing::Right), spot(2, 1, Facing::Up)] {
@@ -667,7 +801,7 @@ mod tests {
     fn a_blocked_step_changes_nothing() {
         let visits = visits();
         let visit = enter(&visits, 1, "one");
-        let (_, mut news) = visits.watch();
+        let (_, _, mut news) = visits.watch();
         let now = Instant::now();
         // A wall, a table, a tile that is too far away, and none at all
         for (x, y) in [(1, 0), (1, 2), (3, 1), (-1, -1)] {
@@ -740,7 +874,7 @@ mod tests {
         let visits = visits();
         let visit = enter(&visits, 1, "one");
         let now = walk_to_the_chairs(&visit);
-        let (_, mut news) = visits.watch();
+        let (_, _, mut news) = visits.watch();
         let beside = spot(2, 3, Facing::Down);
 
         // Nobody sits the wrong way round.
@@ -786,7 +920,7 @@ mod tests {
         let visits = visits();
         let first = enter(&visits, 1, "one");
         let second = enter(&visits, 1, "one");
-        let (_, mut news) = visits.watch();
+        let (_, _, mut news) = visits.watch();
         let now = Instant::now();
         // The visit on this device is over.
         first.emote(Emote::Wave, now);
@@ -802,7 +936,7 @@ mod tests {
     fn nobody_floods_others_with_emotes() {
         let visits = visits();
         let visit = enter(&visits, 1, "one");
-        let (_, mut news) = visits.watch();
+        let (_, _, mut news) = visits.watch();
         let mut emotes_at_once = |now| {
             (0..100).for_each(|_| visit.emote(Emote::Clap, now));
             std::iter::from_fn(|| news.try_recv().ok()).count()
@@ -830,7 +964,7 @@ mod tests {
         walk(3, Facing::Right);
         assert_eq!(visits.watch().0[0].status, Status::Available);
 
-        let (_, mut news) = visits.watch();
+        let (_, _, mut news) = visits.watch();
         walk(4, Facing::Right);
         let inside = Person {
             status: Status::InMeeting,
@@ -858,5 +992,300 @@ mod tests {
         let people = visits.watch().0;
         assert_eq!(people[0].spot, people[1].spot);
         assert_eq!(second.walk(spot(4, 1, Facing::Right), now), Ok(()));
+    }
+
+    /// The doorway of the meeting room, and the tile behind it.
+    const DOORWAY: Spot = Spot {
+        tile: Tile { x: 3, y: 1 },
+        facing: Facing::Right,
+    };
+    const INSIDE: Spot = Spot {
+        tile: Tile { x: 4, y: 1 },
+        facing: Facing::Right,
+    };
+
+    /// Walks from the entrance to the doorway of the meeting room, and returns the time
+    /// when the user is there.
+    fn walk_to_the_doorway(visit: &Visit) -> Instant {
+        let now = Instant::now();
+        visit.walk(spot(2, 1, Facing::Right), now).unwrap();
+        visit.walk(DOORWAY, now + map::STEP_TIME).unwrap();
+        now + 2 * map::STEP_TIME
+    }
+
+    /// The same, but goes on into the room.
+    fn walk_inside(visit: &Visit) -> Instant {
+        let now = walk_to_the_doorway(visit);
+        visit.walk(INSIDE, now).unwrap();
+        now + map::STEP_TIME
+    }
+
+    /// The locked door of the meeting room, with the names of those who have knocked and
+    /// whether they are let in.
+    fn locked(knocks: &[(&str, bool)]) -> Door {
+        let knocks = knocks.iter().map(|&(username, is_let_in)| Knock {
+            username: username.to_owned(),
+            is_let_in,
+        });
+        Door {
+            room: "Room".to_owned(),
+            is_locked: true,
+            knocks: knocks.collect(),
+        }
+    }
+
+    fn doors(visits: &Visits) -> Vec<Door> {
+        visits.watch().1
+    }
+
+    /// The news about doors since the last time.
+    fn door_news(news: &mut broadcast::Receiver<News>) -> Vec<Door> {
+        let news = std::iter::from_fn(|| news.try_recv().ok());
+        let doors = news.filter_map(|news| match news {
+            News::Door(door) => Some(door),
+            _ => None,
+        });
+        doors.collect()
+    }
+
+    #[test]
+    fn a_locked_room_keeps_out_those_who_are_not_in_it() {
+        let visits = visits();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let now = walk_inside(&first).max(walk_to_the_doorway(&second));
+        let (_, _, mut news) = visits.watch();
+        first.set_lock(true, now);
+        assert_eq!(door_news(&mut news), [locked(&[])]);
+        // Those who come later see it too.
+        assert_eq!(doors(&visits), [locked(&[])]);
+
+        assert_eq!(second.walk(INSIDE, now), Err(DOORWAY));
+        // Knocking alone is not enough.
+        second.knock();
+        assert_eq!(second.walk(INSIDE, now), Err(DOORWAY));
+        assert!(
+            !visits
+                .watch()
+                .0
+                .iter()
+                .any(|person| { person.username == "two" && person.status == Status::InMeeting })
+        );
+
+        // Inside, the lock changes nothing.
+        let deeper = spot(5, 2, Facing::Down);
+        assert_eq!(first.walk(deeper, now), Ok(()));
+        let now = now + map::DIAGONAL_STEP_TIME;
+        assert_eq!(first.walk(INSIDE, now), Ok(()));
+    }
+
+    #[test]
+    fn only_those_inside_can_lock_and_unlock_a_room() {
+        let visits = visits();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let third = enter(&visits, 3, "three");
+        let now = walk_to_the_doorway(&first).max(walk_inside(&second));
+        walk_inside(&third);
+        let (_, _, mut news) = visits.watch();
+        first.set_lock(true, now);
+        assert_eq!(door_news(&mut news), []);
+
+        second.set_lock(true, now);
+        assert_eq!(door_news(&mut news), [locked(&[])]);
+        first.set_lock(false, now);
+        // This is nothing new.
+        third.set_lock(true, now);
+        assert_eq!(door_news(&mut news), []);
+
+        // It does not have to be the one who has locked it.
+        third.set_lock(false, now);
+        assert_eq!(door_news(&mut news), [Door::new("Room")]);
+        assert_eq!(doors(&visits), []);
+        assert_eq!(first.walk(INSIDE, now), Ok(()));
+    }
+
+    #[test]
+    fn anyone_inside_can_let_someone_in_once() {
+        let visits = visits();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let (third, fourth) = (enter(&visits, 3, "three"), enter(&visits, 4, "four"));
+        let now = walk_inside(&first).max(walk_inside(&second));
+        let now = now.max(walk_to_the_doorway(&third));
+        let now = now.max(walk_to_the_doorway(&fourth));
+        first.set_lock(true, now);
+        let (_, _, mut news) = visits.watch();
+
+        // Nobody can let in someone who has not knocked.
+        second.let_in("three");
+        assert_eq!(door_news(&mut news), []);
+        third.knock();
+        fourth.knock();
+        // Again is no news.
+        third.knock();
+        let knocks = [
+            locked(&[("three", false)]),
+            locked(&[("three", false), ("four", false)]),
+        ];
+        assert_eq!(door_news(&mut news), knocks);
+
+        // Those outside cannot do it, for themselves or for others.
+        third.let_in("three");
+        fourth.let_in("three");
+        assert_eq!(door_news(&mut news), []);
+        assert_eq!(third.walk(INSIDE, now), Err(DOORWAY));
+
+        second.let_in("three");
+        second.let_in("three");
+        let let_in = locked(&[("three", true), ("four", false)]);
+        assert_eq!(door_news(&mut news), [let_in]);
+        assert_eq!(fourth.walk(INSIDE, now), Err(DOORWAY));
+        assert_eq!(third.walk(INSIDE, now), Ok(()));
+        assert_eq!(door_news(&mut news), [locked(&[("four", false)])]);
+
+        // Whoever leaves has to knock again.
+        let now = now + map::STEP_TIME;
+        assert_eq!(third.walk(DOORWAY, now), Ok(()));
+        assert_eq!(third.walk(INSIDE, now), Err(DOORWAY));
+    }
+
+    #[test]
+    fn a_knock_lasts_as_long_as_someone_is_in_the_doorway() {
+        let visits = visits();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let now = walk_inside(&first);
+        let (_, _, mut news) = visits.watch();
+        first.set_lock(true, now);
+        // From the entrance, and from inside
+        second.knock();
+        first.knock();
+        assert_eq!(door_news(&mut news), [locked(&[])]);
+
+        let now = walk_to_the_doorway(&second).max(now);
+        second.knock();
+        assert_eq!(door_news(&mut news), [locked(&[("two", false)])]);
+        // They can look around.
+        let turned = Spot {
+            facing: Facing::Up,
+            ..DOORWAY
+        };
+        assert_eq!(second.walk(turned, now), Ok(()));
+        assert_eq!(door_news(&mut news), []);
+
+        // Walking off gives up the permission too.
+        first.let_in("two");
+        let beside = spot(2, 1, Facing::Left);
+        let now = now + map::STEP_TIME;
+        assert_eq!(second.walk(beside, now), Ok(()));
+        let let_in = locked(&[("two", true)]);
+        assert_eq!(door_news(&mut news), [let_in, locked(&[])]);
+        let now = now + map::STEP_TIME;
+        assert_eq!(second.walk(DOORWAY, now), Ok(()));
+        assert_eq!(second.walk(INSIDE, now), Err(DOORWAY));
+
+        // Leaving the lounge ends a knock, and so does coming in from another device.
+        second.knock();
+        drop(second);
+        let second = enter(&visits, 2, "two");
+        walk_to_the_doorway(&second);
+        second.knock();
+        let _other_device = enter(&visits, 2, "two");
+        second.knock();
+        let knocked = || locked(&[("two", false)]);
+        let expected = [knocked(), locked(&[]), knocked(), locked(&[])];
+        assert_eq!(door_news(&mut news), expected);
+    }
+
+    #[test]
+    fn nobody_knocks_on_an_open_door() {
+        let visits = visits();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let now = walk_inside(&first).max(walk_to_the_doorway(&second));
+        let (_, _, mut news) = visits.watch();
+        second.knock();
+        assert_eq!(door_news(&mut news), []);
+
+        first.set_lock(true, now);
+        second.knock();
+        first.set_lock(false, now);
+        let knocked = locked(&[("two", false)]);
+        let open = Door::new("Room");
+        assert_eq!(door_news(&mut news), [locked(&[]), knocked, open]);
+    }
+
+    #[test]
+    fn a_full_room_keeps_everyone_else_out() {
+        let visits = visits_with_room_for(2);
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let third = enter(&visits, 3, "three");
+        let now = walk_inside(&first).max(walk_inside(&second));
+        let now = now.max(walk_to_the_doorway(&third));
+        // It is open, but there is no place left.
+        assert_eq!(third.walk(INSIDE, now), Err(DOORWAY));
+        // Those inside can still move.
+        assert_eq!(second.walk(spot(5, 1, Facing::Right), now), Ok(()));
+
+        first.set_lock(true, now);
+        assert_eq!(third.walk(INSIDE, now), Err(DOORWAY));
+        third.knock();
+        first.let_in("three");
+        assert_eq!(third.walk(INSIDE, now), Err(DOORWAY));
+
+        // They get in as soon as there is a place.
+        assert_eq!(first.walk(DOORWAY, now), Ok(()));
+        assert_eq!(third.walk(INSIDE, now), Ok(()));
+        assert_eq!(first.walk(INSIDE, now + map::STEP_TIME), Err(DOORWAY));
+    }
+
+    #[test]
+    fn a_room_unlocks_when_the_last_person_leaves() {
+        type Leave = for<'a> fn(&'a Visits, Visit<'a>, Instant) -> Visit<'a>;
+        let ways: [(&str, Leave); 3] = [
+            ("walks out", |_, visit, now| {
+                visit.walk(DOORWAY, now).unwrap();
+                visit
+            }),
+            ("leaves the lounge and comes back", |visits, visit, _| {
+                drop(visit);
+                enter(visits, 2, "two")
+            }),
+            ("enters from another device", |visits, _visit, _| {
+                enter(visits, 2, "two")
+            }),
+        ];
+        for (how, leave) in ways {
+            let visits = visits();
+            let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+            let waiting = enter(&visits, 3, "three");
+            let now = walk_inside(&first).max(walk_inside(&second));
+            let now = now.max(walk_to_the_doorway(&waiting));
+            first.set_lock(true, now);
+            waiting.knock();
+            let (_, _, mut news) = visits.watch();
+
+            // Someone is still inside, even if it is not the one who has locked it.
+            first.walk(DOORWAY, now).unwrap();
+            assert_eq!(door_news(&mut news), [], "{how}");
+            assert_eq!(first.walk(INSIDE, now), Err(DOORWAY), "{how}");
+
+            let _second = leave(&visits, second, now);
+            assert_eq!(door_news(&mut news), [Door::new("Room")], "{how}");
+            assert_eq!(doors(&visits), [], "{how}");
+            assert_eq!(waiting.walk(INSIDE, now), Ok(()), "{how}");
+        }
+    }
+
+    #[test]
+    fn nobody_floods_others_with_locks() {
+        let visits = visits();
+        let visit = enter(&visits, 1, "one");
+        let now = walk_inside(&visit);
+        let (_, _, mut news) = visits.watch();
+        let mut locks_at_once = |now| {
+            let locks = [true, false].into_iter().cycle().take(100);
+            locks.for_each(|is_locked| visit.set_lock(is_locked, now));
+            door_news(&mut news).len()
+        };
+        assert_eq!(locks_at_once(now), 2);
+        assert_eq!(locks_at_once(now + LOCK_GAP - MILLISECOND), 0);
+        assert_eq!(locks_at_once(now + LOCK_GAP), 1);
     }
 }

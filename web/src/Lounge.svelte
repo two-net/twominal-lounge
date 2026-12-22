@@ -2,9 +2,10 @@
   import ChangeAppearance from './ChangeAppearance.svelte'
   import DeleteAccount from './DeleteAccount.svelte'
   import { emotes, type Emote } from './emotes'
-  import { margin } from './furniture'
+  import { drawLock, margin } from './furniture'
   import { live, type Person } from './live.svelte'
-  import { character, height, isFree, map, width, type Facing } from './map'
+  import { character, doorways, height, isFree, map, width, type Facing } from './map'
+  import MeetingRoom from './MeetingRoom.svelte'
   import PeopleList from './PeopleList.svelte'
   import { Sprites, type Stride } from './sprites'
   import type { Me, Other } from './walking'
@@ -82,6 +83,7 @@
       walkNews = {
         arrived: `You have reached ${username}.`,
         left: `${username} has left the lounge.`,
+        blocked: `${username} is in a room that you cannot enter now.`,
         stopped: '',
       }[how]
     })
@@ -104,7 +106,10 @@
       live.walker?.press(direction)
     }
     if (emote) live.walker?.react(emote)
-    if (isInteract) live.walker?.interact()
+    if (isInteract) {
+      if (live.canKnock) live.knock()
+      else live.walker?.interact()
+    }
   }
 
   function release(event: KeyboardEvent) {
@@ -194,6 +199,10 @@
         if (!character(x, y) || isFree(x, y)) continue
         context.drawImage(sprites.furniture(x, y), ...place(x - margin.side, y - margin.top))
       }
+      for (const { x, y: outside, room, inside } of doorways) {
+        if (Math.max(outside, inside.y) !== y || !live.doors.has(room)) continue
+        context.drawImage(sprites.door(), ...place(x - margin.side, y - margin.top))
+      }
       for (; next < visible.length && visible[next]!.walker.y < y + 0.5; next++) {
         const { person, walker } = visible[next]!
         const { facing, isSitting, emote, emoteMs } = walker
@@ -250,6 +259,13 @@
       context.textAlign = 'center'
       context.textBaseline = 'middle'
       context.fillText(area.name, x, y)
+      if (!live.doors.has(area.name)) continue
+      const size = (endX - startX) / (x2 - x1) / 7
+      context.save()
+      context.translate(x - context.measureText(area.name).width / 2 - 2 * size, y - size * 0.2)
+      context.scale(size, size)
+      drawLock(context, context.fillStyle)
+      context.restore()
     }
   }
 
@@ -275,7 +291,7 @@
       class="map"
       tabindex="0"
       role="application"
-      aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D. Press E beside a chair or sofa to sit. Emotes: {emoteHint}."
+      aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D. Press E beside a chair or sofa to sit, and at a locked door to knock. Emotes: {emoteHint}."
       onkeydown={press}
       onkeyup={release}
       onblur={() => live.walker?.releaseAll()}
@@ -297,10 +313,11 @@
     <p role="status">Signed in as {live.username}</p>
     <p>
       Walk with the arrow keys or W, A, S and D, or click a spot on the map. Press E beside a chair
-      or sofa to sit.
+      or sofa to sit, and at a locked door to knock.
     </p>
     <p>Emotes: {emoteHint}</p>
     <p role="status">{walkNews}</p>
+    <MeetingRoom focusMap={() => mapElement.focus()} />
     <div class="buttons">
       <button
         aria-expanded={isListOpen}

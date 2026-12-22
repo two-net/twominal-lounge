@@ -21,6 +21,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, sleep_unti
 use crate::accounts::{Accounts, Refusal, Token, TokenHash};
 use crate::config::Config;
 use crate::database::reason;
+use crate::doors::Door;
 use crate::level::Levels;
 use crate::map::Map;
 use crate::models::{Appearance, User};
@@ -59,6 +60,17 @@ enum AppMessage {
     Emote {
         emote: Emote,
     },
+    /// Locks or unlocks the meeting room that the user is in (MAP-9).
+    Lock {
+        is_locked: bool,
+    },
+    /// Knocks on the door of the locked meeting room whose doorway the user is in.
+    Knock,
+    /// Lets in someone who has knocked on the door of the meeting room that the user is
+    /// in.
+    LetIn {
+        username: String,
+    },
 }
 
 #[derive(Serialize)]
@@ -77,6 +89,8 @@ enum ServiceMessage<'a> {
         settings: AppSettings,
         /// Everyone in the lounge, with the user of this device.
         people: Vec<Person>,
+        /// The meeting rooms that are locked. All others are open.
+        doors: Vec<Door>,
     },
     /// Someone has entered, or appears in a new way. This can be the user of this
     /// device too.
@@ -99,6 +113,9 @@ enum ServiceMessage<'a> {
     Left {
         username: String,
     },
+    /// Someone has locked or unlocked a meeting room, or something about the knocks
+    /// there is new.
+    Door(Door),
     /// The user has to go through the steps before the first visit (ACC-5).
     /// Always the last message.
     FirstVisit,
@@ -123,6 +140,8 @@ struct AppSettings {
 struct VoiceSettings {
     full_volume_tiles: f64,
     range_tiles: f64,
+    /// Most people in a meeting room.
+    max_people: u32,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -145,14 +164,20 @@ impl Live {
             voice: VoiceSettings {
                 full_volume_tiles: config.voice.full_volume_tiles,
                 range_tiles: config.voice.range_tiles,
+                max_people: config.voice.max_people,
             },
             share: ShareSettings {
                 fade_seconds: config.share.fade_seconds,
             },
         };
+        let visits = Visits::new(
+            Map::shipped(),
+            config.lounge.capacity as usize,
+            config.voice.max_people as usize,
+        );
         Self {
             accounts,
-            visits: Arc::new(Visits::new(Map::shipped(), config.lounge.capacity as usize)),
+            visits: Arc::new(visits),
             levels: Levels::new(&config.training),
             settings,
         }
@@ -249,11 +274,12 @@ async fn run(
         if let Some(place) = place {
             return (ServiceMessage::InLine { place }, None);
         }
-        let (people, news) = live.visits.watch();
+        let (people, doors, news) = live.visits.watch();
         let welcome = ServiceMessage::Welcome {
             username: &user.username,
             settings: live.settings,
             people,
+            doors,
         };
         (welcome, Some(news))
     };
@@ -285,6 +311,9 @@ async fn run(
                             }
                         }
                         Some(AppMessage::Emote { emote }) => visit.emote(emote, now),
+                        Some(AppMessage::Lock { is_locked }) => visit.set_lock(is_locked, now),
+                        Some(AppMessage::Knock) => visit.knock(),
+                        Some(AppMessage::LetIn { username }) => visit.let_in(&username),
                         Some(AppMessage::Move { .. }) | None => {}
                     }
                     false
@@ -316,6 +345,7 @@ async fn run(
                     Ok(News::Moved { username, spot }) => ServiceMessage::Moved { username, spot },
                     Ok(News::Emoted { username, emote }) => ServiceMessage::Emoted { username, emote },
                     Ok(News::Left { username }) => ServiceMessage::Left { username },
+                    Ok(News::Door(door)) => ServiceMessage::Door(door),
                     // There were too many at once, so start over.
                     Err(_) => {
                         let message;

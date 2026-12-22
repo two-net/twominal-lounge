@@ -2,7 +2,7 @@ import { flushSync, mount, unmount } from 'svelte'
 import type { Look } from './appearance'
 import AvatarPicture from './AvatarPicture.svelte'
 import { animate, gestures, type Emote, type Gesture } from './emotes'
-import { drawFurniture, margin } from './furniture'
+import { drawDoor, drawFurniture, margin } from './furniture'
 import { character, type Facing } from './map'
 import { statuses, type PersonStatus } from './status'
 
@@ -80,13 +80,23 @@ export class Sprites {
     const variety = kind === 'b' ? x % 7 : ''
     const same = around.map((other) => Number(other === kind)).join('')
     const key = [kind, same, variety, isFront].join()
+    return this.#tilePicture(key, (context) => drawFurniture(context, x, y, isFront))
+  }
+
+  /** The closed door of a meeting room, which goes on the lower one of its two tiles. */
+  door(): HTMLCanvasElement {
+    return this.#tilePicture('door', drawDoor)
+  }
+
+  /** Draws something on a tile, with the margin around it. */
+  #tilePicture(key: string, draw: (context: CanvasRenderingContext2D) => void) {
     return remember(this.#furniture, key, () => {
       const width = 1 + 2 * margin.side
       const height = margin.top + 1 + margin.bottom
       const [canvas, context] = picture(width * this.tile, height * this.tile)
       context.scale(this.tile, this.tile)
       context.translate(margin.side, margin.top)
-      drawFurniture(context, x, y, isFront)
+      draw(context)
       return canvas
     })
   }
