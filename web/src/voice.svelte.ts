@@ -1,5 +1,5 @@
 import { SvelteMap } from 'svelte/reactivity'
-import { open } from './devices'
+import { devices, type Opened } from './devices.svelte'
 import { meetingRoom, type Tile } from './map'
 import { MicrophoneLevel, Speaking, VoiceLevel } from './speaking'
 
@@ -103,10 +103,10 @@ export class Voice {
   #speakingAt = 0
   #timer: ReturnType<typeof setTimeout> | undefined
   #microphone: MediaStreamTrack | undefined
-  /** Changes when an answer about the microphone comes too late to be of use. */
-  #request = 0
-  /** The same for the camera. */
-  #cameraRequest = 0
+  /** Lets go of the microphone. */
+  #releaseMicrophone: (() => void) | undefined
+  /** Lets go of the camera. */
+  #releaseCamera: (() => void) | undefined
 
   constructor(surroundings: Surroundings) {
     this.#surroundings = surroundings
@@ -124,10 +124,8 @@ export class Voice {
     this.#settings = undefined
     this.#disconnect()
     this.mute()
-    this.#microphone?.stop()
-    this.#microphone = undefined
-    this.#microphoneLevel?.close()
-    this.#microphoneLevel = undefined
+    this.#releaseMicrophone?.()
+    this.#setMicrophone(undefined)
     this.turnOffCamera()
     this.connections = []
     this.isInterrupted = this.isBlocked = false
@@ -151,28 +149,37 @@ export class Voice {
   }
 
   /** Mutes or unmutes the microphone. The browser asks the user the first time. */
-  async toggleMicrophone() {
+  toggleMicrophone() {
     if (!this.isMuted) return this.mute()
     if (this.isAsking) return
     this.notice = ''
-    if (this.#microphone?.readyState !== 'live') {
-      const request = ++this.#request
-      this.isAsking = true
-      const { track, problem } = await open('microphone')
-      // The visit has ended in the meantime, or the user is away.
-      if (request !== this.#request) return track?.stop()
-      this.isAsking = false
-      if (!track) {
-        this.notice = problem
-        return
-      }
-      track.addEventListener('ended', () => {
-        if (track === this.#microphone) this.mute('Your microphone was disconnected.')
-      })
-      this.#microphone = track
-      this.#microphoneLevel?.close()
-      this.#microphoneLevel = new MicrophoneLevel(track)
+    if (this.#microphone) return this.#unmute()
+    this.isAsking = true
+    this.#releaseMicrophone = devices.microphone.use((opened) => this.#receiveMicrophone(opened))
+  }
+
+  /** Also takes over from another microphone, and nobody has to connect again (SET-1). */
+  #receiveMicrophone({ track, problem }: Opened) {
+    const { isAsking } = this
+    this.isAsking = false
+    this.#setMicrophone(track)
+    if (!track) {
+      this.mute(problem)
+      if (isAsking) this.notice = problem
+    } else if (isAsking || !this.isMuted) {
+      this.#unmute()
+    } else {
+      track.enabled = false
     }
+  }
+
+  #setMicrophone(track: MediaStreamTrack | undefined) {
+    this.#microphone = track
+    this.#microphoneLevel?.close()
+    this.#microphoneLevel = track && new MicrophoneLevel(track)
+  }
+
+  #unmute() {
     this.#microphone!.enabled = true
     this.isMuted = false
     this.#send(this.#microphoneSender, this.#microphone!)
@@ -180,7 +187,8 @@ export class Voice {
 
   /** From here on, nothing from the microphone leaves this computer. */
   mute(notice = '') {
-    this.#request++
+    // The visit has ended before the user has answered, or they are away.
+    if (this.isAsking) this.#releaseMicrophone?.()
     this.isAsking = false
     if (this.isMuted) return
     this.isMuted = true
@@ -190,35 +198,33 @@ export class Voice {
   }
 
   /** Turns the camera on or off. The browser asks the user the first time. */
-  async toggleCamera() {
+  toggleCamera() {
     if (this.camera) return this.turnOffCamera()
     if (this.isAskingForCamera) return
     this.cameraNotice = ''
-    const request = ++this.#cameraRequest
     this.isAskingForCamera = true
-    const { track, problem } = await open('camera')
-    // The visit has ended in the meantime, or the user is away.
-    if (request !== this.#cameraRequest) return track?.stop()
-    this.isAskingForCamera = false
+    this.#releaseCamera = devices.camera.use((opened) => this.#receiveCamera(opened))
+  }
+
+  /** Also takes over from another camera, and nobody has to connect again (SET-1). */
+  #receiveCamera({ track, problem }: Opened) {
     if (!track) {
+      this.turnOffCamera()
       this.cameraNotice = problem
       return
     }
-    const camera = new MediaStream([track])
-    track.addEventListener('ended', () => {
-      if (camera === this.camera) this.turnOffCamera('Your camera was disconnected.')
-    })
-    this.camera = camera
+    const isOn = !!this.camera
+    this.isAskingForCamera = false
+    this.camera = new MediaStream([track])
     this.#send(this.#cameraSender, track)
-    this.#surroundings.setCamera(true)
+    if (!isOn) this.#surroundings.setCamera(true)
   }
 
   /** Lets go of the camera, so that its light goes out too. */
   turnOffCamera(notice = '') {
-    this.#cameraRequest++
+    this.#releaseCamera?.()
     this.isAskingForCamera = false
     if (!this.camera) return
-    for (const track of this.camera.getTracks()) track.stop()
     this.camera = undefined
     this.cameraNotice = notice
     this.#send(this.#cameraSender, null)
@@ -312,6 +318,7 @@ export class Voice {
       speaker.addEventListener('pause', () => {
         if (this.#speakers.includes(speaker)) this.isBlocked = true
       })
+      devices.speaker.add(speaker)
       return speaker
     })
     this.#cameraSender = addVideo(link, {
@@ -352,7 +359,10 @@ export class Voice {
     clearTimeout(this.#timer)
     this.#link?.close()
     this.#link = this.#microphoneSender = this.#cameraSender = undefined
-    for (const speaker of this.#speakers) speaker.srcObject = null
+    for (const speaker of this.#speakers) {
+      speaker.srcObject = null
+      devices.speaker.remove(speaker)
+    }
     this.#speakers = []
     this.#levels = []
     this.pictures = []

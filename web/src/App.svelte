@@ -1,4 +1,5 @@
 <script lang="ts">
+  import DeviceCheck from './DeviceCheck.svelte'
   import FirstVisit from './FirstVisit.svelte'
   import { live } from './live.svelte'
   import Lounge from './Lounge.svelte'
@@ -7,7 +8,7 @@
   /** Whether the last account that was signed in here has just been deleted. */
   let isDeleted = $state(false)
 
-  live.connect()
+  live.start()
 
   $effect(() => {
     if (live.status === 'connected' || live.status === 'in_line') isDeleted = false
@@ -36,7 +37,7 @@
 {#if live.status === 'connected'}
   <Lounge ondeleted={() => (isDeleted = true)} />
 {:else}
-  <main class={{ 'first-visit': live.status === 'first_visit' }}>
+  <main class={{ long: live.status === 'first_visit' || live.status === 'device_check' }}>
     <h1>Twominal Lounge</h1>
     {#if live.status === 'signed_out'}
       <SignIn
@@ -44,6 +45,8 @@
       />
     {:else if live.status === 'first_visit'}
       <FirstVisit />
+    {:else if live.status === 'device_check'}
+      <DeviceCheck />
     {:else}
       <p role="status">
         {#if live.status === 'connecting'}
@@ -100,7 +103,7 @@
   }
 
   /* The choices need the room. */
-  .first-visit {
+  .long {
     margin-block: 2rem;
   }
 

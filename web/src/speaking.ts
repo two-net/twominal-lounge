@@ -4,7 +4,7 @@ import { SvelteSet } from 'svelte/reactivity'
  * Sound above this level is speech, where 1 is the loudest possible sound. These are the
  * 50 decibels below it that `src/relay.rs` has too.
  */
-const SPEECH_LEVEL = 10 ** (-50 / 20)
+export const SPEECH_LEVEL = 10 ** (-50 / 20)
 
 /** How long someone goes on speaking without a sound, or it would stop between two words. */
 const PAUSE_MS = 300

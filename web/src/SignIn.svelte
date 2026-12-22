@@ -31,7 +31,13 @@
     problem = ''
     problem = await send()
     isBusy = false
-    if (!problem && !newCode) live.connect()
+    if (!problem && !newCode) live.arrive()
+  }
+
+  /** The first visit starts with an avatar, and the devices come after that. */
+  function goOn() {
+    if (mode === 'sign_up') live.connect()
+    else live.arrive()
   }
 
   /** Returns what went wrong, if anything did. */
@@ -55,7 +61,7 @@
 </script>
 
 {#if newCode}
-  <RecoveryCode code={newCode} onsaved={() => live.connect()} />
+  <RecoveryCode code={newCode} onsaved={goOn} />
 {:else}
   <p role="status">{notice}</p>
   <h2>{modes[mode].title}</h2>

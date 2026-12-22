@@ -4,6 +4,7 @@ import type { Appearance } from './appearance'
 import type { Emote } from './emotes'
 import { areaName, doorwayAt, meetingRoom } from './map'
 import type { PersonStatus } from './status'
+import { recall, remember } from './storage'
 import { Voice, type Connection, type VoiceSettings } from './voice.svelte'
 import { Me, Other, type Spot, type WalkEnd } from './walking'
 
@@ -62,12 +63,17 @@ type Status =
   | 'left_line'
   /** The user has not been in the lounge yet, and chooses an avatar first (ACC-5). */
   | 'first_visit'
+  /** The user can test the microphone, the speaker and the camera first (VOC-9). */
+  | 'device_check'
   /**
    * The account is in the lounge, or in line for it, on another device. Only the user
    * may connect again, or two devices would keep taking the visit from each other
    * (ACC-7).
    */
   | 'entered_elsewhere'
+
+/** Whether the test of the devices is `'due'` or `'done'` on this device. */
+const DEVICE_CHECK = 'device_check'
 
 /** The live connection to the service. */
 class Live {
@@ -115,11 +121,36 @@ class Live {
     me: () => this.walker,
     other: (username) => this.others.get(username),
   })
+  /** Whether the user will be able to test the devices before entering. */
+  needsDeviceCheck = $state(recall(DEVICE_CHECK) !== 'done')
   /** How many times the service has put this user back. */
   #putBacks = 0
   #activity = new Activity(() => this.#send({ type: 'active' }))
   /** The connection in use. Older ones have nothing to say any more. */
   #socket: WebSocket | undefined
+
+  /** Goes to where the user was when the page opens. */
+  start() {
+    // Some browsers need a reload before they allow a device, so that must not skip this.
+    if (recall(DEVICE_CHECK) === 'due') this.status = 'device_check'
+    else this.connect()
+  }
+
+  /**
+   * Enters after the user has signed in, or has gone through the steps before the first
+   * visit. The first time on each device, they can test it before that.
+   */
+  arrive() {
+    if (!this.needsDeviceCheck) return this.connect()
+    remember(DEVICE_CHECK, 'due')
+    this.status = 'device_check'
+  }
+
+  finishDeviceCheck() {
+    remember(DEVICE_CHECK, 'done')
+    this.needsDeviceCheck = false
+    this.connect()
+  }
 
   connect() {
     // Browsers call https pages secure, and pages from this computer. On any

@@ -9,6 +9,7 @@
   import MeetingRoom from './MeetingRoom.svelte'
   import PeopleList from './PeopleList.svelte'
   import { post } from './post'
+  import Settings from './Settings.svelte'
   import { drawSpeaking } from './speaking'
   import { Sprites, type Stride } from './sprites'
   import { statuses } from './status'
@@ -54,7 +55,7 @@
   let doNotDisturb = $derived(live.me?.status === 'do_not_disturb')
   let isChangingStatus = false
   /** What the user is doing in a dialog. */
-  let doing = $state<'change_avatar' | 'change_pet' | 'delete_account'>()
+  let doing = $state<'change_avatar' | 'change_pet' | 'settings' | 'delete_account'>()
   let isListOpen = $state(false)
   /** What has become of the walk to someone. */
   let walkNews = $state('')
@@ -368,6 +369,7 @@
       </button>
       <button onclick={() => (doing = 'change_avatar')}>Change avatar</button>
       <button onclick={() => (doing = 'change_pet')}>Change pet</button>
+      <button onclick={() => (doing = 'settings')}>Settings</button>
       <button onclick={signOut}>Sign out</button>
       <button onclick={() => (doing = 'delete_account')}>Delete account</button>
     </div>
@@ -376,6 +378,8 @@
 
   {#if doing === 'delete_account'}
     <DeleteAccount {ondeleted} onclose={closeDialog} />
+  {:else if doing === 'settings'}
+    <Settings onclose={closeDialog} />
   {:else if doing && live.me}
     <ChangeAppearance
       part={doing === 'change_avatar' ? 'avatar' : 'pet'}

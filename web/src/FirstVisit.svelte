@@ -29,7 +29,7 @@
     const result = await post('/appearance', { look, pet })
     problem = result.problem
     isBusy = false
-    if (!problem) live.connect()
+    if (!problem) live.arrive()
   }
 
   function submit(event: SubmitEvent) {
@@ -65,7 +65,7 @@
     <PetPicker bind:pet />
     <p role="alert">{problem}</p>
     <div class="buttons">
-      <button disabled={isBusy}>Enter the lounge</button>
+      <button disabled={isBusy}>{live.needsDeviceCheck ? 'Next' : 'Enter the lounge'}</button>
       <button type="button" disabled={isBusy} onclick={() => enter(null)}>Skip</button>
       <button type="button" disabled={isBusy} onclick={() => (step = 'avatar')}>Back</button>
     </div>

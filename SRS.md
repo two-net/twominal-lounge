@@ -146,7 +146,7 @@ How to read it:
 - **VOC-6** A user who turns the camera on appears in a small video tile to the people they are connected to. The camera is never required.
 - **VOC-7** An animated marker on the avatar and the video tile shows who is speaking.
 - **VOC-8** A user can turn down or mute any other person for themselves.
-- **VOC-9** Users can choose and test their microphone, speaker and camera before entering, and later in settings.
+- **VOC-9** Users can choose and test their microphone, speaker and camera before entering for the first time on a device, and later in settings.
 - **VOC-10** If microphone or camera access is refused, the app explains how to allow it. Everything else keeps working.
 - **VOC-11** Echo and steady background noise are reduced.
 - **VOC-12** Voice, video and shares work from behind ordinary home and office routers, with no set-up by the user.
