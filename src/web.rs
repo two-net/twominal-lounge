@@ -115,7 +115,11 @@ fn router(config: &Config, db: Db, is_up: watch::Receiver<bool>) -> Router {
     let live = Live::new(accounts.clone(), config);
     Router::new()
         .route("/health", get(health::answer).with_state(is_up))
-        .route("/live", get(live::connect).with_state(live))
+        .route("/live", get(live::connect).with_state(live.clone()))
+        .route(
+            "/appearance",
+            post(live::change_appearance).with_state(live),
+        )
         .route("/sign-up", post(sign_in::sign_up))
         .route("/sign-in", post(sign_in::sign_in))
         .route("/sign-out", post(sign_in::sign_out))

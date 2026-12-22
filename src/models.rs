@@ -11,8 +11,10 @@
 //! `cargo install toasty-cli --version 0.12.0`. Services apply the new
 //! migration the next time they start.
 //!
-//! - Make a new field an `Option`, or add it to [`Avatar`] or [`Settings`]. A
-//!   migration cannot fill in a required column for rows that already exist.
+//! - Make a new field an `Option`, or add it to [`Settings`]. A migration cannot
+//!   fill in a required column for rows that already exist.
+//! - Never rename or remove a part of a [`Look`] or a [`PetKind`]. The rows that
+//!   have it could not be read any more.
 //! - PostgreSQL does not know how the tables are linked. Toasty deletes linked
 //!   rows itself, following the relations below, so delete through these types.
 //! - For the same reason, PostgreSQL accepts rows about a user who is gone, and
@@ -37,9 +39,10 @@ pub struct User {
     /// Empty for accounts from before there were recovery codes, until someone
     /// signs in to them.
     pub recovery_code_hash: Option<String>,
+    /// Empty until the user has been through the steps before the first visit
+    /// (ACC-5).
     #[column(type = jsonb)]
-    #[default(Json(Avatar::default()))]
-    pub avatar: Json<Avatar>,
+    pub look: Option<Json<Look>>,
     /// The level is worked out from this and never stored (DAT-3).
     #[default(0)]
     pub total_exp: u64,
@@ -68,14 +71,86 @@ pub struct User {
     pub reports_received: Deferred<Vec<Report>>,
 }
 
-/// How a user's avatar looks: one ready-made part of each kind, and its colors.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Avatar {
-    pub skin: String,
-    pub hair: String,
-    pub outfit: String,
-    pub colors: Vec<String>,
+/// How a user appears to everyone in the lounge.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Appearance {
+    pub look: Look,
+    /// The pet that is out, if there is one.
+    pub pet: Option<PetKind>,
+}
+
+/// How an avatar looks: one ready-made part of each kind, and its colors (MAP-8).
+///
+/// The web app has the same parts in `web/src/appearance.ts`, and draws them. So
+/// change both together.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Look {
+    pub skin: Skin,
+    pub hair: Hair,
+    pub hair_color: HairColor,
+    pub outfit: Outfit,
+    pub outfit_color: OutfitColor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Skin {
+    Porcelain,
+    Fair,
+    Tan,
+    Olive,
+    Brown,
+    Deep,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hair {
+    None,
+    Short,
+    Spiky,
+    Curly,
+    Bob,
+    Long,
+    Ponytail,
+    Bun,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HairColor {
+    Black,
+    Brown,
+    Auburn,
+    Blond,
+    Gray,
+    Pink,
+    Blue,
+    Green,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outfit {
+    TShirt,
+    Hoodie,
+    Jacket,
+    Suit,
+    Dress,
+    Overalls,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutfitColor {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Blue,
+    Purple,
+    White,
+    Black,
 }
 
 /// The settings that follow a user to every device.
@@ -148,10 +223,25 @@ pub struct Pet {
     pub owner_id: u64,
     #[belongs_to]
     pub owner: Deferred<User>,
-    pub kind: String,
-    /// Empty once an admin has cleared it.
+    pub kind: PetKind,
+    /// Empty until the owner gives it one, and once an admin has cleared it.
     pub name: Option<String>,
+    /// A user has at most one pet out at a time (PET-1).
     pub is_out: bool,
+}
+
+/// Every kind is available from the start (PET-2). The web app has the same ones
+/// in `web/src/appearance.ts`, and draws them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Embed, Serialize, Deserialize)]
+#[column(type = text)]
+#[serde(rename_all = "snake_case")]
+pub enum PetKind {
+    Cat,
+    Dog,
+    Rabbit,
+    Fox,
+    Hedgehog,
+    Duck,
 }
 
 /// A lounge or direct message. Nearby messages are never stored (DAT-2).

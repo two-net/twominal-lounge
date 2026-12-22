@@ -8,9 +8,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Json;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use tokio::sync::broadcast;
@@ -19,9 +20,9 @@ use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, timeout};
 use crate::accounts::{Accounts, Refusal, Token, TokenHash};
 use crate::config::Config;
 use crate::database::reason;
-use crate::models::User;
+use crate::models::Appearance;
 use crate::sign_in;
-use crate::visits::Visits;
+use crate::visits::{News, Person, Visits};
 
 /// Proxies often close a connection that is quiet for 60 seconds.
 const PING_INTERVAL: Duration = Duration::from_secs(25);
@@ -39,11 +40,23 @@ const MAX_MESSAGE_BYTES: usize = 4 * 1024;
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ServiceMessage<'a> {
-    /// The first message to a device that is signed in.
+    /// The first message to a device that is in the lounge. Comes again if the
+    /// device has missed something, and then replaces everything before it.
     Welcome {
         username: &'a str,
         settings: AppSettings,
+        /// Everyone in the lounge, with the user of this device.
+        people: Vec<Person>,
     },
+    /// Someone has entered, or appears in a new way. This can be the user of this
+    /// device too.
+    Person(Person),
+    Left {
+        username: String,
+    },
+    /// The user has to go through the steps before the first visit (ACC-5).
+    /// Always the last message.
+    FirstVisit,
     /// The device is not signed in, or not any more. Always the last message.
     SignedOut,
     /// The account has entered the lounge from another device, which ends the
@@ -110,6 +123,25 @@ impl Live {
     }
 }
 
+/// Changes how a user appears, and shows it to everyone in the lounge. The steps
+/// before the first visit end with this too.
+pub async fn change_appearance(
+    State(live): State<Live>,
+    headers: HeaderMap,
+    Json(appearance): Json<Appearance>,
+) -> Response {
+    let Some(token) = sign_in::token(&headers) else {
+        return Refusal::SignedOut.into_response();
+    };
+    match live.accounts.set_appearance(&token, appearance).await {
+        Ok(user_id) => {
+            live.visits.change(user_id, appearance);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
 /// Turns the request of an app into a live connection.
 pub async fn connect(
     State(live): State<Live>,
@@ -127,7 +159,7 @@ pub async fn connect(
         None => None,
     };
 
-    // In both cases, an error only means that the connection is gone.
+    // Errors that are ignored from here on only mean that the connection is gone.
     let Some((token, user)) = signed_in else {
         // Scripts cannot see why a browser failed to connect, so let it connect
         // and then say so.
@@ -135,9 +167,22 @@ pub async fn connect(
             let _ = say_goodbye(&mut socket, &ServiceMessage::SignedOut).await;
         });
     };
+    let appearance = match live.accounts.appearance(&user).await {
+        Ok(appearance) => appearance,
+        Err(error) => return Refusal::from(error).into_response(),
+    };
     let cookie = sign_in::keep(&token);
-    let connection = upgrade.on_upgrade(|socket| async move {
-        let _ = run(socket, live, token, user, sign_outs).await;
+    let connection = upgrade.on_upgrade(move |mut socket| async move {
+        let _ = match appearance {
+            Some(appearance) => {
+                let person = Person {
+                    username: user.username,
+                    appearance,
+                };
+                run(socket, live, token, user.id, person, sign_outs).await
+            }
+            None => say_goodbye(&mut socket, &ServiceMessage::FirstVisit).await,
+        };
     });
     ([cookie], connection).into_response()
 }
@@ -147,15 +192,19 @@ async fn run(
     mut socket: WebSocket,
     live: Live,
     token: Token,
-    user: User,
+    user_id: u64,
+    person: Person,
     mut sign_outs: broadcast::Receiver<TokenHash>,
 ) -> Result<(), axum::Error> {
-    let visit = live.visits.enter(user.id);
-    let welcome = ServiceMessage::Welcome {
-        username: &user.username,
+    let username = person.username.clone();
+    let welcome = |people| ServiceMessage::Welcome {
+        username: &username,
         settings: live.settings,
+        people,
     };
-    send(&mut socket, &welcome).await?;
+    let visit = live.visits.enter(user_id, person);
+    let (people, mut news) = live.visits.watch();
+    send(&mut socket, &welcome(people)).await?;
 
     let token_hash = token.hash();
     let mut renewals = interval_at(Instant::now() + RENEW_INTERVAL, RENEW_INTERVAL);
@@ -186,6 +235,20 @@ async fn run(
                 // There were too many at once, and this one may be among them.
                 Err(_) => live.has_ended(&token).await,
             },
+            latest = news.recv() => {
+                let message = match latest {
+                    Ok(News::Person(person)) => ServiceMessage::Person(person),
+                    Ok(News::Left { username }) => ServiceMessage::Left { username },
+                    // There were too many at once, so start over.
+                    Err(_) => {
+                        let people;
+                        (people, news) = live.visits.watch();
+                        welcome(people)
+                    }
+                };
+                send(&mut socket, &message).await?;
+                false
+            }
             _ = renewals.tick() => live.has_ended(&token).await,
             () = visit.ended() => break ServiceMessage::EnteredElsewhere,
         };

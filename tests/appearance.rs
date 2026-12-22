@@ -1,0 +1,231 @@
+//! Chooses an avatar and a pet, and looks at them as others in the lounge do, with
+//! a real database.
+
+mod service;
+mod support;
+
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use service::{PASSWORD, Service, appearance, assert_ends, cookie, next, next_of_any_kind};
+use toasty::Db;
+use twominal_lounge::models::{Pet, PetKind, User};
+
+/// Every part of an avatar that the web app offers.
+const PARTS: [(&str, &[&str]); 5] = [
+    (
+        "skin",
+        &["porcelain", "fair", "tan", "olive", "brown", "deep"],
+    ),
+    (
+        "hair",
+        &[
+            "none", "short", "spiky", "curly", "bob", "long", "ponytail", "bun",
+        ],
+    ),
+    (
+        "hair_color",
+        &[
+            "black", "brown", "auburn", "blond", "gray", "pink", "blue", "green",
+        ],
+    ),
+    (
+        "outfit",
+        &["t_shirt", "hoodie", "jacket", "suit", "dress", "overalls"],
+    ),
+    (
+        "outfit_color",
+        &[
+            "red", "orange", "yellow", "green", "blue", "purple", "white", "black",
+        ],
+    ),
+];
+
+/// Every pet that the web app offers.
+const PETS: [&str; 6] = ["cat", "dog", "rabbit", "fox", "hedgehog", "duck"];
+
+/// What others see of a user.
+fn person(username: &str, appearance: &Value) -> Value {
+    json!({
+        "username": username,
+        "look": appearance["look"],
+        "pet": appearance["pet"],
+    })
+}
+
+/// The message that shows a user to everyone.
+fn news(username: &str, appearance: &Value) -> Value {
+    let mut news = person(username, appearance);
+    news["type"] = json!("person");
+    news
+}
+
+fn with_pet(pet: Option<&str>) -> Value {
+    let mut appearance = appearance();
+    appearance["pet"] = json!(pet);
+    appearance
+}
+
+/// The pets of the only user, with whether they are out.
+async fn pets(db: &mut Db) -> Vec<(PetKind, Option<String>, bool)> {
+    let mut pets = Pet::all().exec(db).await.unwrap();
+    pets.sort_by_key(|pet| pet.id);
+    let pets = pets.into_iter();
+    pets.map(|pet| (pet.kind, pet.name, pet.is_out)).collect()
+}
+
+#[tokio::test]
+async fn a_new_account_chooses_before_it_enters() {
+    let service = Service::start("first_visit", "").await;
+    let other = service.new_user("other").await;
+    let (mut on_other, _) = service.connect(&other).await;
+    assert_eq!(next(&mut on_other).await["type"], "welcome");
+
+    let device = cookie(&service.sign_up("Someone", PASSWORD).await);
+    // Leaving halfway changes nothing, so the steps come back.
+    for _ in 0..2 {
+        let (mut connection, _) = service.connect(&device).await;
+        let message = next_of_any_kind(&mut connection).await;
+        assert_eq!(message, json!({ "type": "first_visit" }));
+        assert_ends(&mut connection).await;
+    }
+
+    let chosen = with_pet(Some("duck"));
+    let response = service.change_appearance(&device, &chosen).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let (mut connection, _) = service.connect(&device).await;
+    let welcome = next_of_any_kind(&mut connection).await;
+    assert_eq!(welcome["type"], "welcome");
+    let people = welcome["people"].as_array().unwrap();
+    assert_eq!(people.len(), 2);
+    assert!(people.contains(&person("Someone", &chosen)), "{welcome}");
+    assert!(people.contains(&person("other", &appearance())));
+
+    // This is the first that anyone else hears of the new user.
+    let message = next_of_any_kind(&mut on_other).await;
+    assert_eq!(message, news("Someone", &chosen));
+    drop(connection);
+    let message = next_of_any_kind(&mut on_other).await;
+    assert_eq!(message, json!({ "type": "left", "username": "Someone" }));
+}
+
+#[tokio::test]
+async fn a_change_shows_to_everyone_at_once_and_stays() {
+    let service = Service::start("change", "").await;
+    let someone = service.new_user("Someone").await;
+    let other = service.new_user("other").await;
+    let (mut on_other, _) = service.connect(&other).await;
+    assert_eq!(next(&mut on_other).await["type"], "welcome");
+    let (mut connection, _) = service.connect(&someone).await;
+    assert_eq!(next(&mut connection).await["type"], "welcome");
+    let entered = next_of_any_kind(&mut on_other).await;
+    assert_eq!(entered, news("Someone", &appearance()));
+
+    let mut changed = with_pet(Some("fox"));
+    changed["look"]["hair"] = json!("curly");
+    changed["look"]["outfit_color"] = json!("red");
+    let response = service.change_appearance(&someone, &changed).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    for connection in [&mut on_other, &mut connection] {
+        let message = next_of_any_kind(connection).await;
+        assert_eq!(message, news("Someone", &changed));
+    }
+
+    let service = service.restart().await;
+    let (mut connection, _) = service.connect(&someone).await;
+    let welcome = next(&mut connection).await;
+    assert_eq!(welcome["people"], json!([person("Someone", &changed)]));
+}
+
+#[tokio::test]
+async fn an_appearance_that_is_incomplete_or_unknown_changes_nothing() {
+    let mut service = Service::start("incomplete", "").await;
+    let device = cookie(&service.sign_up("someone", PASSWORD).await);
+
+    let mut refused = vec![json!({}), json!({ "pet": "cat" }), with_pet(Some("dragon"))];
+    for (part, _) in PARTS {
+        let mut missing = appearance();
+        missing["look"].as_object_mut().unwrap().remove(part);
+        let mut unknown = appearance();
+        unknown["look"][part] = json!("golden");
+        let mut empty = appearance();
+        empty["look"][part] = json!("");
+        refused.extend([missing, unknown, empty]);
+    }
+    for appearance in refused {
+        let response = service.change_appearance(&device, &appearance).await;
+        let status = response.status();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{appearance}");
+    }
+
+    let users = User::all().exec(&mut service.db).await.unwrap();
+    assert!(users[0].look.is_none());
+    assert!(pets(&mut service.db).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_new_account_can_use_every_part_and_every_pet() {
+    let service = Service::start("every_part", "").await;
+    let device = service.new_user("someone").await;
+    let (mut connection, _) = service.connect(&device).await;
+    assert_eq!(next(&mut connection).await["type"], "welcome");
+
+    let mut choices: Vec<_> = PETS.map(|pet| with_pet(Some(pet))).into();
+    for (part, names) in PARTS {
+        for name in names {
+            let mut choice = appearance();
+            choice["look"][part] = json!(name);
+            choices.push(choice);
+        }
+    }
+    for choice in choices {
+        let response = service.change_appearance(&device, &choice).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT, "{choice}");
+        let message = next_of_any_kind(&mut connection).await;
+        assert_eq!(message, news("someone", &choice));
+    }
+}
+
+#[tokio::test]
+async fn a_user_has_one_pet_of_each_kind_and_one_out_at_a_time() {
+    let mut service = Service::start("pets", "").await;
+    let device = service.new_user("someone").await;
+    assert!(pets(&mut service.db).await.is_empty());
+
+    service
+        .change_appearance(&device, &with_pet(Some("cat")))
+        .await;
+    let update = Pet::all().update().name(Some("Miso".to_owned()));
+    update.exec(&mut service.db).await.unwrap();
+    let cat = |is_out| (PetKind::Cat, Some("Miso".to_owned()), is_out);
+    let dog = |is_out| (PetKind::Dog, None, is_out);
+
+    // Pets at home are still there, with their names.
+    for (pet, expected) in [
+        (Some("cat"), vec![cat(true)]),
+        (Some("dog"), vec![cat(false), dog(true)]),
+        (None, vec![cat(false), dog(false)]),
+        (Some("cat"), vec![cat(true), dog(false)]),
+    ] {
+        let response = service.change_appearance(&device, &with_pet(pet)).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(pets(&mut service.db).await, expected, "{pet:?}");
+        let (mut connection, _) = service.connect(&device).await;
+        let welcome = next(&mut connection).await;
+        assert_eq!(welcome["people"][0]["pet"], json!(pet));
+    }
+}
+
+#[tokio::test]
+async fn only_a_device_that_is_signed_in_can_change_the_appearance() {
+    let mut service = Service::start("change_signed_out", "").await;
+    let device = service.new_user("someone").await;
+    service.sign_out(&device).await;
+    for cookie in [&device, "__Host-sign_in=", "other=cookie"] {
+        let changed = with_pet(Some("cat"));
+        let response = service.change_appearance(cookie, &changed).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let text = response.text().await.unwrap();
+        assert!(text.contains("not signed in"), "{text}");
+    }
+    assert!(pets(&mut service.db).await.is_empty());
+}

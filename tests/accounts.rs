@@ -9,7 +9,8 @@ use std::time::Duration;
 use futures_util::future::join_all;
 use jiff::{SignedDuration, Timestamp};
 use reqwest::{Response, StatusCode};
-use service::{PASSWORD, Service, assert_ends, cookie, next, recovery_code};
+use serde_json::json;
+use service::{PASSWORD, Service, appearance, assert_ends, cookie, next, recovery_code};
 use support::add_records;
 use toasty::Db;
 use tokio::time::{sleep, timeout};
@@ -124,6 +125,7 @@ async fn a_username_and_a_password_are_all_it_takes() {
         "Path=/; Max-Age=34560000; Secure; HttpOnly; SameSite=Strict"
     );
     let first = cookie(&response);
+    service.change_appearance(&first, &appearance()).await;
     assert_eq!(service.who_is(&first).await.unwrap(), "Two_Cats");
 
     // Capitals make no difference when signing in, either.
@@ -858,6 +860,28 @@ async fn a_deletion_also_ends_a_sign_in_that_was_just_faster() {
 
     assert_eq!(deletion.status(), StatusCode::NO_CONTENT);
     assert_eq!(service.who_is(&cookie(&sign_in)).await, None);
+    let admin = service.database.admin(&service.database.name).await;
+    assert_eq!(count_rows(&admin).await, [0; 6]);
+}
+
+/// Nothing would ever delete the pet of a user who is gone.
+#[tokio::test]
+async fn a_pet_that_is_chosen_during_a_deletion_leaves_nothing_behind() {
+    let service = Service::start("delete_pet", "").await;
+    let device = service.new_user("someone").await;
+    let mut with_pet = appearance();
+    with_pet["pet"] = json!("cat");
+
+    let lock = Lock::new(&service).await;
+    let choice = async {
+        lock.wait_for(1).await;
+        service.change_appearance(&device, &with_pet).await
+    };
+    let deletion = service.delete_account(&device, PASSWORD);
+    let (deletion, choice, ()) = tokio::join!(deletion, choice, lock.release_at(2));
+
+    assert_eq!(deletion.status(), StatusCode::NO_CONTENT);
+    assert_refused(choice, StatusCode::UNAUTHORIZED, "not signed in").await;
     let admin = service.database.admin(&service.database.name).await;
     assert_eq!(count_rows(&admin).await, [0; 6]);
 }

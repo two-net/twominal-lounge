@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Response, StatusCode};
-use service::{LiveConnection, PASSWORD, Service, assert_ends, cookie, next};
+use service::{LiveConnection, PASSWORD, Service, assert_ends, cookie, is_news, next};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -87,7 +87,7 @@ async fn the_live_connection_starts_with_the_settings_for_apps_and_no_secret() {
     // user may know it.
     assert_eq!(
         welcome.to_text().unwrap(),
-        r#"{"type":"welcome","username":"Someone","settings":{"voice":{"full_volume_tiles":4.0,"range_tiles":7.5},"share":{"fade_seconds":2.0}}}"#
+        r#"{"type":"welcome","username":"Someone","settings":{"voice":{"full_volume_tiles":4.0,"range_tiles":7.5},"share":{"fade_seconds":2.0}},"people":[{"username":"Someone","look":{"skin":"tan","hair":"bob","hair_color":"pink","outfit":"hoodie","outfit_color":"blue"},"pet":null}]}"#
     );
 }
 
@@ -131,7 +131,8 @@ async fn the_service_waits_for_the_answer_before_it_hangs_up() {
         .unwrap();
 }
 
-/// Checks that the service still answers, and that it had nothing to say before.
+/// Checks that the service still answers, and that it had nothing to say before,
+/// apart from news about people.
 async fn assert_undisturbed(connection: &mut LiveConnection) {
     let ping = Message::Ping("still here".into());
     connection.send(ping).await.unwrap();
@@ -139,6 +140,7 @@ async fn assert_undisturbed(connection: &mut LiveConnection) {
         match connection.next().await.unwrap().unwrap() {
             Message::Pong(_) => return,
             Message::Ping(_) => {}
+            Message::Text(text) if is_news(&serde_json::from_str(&text).unwrap()) => {}
             other => panic!("unexpected message: {other}"),
         }
     }

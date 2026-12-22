@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
-use toasty::{Db, Transaction};
+use toasty::{Db, Json, Transaction};
 use tokio::sync::{Semaphore, broadcast};
 use tokio::task::spawn_blocking;
 use tokio_postgres::error::SqlState;
@@ -19,7 +19,7 @@ use crate::cleanup::days_before;
 use crate::config::{Config, is_username};
 use crate::database::has_code;
 use crate::limit::Limit;
-use crate::models::{Message, SignIn, User};
+use crate::models::{Appearance, Message, Pet, SignIn, User};
 
 /// Characters, not bytes (ACC-3).
 const MIN_PASSWORD_CHARS: usize = 12;
@@ -428,6 +428,72 @@ impl Accounts {
 
         self.announce_sign_outs(ended);
         Ok(())
+    }
+
+    /// How a user appears to others. Empty until they have been through the steps
+    /// before the first visit (ACC-5).
+    pub async fn appearance(&self, user: &User) -> toasty::Result<Option<Appearance>> {
+        let Some(Json(look)) = user.look else {
+            return Ok(None);
+        };
+        let pet = Pet::filter_by_owner_id(user.id)
+            .filter(Pet::fields().is_out().eq(true))
+            .first()
+            .exec(&mut self.db.clone())
+            .await?;
+        let pet = pet.map(|pet| pet.kind);
+        Ok(Some(Appearance { look, pet }))
+    }
+
+    /// Changes how the user of a device appears to others, and returns who that
+    /// is. The first time, this lets them into the lounge.
+    pub async fn set_appearance(
+        &self,
+        token: &Token,
+        appearance: Appearance,
+    ) -> Result<u64, Refusal> {
+        let Some(User { id, .. }) = self.resume(token).await? else {
+            return Err(Refusal::SignedOut);
+        };
+        let Appearance { look, pet } = appearance;
+
+        let mut db = self.db.clone();
+        let mut transaction = db.transaction().await?;
+        // The account can have been deleted in the meantime.
+        if lock(&mut transaction, id).await?.is_none() {
+            return Err(Refusal::SignedOut);
+        }
+        User::filter_by_id(id)
+            .update()
+            .look(Some(Json(look)))
+            .exec(&mut transaction)
+            .await?;
+        // A pet that goes home keeps its name for the next time.
+        Pet::filter_by_owner_id(id)
+            .update()
+            .is_out(false)
+            .exec(&mut transaction)
+            .await?;
+        if let Some(kind) = pet {
+            let same_kind = || Pet::filter_by_owner_id_and_kind(id, kind);
+            match same_kind().first().exec(&mut transaction).await? {
+                Some(_) => {
+                    let update = same_kind().update().is_out(true);
+                    update.exec(&mut transaction).await?;
+                }
+                None => {
+                    toasty::create!(Pet {
+                        owner_id: id,
+                        kind: kind,
+                        is_out: true,
+                    })
+                    .exec(&mut transaction)
+                    .await?;
+                }
+            }
+        }
+        transaction.commit().await?;
+        Ok(id)
     }
 
     /// Tells whose device this is, if it is still signed in, and notes that it

@@ -9,3 +9,8 @@ snapshot_name = "0000_snapshot.toml"
 id = 3433485950957097595
 name = "0001_optional_recovery_code.sql"
 snapshot_name = "0001_snapshot.toml"
+
+[[migrations]]
+id = 7861392232351988641
+name = "0002_avatar_look.sql"
+snapshot_name = "0002_snapshot.toml"

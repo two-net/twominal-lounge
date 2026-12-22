@@ -110,17 +110,27 @@ impl Service {
         self.post("/sign-in", &headers, body.to_string()).await
     }
 
-    /// Creates an account, and returns the cookie of the device.
+    /// Creates an account that can enter the lounge, and returns the cookie of the
+    /// device.
     pub async fn new_user(&self, username: &str) -> String {
-        cookie(&self.sign_up(username, PASSWORD).await)
+        self.new_user_with_code(username).await.0
     }
 
-    /// Creates an account, and returns the cookie of the device and the
-    /// recovery code.
+    /// Creates an account that can enter the lounge, and returns the cookie of the
+    /// device and the recovery code.
     pub async fn new_user_with_code(&self, username: &str) -> (String, String) {
         let response = self.sign_up(username, PASSWORD).await;
         let cookie = cookie(&response);
+        let chosen = self.change_appearance(&cookie, &appearance()).await;
+        assert_eq!(chosen.status(), StatusCode::NO_CONTENT);
         (cookie, recovery_code(response).await.unwrap())
+    }
+
+    /// Changes how the user of a device appears to others.
+    pub async fn change_appearance(&self, cookie: &str, appearance: &Value) -> Response {
+        let headers = [("content-type", "application/json"), ("cookie", cookie)];
+        self.post("/appearance", &headers, appearance.to_string())
+            .await
     }
 
     /// Sets a new password with a recovery code.
@@ -172,6 +182,20 @@ impl Service {
     }
 }
 
+/// How new users appear in tests, as the app sends it.
+pub fn appearance() -> Value {
+    json!({
+        "look": {
+            "skin": "tan",
+            "hair": "bob",
+            "hair_color": "pink",
+            "outfit": "hoodie",
+            "outfit_color": "blue",
+        },
+        "pet": null,
+    })
+}
+
 /// The cookie that a device gets when it is signed in, as it sends it back.
 pub fn cookie(response: &Response) -> String {
     assert!(response.status().is_success(), "{}", response.status());
@@ -192,8 +216,23 @@ pub async fn recovery_code(response: Response) -> Option<String> {
     Some(body["recovery_code"].as_str().unwrap().to_owned())
 }
 
-/// The next message from the service.
+/// The next message from the service, apart from news about people.
 pub async fn next(connection: &mut LiveConnection) -> Value {
+    loop {
+        let message = next_of_any_kind(connection).await;
+        if !is_news(&message) {
+            return message;
+        }
+    }
+}
+
+/// Whether a message is only about someone who enters, changes or leaves.
+pub fn is_news(message: &Value) -> bool {
+    message["type"] == "person" || message["type"] == "left"
+}
+
+/// The next message from the service.
+pub async fn next_of_any_kind(connection: &mut LiveConnection) -> Value {
     let read = async {
         loop {
             if let Message::Text(text) = connection.next().await.unwrap().unwrap() {

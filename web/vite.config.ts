@@ -12,6 +12,7 @@ export default defineConfig({
       '/sign-': 'http://localhost:8080',
       '/recover': 'http://localhost:8080',
       '/delete-account': 'http://localhost:8080',
+      '/appearance': 'http://localhost:8080',
     },
   },
 })

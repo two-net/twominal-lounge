@@ -10,7 +10,7 @@ use postgresql_embedded::{PostgreSQL, SettingsBuilder, V18};
 use toasty::Db;
 use tokio::sync::Mutex;
 use tokio_postgres::{Client, NoTls};
-use twominal_lounge::models::{Block, Message, Pet, Recipient, Report};
+use twominal_lounge::models::{Block, Message, Pet, PetKind, Recipient, Report};
 
 /// Has every symbol that means something in a URL.
 pub const PASSWORD: &str = r#"hunter2 é%41:/?#[]@!$&()*+,;="\"#;
@@ -110,7 +110,7 @@ impl TestDatabase {
 pub async fn add_records(db: &mut Db, user: u64, other: u64) {
     toasty::create!(Pet {
         owner_id: user,
-        kind: "cat",
+        kind: PetKind::Cat,
         is_out: true,
     })
     .exec(db)
