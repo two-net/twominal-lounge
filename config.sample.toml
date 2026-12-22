@@ -1,0 +1,119 @@
+# Twominal Lounge: sample config file
+#
+# The service reads all its settings from config.toml, in the same
+# folder as the program. To create that file from this sample:
+#
+#   install -m 600 config.sample.toml config.toml
+#
+# Then fill in database.user and database.password.
+#
+# - The real file holds the database password as plain text. Keep it out of
+#   version control, and let only the account that runs the service read it. On
+#   Linux and macOS the service does not start if other accounts have access. On
+#   Windows, set this yourself in the file's security settings.
+# - A line that starts with # is off, and the setting has the value shown there.
+#   To change a setting, remove the # and edit the value.
+# - The file is read once, at start. Restart the service to apply a change.
+
+# --- Database ---
+
+# Database account (required). It needs the right to create databases the first
+# time the service starts.
+database.user = ""
+
+# Database password (required). If it contains \ or ", use single quotes: 'pass'
+database.password = ""
+
+# PostgreSQL server
+#database.host = "localhost"
+
+# PostgreSQL port
+#database.port = 5432
+
+# Database, created at first start if missing
+#database.name = "twominal_lounge"
+
+# --- Server ---
+
+# Network address the service listens on
+#server.address = "0.0.0.0"
+
+# Port the service listens on
+#server.port = 8080
+
+# --- People ---
+
+# Usernames that have the admin role, such as ["first_admin", "second_admin"].
+# Sign up first, then add the name here.
+#admins = []
+
+# Most people in the lounge at once
+#lounge.capacity = 200
+
+# Days a device stays signed in without use
+#session.days = 30
+
+# Minutes without activity before a user is Away
+#presence.away_minutes = 10
+
+# --- Chat, voice and shares ---
+
+# Days that lounge and direct messages are kept
+#chat.retention_days = 30
+
+# Distance up to which voices are at full volume. Must be below voice.range_tiles
+#voice.full_volume_tiles = 3
+
+# Distance at which voices reach silence and connections end
+#voice.range_tiles = 6
+
+# Most people in a meeting room; elsewhere, a user plus everyone they are
+# connected to
+#voice.max_people = 10
+
+# Seconds before a finished line fades
+#share.fade_seconds = 5
+
+# --- Fighting ---
+
+# Health taken by one hit from a level 1 user
+#combat.damage = 10
+
+# How far an attack reaches, in tiles
+#combat.reach_tiles = 1.5
+
+# Shortest time between two attacks, in milliseconds
+#combat.cooldown_ms = 500
+
+# Health of a level 1 user
+#pvp.health = 100
+
+# Seconds without being hit before health refills
+#pvp.heal_seconds = 10
+
+# Seconds spent knocked out
+#pvp.knockout_seconds = 3
+
+# Seconds of protection after arriving or getting up
+#pvp.protect_seconds = 5
+
+# --- Training room ---
+
+# Health of a dummy
+#training.dummy_health = 50
+
+# Seconds before a beaten dummy comes back
+#training.respawn_seconds = 3
+
+# EXP for beating a dummy
+#training.exp_per_dummy = 10
+
+# EXP step in the level formula: level n to n + 1 takes n times this
+#training.level_step = 100
+
+# Highest level
+#training.max_level = 50
+
+# Extra health and damage for each level above 1, as a percentage of the level 1
+# values
+#training.strength_percent = 2
