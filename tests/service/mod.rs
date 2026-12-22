@@ -1,0 +1,175 @@
+//! Runs the service inside a test, and talks to it as a browser does.
+
+#![allow(dead_code, reason = "not every test needs everything here")]
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use reqwest::{Client, Response, StatusCode};
+use serde_json::{Value, json};
+use toasty::Db;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{Message, handshake};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use twominal_lounge::config::Config;
+use twominal_lounge::{database, web};
+
+use crate::support::TestDatabase;
+
+pub const PASSWORD: &str = "correct horse battery staple";
+
+pub type LiveConnection = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+pub struct Service {
+    pub address: SocketAddr,
+    pub database: TestDatabase,
+    /// A way to the database that does not go through the service.
+    pub db: Db,
+    /// Tells the service whether it is up.
+    pub report: watch::Sender<bool>,
+    settings: String,
+    task: JoinHandle<()>,
+}
+
+impl Service {
+    /// Starts the service on a free port, with a database of its own and with
+    /// `settings` in its config file.
+    pub async fn start(test: &str, settings: &str) -> Self {
+        Self::on(TestDatabase::new(test).await, settings.to_owned()).await
+    }
+
+    async fn on(database: TestDatabase, settings: String) -> Self {
+        let config = Config::parse(&format!("{}{settings}", database.config())).unwrap();
+        let db = database::open(&config.database).await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (report, is_up) = watch::channel(true);
+        let task = tokio::spawn({
+            let db = db.clone();
+            async move { web::serve(listener, &config, db, is_up).await.unwrap() }
+        });
+        Self {
+            address,
+            database,
+            db,
+            report,
+            settings,
+            task,
+        }
+    }
+
+    /// Stops the service and starts it again with the same database.
+    pub async fn restart(self) -> Self {
+        self.task.abort();
+        Self::on(self.database, self.settings).await
+    }
+
+    pub async fn get(&self, path: &str) -> Response {
+        let address = self.address;
+        reqwest::get(format!("http://{address}{path}"))
+            .await
+            .unwrap()
+    }
+
+    pub async fn post(&self, path: &str, headers: &[(&str, &str)], body: String) -> Response {
+        let mut request = Client::new().post(format!("http://{}{path}", self.address));
+        for &(name, value) in headers {
+            request = request.header(name, value);
+        }
+        request.body(body).send().await.unwrap()
+    }
+
+    pub async fn sign_up(&self, username: &str, password: &str) -> Response {
+        self.sign_up_from("198.51.100.1", username, password).await
+    }
+
+    /// Signs up from a network address, as the https proxy reports it.
+    pub async fn sign_up_from(&self, network: &str, username: &str, password: &str) -> Response {
+        let headers = [
+            ("content-type", "application/json"),
+            ("x-forwarded-for", network),
+        ];
+        let body = json!({ "username": username, "password": password });
+        self.post("/sign-up", &headers, body.to_string()).await
+    }
+
+    pub async fn sign_in(&self, username: &str, password: &str) -> Response {
+        let headers = [
+            ("content-type", "application/json"),
+            (
+                "user-agent",
+                "Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0",
+            ),
+        ];
+        let body = json!({ "username": username, "password": password });
+        self.post("/sign-in", &headers, body.to_string()).await
+    }
+
+    /// Creates an account, and returns the cookie of the device.
+    pub async fn new_user(&self, username: &str) -> String {
+        cookie(&self.sign_up(username, PASSWORD).await)
+    }
+
+    pub async fn sign_out(&self, cookie: &str) -> Response {
+        let headers = [("cookie", cookie)];
+        self.post("/sign-out", &headers, String::new()).await
+    }
+
+    /// Opens a live connection, and returns the answer to the request too.
+    pub async fn connect(&self, cookie: &str) -> (LiveConnection, handshake::client::Response) {
+        let url = format!("ws://{}/live", self.address);
+        let mut request = url.into_client_request().unwrap();
+        let headers = request.headers_mut();
+        headers.insert("cookie", cookie.parse().unwrap());
+        connect_async(request).await.unwrap()
+    }
+
+    /// The name that a device is signed in with, if it is.
+    pub async fn who_is(&self, cookie: &str) -> Option<String> {
+        let (mut connection, _) = self.connect(cookie).await;
+        let message = next(&mut connection).await;
+        match message["type"].as_str().unwrap() {
+            "welcome" => Some(message["username"].as_str().unwrap().to_owned()),
+            "signed_out" => {
+                assert_ends(&mut connection).await;
+                None
+            }
+            other => panic!("unexpected message: {other}"),
+        }
+    }
+}
+
+/// The cookie that a device gets when it signs up or signs in, as it sends it
+/// back.
+pub fn cookie(response: &Response) -> String {
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let cookie = response.headers()["set-cookie"].to_str().unwrap();
+    cookie.split_once(';').unwrap().0.to_owned()
+}
+
+/// The next message from the service.
+pub async fn next(connection: &mut LiveConnection) -> Value {
+    let read = async {
+        loop {
+            if let Message::Text(text) = connection.next().await.unwrap().unwrap() {
+                return serde_json::from_str(&text).unwrap();
+            }
+        }
+    };
+    timeout(Duration::from_secs(5), read).await.unwrap()
+}
+
+/// Checks that the service ends the connection without another message.
+pub async fn assert_ends(connection: &mut LiveConnection) {
+    let ends = async {
+        while let Some(Ok(message)) = connection.next().await {
+            assert!(!message.is_text(), "{message}");
+        }
+    };
+    timeout(Duration::from_secs(5), ends).await.unwrap();
+}

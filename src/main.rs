@@ -27,7 +27,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     // The database has just answered.
     let (report, is_up) = watch::channel(true);
     tokio::select! {
-        result = web::serve(listener, &config, is_up) => Ok(result?),
+        result = web::serve(listener, &config, db.clone(), is_up) => Ok(result?),
         never = cleanup::run(db.clone(), &config) => never,
         never = health::run(db, report) => never,
     }

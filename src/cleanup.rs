@@ -41,15 +41,20 @@ pub async fn remove_expired(
     sign_in_days: u32,
     now: Timestamp,
 ) -> toasty::Result<()> {
-    let days_ago = |days: u32| now - SignedDuration::from_hours(24 * i64::from(days));
-
-    Message::filter(Message::fields().sent_at().lt(days_ago(message_days)))
+    let oldest_message = days_before(now, message_days);
+    Message::filter(Message::fields().sent_at().lt(oldest_message))
         .delete()
         .exec(db)
         .await?;
-    SignIn::filter(SignIn::fields().last_used_at().lt(days_ago(sign_in_days)))
+    let oldest_sign_in = days_before(now, sign_in_days);
+    SignIn::filter(SignIn::fields().last_used_at().lt(oldest_sign_in))
         .delete()
         .exec(db)
         .await?;
     Ok(())
+}
+
+/// The time that was `days` times 24 hours before `now`.
+pub fn days_before(now: Timestamp, days: u32) -> Timestamp {
+    now - SignedDuration::from_hours(24 * i64::from(days))
 }

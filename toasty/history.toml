@@ -4,3 +4,8 @@ version = 1
 id = 3871113576287045718
 name = "0000_create_tables.sql"
 snapshot_name = "0000_snapshot.toml"
+
+[[migrations]]
+id = 3433485950957097595
+name = "0001_optional_recovery_code.sql"
+snapshot_name = "0001_snapshot.toml"

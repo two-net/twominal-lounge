@@ -38,6 +38,14 @@ These steps are for one Linux server with systemd, Docker and the Docker Compose
 
 5. Point the https proxy on this server to `127.0.0.1:8080`, and let it pass WebSockets through. Nothing else can reach that address.
 
+   The proxy also has to add the visitor's network address to the end of the `X-Forwarded-For` header. Caddy does this by itself. nginx needs this line next to `proxy_pass`:
+
+   ```nginx
+   proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+   ```
+
+   Each network address can create 20 accounts an hour. Without the header, all visitors together can only create 20. The same happens to visitors who share an address, for example behind a second proxy or a CDN in front of this one.
+
 ## Update
 
 Make a backup first, so that there is a way back:

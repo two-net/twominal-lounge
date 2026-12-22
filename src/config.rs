@@ -465,7 +465,7 @@ fn checked_text(name: &str, value: Value, max_bytes: usize) -> Result<String, Co
 }
 
 /// The username rule for accounts (ACC-2).
-fn is_username(text: &str) -> bool {
+pub fn is_username(text: &str) -> bool {
     (3..=20).contains(&text.len())
         && text
             .bytes()

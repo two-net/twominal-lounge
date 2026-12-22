@@ -2,13 +2,14 @@ import { svelte } from '@sveltejs/vite-plugin-svelte'
 import { defineConfig } from 'vite'
 
 // `cargo build` builds the web app into the program, see build.rs. While working
-// on the interface, `pnpm dev` shows changes at once. It takes the live
-// connection from a service running on this computer.
+// on the interface, `pnpm dev` shows changes at once. It takes everything
+// else from a service running on this computer.
 export default defineConfig({
   plugins: [svelte()],
   server: {
     proxy: {
       '/live': { target: 'http://localhost:8080', ws: true },
+      '/sign-': 'http://localhost:8080',
     },
   },
 })

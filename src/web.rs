@@ -1,5 +1,5 @@
-//! The network port, and what the service answers on it: the web app, the live
-//! connection and whether it is up.
+//! The network port, and what the service answers on it: the web app, signing in,
+//! the live connection and whether it is up.
 //!
 //! The service speaks plain http. The hosting in front of it provides the https
 //! address, which encrypts the web app and the live connection alike (SEC-1).
@@ -8,21 +8,29 @@ use std::error::Error;
 use std::fmt::{self, Display};
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use rust_embed::Embed;
+use toasty::Db;
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::watch;
 
+use crate::accounts::Accounts;
 use crate::config::{self, Config};
-use crate::{health, live};
+use crate::live::{self, Live};
+use crate::{health, sign_in};
 
 /// Connections that can wait until the service accepts them.
 const BACKLOG: u32 = 1024;
+
+/// Enough for any password that a person or a password manager comes up with.
+const MAX_BODY_BYTES: usize = 64 * 1024;
 
 /// The files of the web app, which `build.rs` puts together.
 #[derive(Embed)]
@@ -95,16 +103,24 @@ impl Error for PortError {}
 pub async fn serve(
     listener: TcpListener,
     config: &Config,
+    db: Db,
     is_up: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    axum::serve(listener, router(config, is_up)).await
+    let service = router(config, db, is_up).into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, service).await
 }
 
-fn router(config: &Config, is_up: watch::Receiver<bool>) -> Router {
+fn router(config: &Config, db: Db, is_up: watch::Receiver<bool>) -> Router {
+    let accounts = Arc::new(Accounts::new(db, config));
+    let live = Live::new(accounts.clone(), config);
     Router::new()
         .route("/health", get(health::answer).with_state(is_up))
-        .route("/live", get(live::connect))
-        .with_state(live::welcome(config))
+        .route("/live", get(live::connect).with_state(live))
+        .route("/sign-up", post(sign_in::sign_up))
+        .route("/sign-in", post(sign_in::sign_in))
+        .route("/sign-out", post(sign_in::sign_out))
+        .with_state(accounts)
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .fallback(get(file))
 }
 

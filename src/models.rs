@@ -31,7 +31,8 @@ pub struct User {
     #[unique]
     pub username_lower: String,
     pub password_hash: String,
-    pub recovery_code_hash: String,
+    /// Empty for accounts from before there were recovery codes.
+    pub recovery_code_hash: Option<String>,
     #[column(type = jsonb)]
     #[default(Json(Avatar::default()))]
     pub avatar: Json<Avatar>,

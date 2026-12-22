@@ -56,7 +56,6 @@ async fn new_user(db: &mut Db, username: &str) -> toasty::Result<User> {
         username: username,
         username_lower: username.to_lowercase(),
         password_hash: "hash",
-        recovery_code_hash: "hash",
     })
     .exec(db)
     .await

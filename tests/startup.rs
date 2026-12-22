@@ -224,7 +224,6 @@ async fn a_backup_can_be_restored_to_a_clean_server() {
             username: name,
             username_lower: name,
             password_hash: "hash",
-            recovery_code_hash: "hash",
         });
         let user = user.exec(&mut db).await.unwrap();
         let message = toasty::create!(Message {

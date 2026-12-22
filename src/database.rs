@@ -69,7 +69,7 @@ pub async fn prepare(
     };
 
     let mut connection = match connect(config).await {
-        Err(error) if is_missing_database(&error) => {
+        Err(error) if has_code(&error, &SqlState::INVALID_CATALOG_NAME) => {
             create(config).await?;
             connect(config).await
         }
@@ -119,10 +119,11 @@ async fn connect(config: &config::Database) -> toasty::Result<Box<dyn Connection
         })
 }
 
-fn is_missing_database(error: &toasty::Error) -> bool {
+/// Whether PostgreSQL gave this code as the cause of an error.
+pub fn has_code(error: &toasty::Error, code: &SqlState) -> bool {
     std::iter::successors(error.source(), |&error| error.source())
         .filter_map(|error| error.downcast_ref::<tokio_postgres::Error>())
-        .any(|error| error.code() == Some(&SqlState::INVALID_CATALOG_NAME))
+        .any(|error| error.code() == Some(code))
 }
 
 async fn create(config: &config::Database) -> Result<(), DatabaseError> {

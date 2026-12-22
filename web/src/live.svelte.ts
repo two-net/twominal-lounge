@@ -4,15 +4,21 @@ export interface AppSettings {
   share: { fade_seconds: number }
 }
 
-type ServiceMessage = { type: 'welcome'; settings: AppSettings }
+type ServiceMessage =
+  | { type: 'welcome'; username: string; settings: AppSettings }
+  | { type: 'signed_out' }
 
-type Status = 'connecting' | 'connected' | 'disconnected' | 'insecure'
+type Status = 'connecting' | 'connected' | 'disconnected' | 'insecure' | 'signed_out'
 
 /** The live connection to the service. */
 class Live {
   status = $state<Status>('connecting')
   /** Set from the first time the app is connected. */
+  username = $state('')
+  /** Set from the first time the app is connected. */
   settings = $state.raw<AppSettings>()
+  /** The connection in use. Older ones have nothing to say any more. */
+  #socket: WebSocket | undefined
 
   connect() {
     // Browsers call https pages secure, and pages from this computer. On any
@@ -26,20 +32,27 @@ class Live {
     // The address has no scheme on purpose: from an https page, the browser
     // then always makes an encrypted connection.
     const socket = new WebSocket('/live')
+    this.#socket = socket
     socket.addEventListener('message', (event: MessageEvent<string>) => {
       this.#receive(JSON.parse(event.data) as ServiceMessage)
     })
     // This also follows every failed attempt to connect.
     socket.addEventListener('close', () => {
-      this.status = 'disconnected'
+      if (this.#socket === socket) this.status = 'disconnected'
     })
   }
 
   #receive(message: ServiceMessage) {
     switch (message.type) {
       case 'welcome':
+        this.username = message.username
         this.settings = message.settings
         this.status = 'connected'
+        break
+      case 'signed_out':
+        // The service hangs up now, which is not a problem to report.
+        this.#socket = undefined
+        this.status = 'signed_out'
         break
     }
   }
