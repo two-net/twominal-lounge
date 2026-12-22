@@ -12,7 +12,19 @@
   $effect(() => {
     if (live.status === 'connected' || live.status === 'in_line') isDeleted = false
   })
+
+  /** Browsers also report a pointer that stays where it is while the page changes. */
+  function movePointer(event: PointerEvent) {
+    if (event.movementX || event.movementY) live.noteActivity()
+  }
 </script>
+
+<!-- Everything the user does in the app counts, also in line and in dialogs (STA-1). -->
+<svelte:window
+  onkeydowncapture={() => live.noteActivity()}
+  onpointerdowncapture={() => live.noteActivity()}
+  onpointermovecapture={movePointer}
+/>
 
 {#if live.status === 'connected'}
   <Lounge ondeleted={() => (isDeleted = true)} />

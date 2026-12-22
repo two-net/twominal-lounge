@@ -496,6 +496,30 @@ impl Accounts {
         Ok(id)
     }
 
+    /// Turns Do not disturb on or off for the user of a device, and returns who that is.
+    pub async fn set_do_not_disturb(&self, token: &Token, is_on: bool) -> Result<u64, Refusal> {
+        let Some(User { id, .. }) = self.resume(token).await? else {
+            return Err(Refusal::SignedOut);
+        };
+
+        let mut db = self.db.clone();
+        let mut transaction = db.transaction().await?;
+        // The account can have been deleted in the meantime. The other settings can have
+        // changed too, so take them from here.
+        let Some(User { settings, .. }) = lock(&mut transaction, id).await? else {
+            return Err(Refusal::SignedOut);
+        };
+        let Json(mut settings) = settings;
+        settings.do_not_disturb = is_on;
+        User::filter_by_id(id)
+            .update()
+            .settings(Json(settings))
+            .exec(&mut transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(id)
+    }
+
     /// Tells whose device this is, if it is still signed in, and notes that it
     /// was used now (ACC-6).
     pub async fn resume(&self, token: &Token) -> toasty::Result<Option<User>> {

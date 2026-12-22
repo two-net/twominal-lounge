@@ -7,7 +7,10 @@
   import { character, doorways, height, isFree, map, width, type Facing } from './map'
   import MeetingRoom from './MeetingRoom.svelte'
   import PeopleList from './PeopleList.svelte'
+  import { post } from './post'
   import { Sprites, type Stride } from './sprites'
+  import { statuses } from './status'
+  import StatusIcon from './StatusIcon.svelte'
   import type { Me, Other } from './walking'
 
   /** The map with everyone on it, and what the user can do there. */
@@ -42,7 +45,11 @@
   /** One step with each leg, and a moment with both feet on the ground in between. */
   const gait: Stride[] = [1, 0, -1, 0]
 
-  let couldNotSignOut = $state(false)
+  /** Why something did not work. */
+  let problem = $state('')
+  /** This wins over every other status, so it always shows (STA-1). */
+  let doNotDisturb = $derived(live.me?.status === 'do_not_disturb')
+  let isChangingStatus = false
   /** What the user is doing in a dialog. */
   let doing = $state<'change_avatar' | 'change_pet' | 'delete_account'>()
   let isListOpen = $state(false)
@@ -57,13 +64,24 @@
 
   /** The live connection notices when it worked. */
   async function signOut() {
-    couldNotSignOut = false
+    problem = ''
+    const failed = 'You are still signed in, because the lounge did not answer. Try again.'
     try {
       const response = await fetch('/sign-out', { method: 'POST' })
-      couldNotSignOut = !response.ok
+      if (!response.ok) problem = failed
     } catch {
-      couldNotSignOut = true
+      problem = failed
     }
+  }
+
+  /** The service then shows the change to everyone, and to this app too. */
+  async function toggleDoNotDisturb() {
+    if (isChangingStatus) return
+    isChangingStatus = true
+    problem = ''
+    const result = await post('/do-not-disturb', { is_on: !doNotDisturb })
+    problem = result.problem
+    isChangingStatus = false
   }
 
   /** The keys only work while the map has the focus (SET-3). */
@@ -310,7 +328,12 @@
   </div>
 
   <div class="panel">
-    <p role="status">Signed in as {live.username}</p>
+    <p class="user" role="status">
+      Signed in as {live.username}
+      {#if live.me}
+        <span><StatusIcon status={live.me.status} /> {statuses[live.me.status].label}</span>
+      {/if}
+    </p>
     <p>
       Walk with the arrow keys or W, A, S and D, or click a spot on the map. Press E beside a chair
       or sofa to sit, and at a locked door to knock.
@@ -329,16 +352,15 @@
       >
         People ({live.people.length})
       </button>
+      <button class="toggle" aria-pressed={doNotDisturb} onclick={toggleDoNotDisturb}>
+        Do not disturb
+      </button>
       <button onclick={() => (doing = 'change_avatar')}>Change avatar</button>
       <button onclick={() => (doing = 'change_pet')}>Change pet</button>
       <button onclick={signOut}>Sign out</button>
       <button onclick={() => (doing = 'delete_account')}>Delete account</button>
     </div>
-    <p role="alert">
-      {couldNotSignOut
-        ? 'You are still signed in, because the lounge did not answer. Try again.'
-        : ''}
-    </p>
+    <p role="alert">{problem}</p>
   </div>
 
   {#if doing === 'delete_account'}
@@ -403,6 +425,30 @@
 
   p {
     margin: 0;
+  }
+
+  .user,
+  .user span {
+    display: flex;
+    align-items: center;
+    gap: 0.375rem;
+  }
+
+  .user {
+    gap: 0.75rem;
+  }
+
+  /* The check mark shows that it is on without any color. It is inside the padding, so that
+     the buttons beside it do not move. */
+  .toggle {
+    position: relative;
+    padding-inline: 1.75rem;
+  }
+
+  .toggle[aria-pressed='true']::before {
+    content: '✓' / '';
+    position: absolute;
+    inset-inline-start: 0.625rem;
   }
 
   [role='status'],

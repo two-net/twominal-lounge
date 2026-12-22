@@ -1,4 +1,5 @@
 import { SvelteMap } from 'svelte/reactivity'
+import { Activity } from './activity'
 import type { Appearance } from './appearance'
 import type { Emote } from './emotes'
 import { areaName, doorwayAt, meetingRoom } from './map'
@@ -105,6 +106,7 @@ class Live {
   others = new Map<string, Other>()
   /** How many times the service has put this user back. */
   #putBacks = 0
+  #activity = new Activity(() => this.#send({ type: 'active' }))
   /** The connection in use. Older ones have nothing to say any more. */
   #socket: WebSocket | undefined
 
@@ -125,6 +127,7 @@ class Live {
     this.doors.clear()
     this.room = this.doorway = undefined
     this.#putBacks = 0
+    this.#activity.startOver()
     // The address has no scheme on purpose: from an https page, the browser
     // then always makes an encrypted connection.
     const socket = new WebSocket('/live')
@@ -228,6 +231,11 @@ class Live {
     this.#send({ type: 'let_in', username })
   }
 
+  /** Keeps the user from being away. Call this whenever they do something (STA-1). */
+  noteActivity() {
+    this.#activity.note()
+  }
+
   #canEnter(room: string): boolean {
     const door = this.doors.get(room)
     const isLetIn = door?.knocks.some((knock) => knock.is_let_in && knock.username === this.username)
@@ -278,7 +286,7 @@ class Live {
   }
 
   #send(message: {
-    type: 'move' | 'emote' | 'lock' | 'knock' | 'let_in'
+    type: 'move' | 'emote' | 'lock' | 'knock' | 'let_in' | 'active'
     [key: string]: unknown
   }) {
     // While the connection is closing, there is nobody to tell.

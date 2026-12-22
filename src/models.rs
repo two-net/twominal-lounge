@@ -165,6 +165,8 @@ pub struct Settings {
     /// Percent.
     pub effects_volume: u8,
     pub reduced_motion: ReducedMotion,
+    /// Stays on until the user turns it off (STA-1).
+    pub do_not_disturb: bool,
 }
 
 impl Default for Settings {
@@ -176,6 +178,7 @@ impl Default for Settings {
             voice_volume: 100,
             effects_volume: 50,
             reduced_motion: ReducedMotion::System,
+            do_not_disturb: false,
         }
     }
 }

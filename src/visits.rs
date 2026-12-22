@@ -76,21 +76,39 @@ pub enum Emote {
     Cry,
 }
 
-/// Tells others whether someone is free (STA-1).
+/// Tells others whether someone is free (STA-1). The web app has the same ones in
+/// `web/src/status.ts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
-    Available,
+    DoNotDisturb,
     InMeeting,
+    Away,
+    Available,
 }
 
 impl Status {
-    fn in_area(area: AreaKind) -> Self {
-        match area {
-            AreaKind::MeetingRoom => Self::InMeeting,
-            AreaKind::LoungeFloor | AreaKind::TrainingRoom => Self::Available,
+    /// If more than one applies, the first one wins.
+    fn new(presence: Presence, area: AreaKind) -> Self {
+        if presence.do_not_disturb {
+            Self::DoNotDisturb
+        } else if area == AreaKind::MeetingRoom {
+            Self::InMeeting
+        } else if presence.is_away {
+            Self::Away
+        } else {
+            Self::Available
         }
     }
+}
+
+/// What the status of someone depends on, apart from where they are.
+#[derive(Debug, Clone, Copy)]
+struct Presence {
+    do_not_disturb: bool,
+    /// Whether they have done nothing for a while. This does not have to show, because
+    /// other statuses win over it.
+    is_away: bool,
 }
 
 /// What everyone in the lounge is told about the others, and about themselves.
@@ -144,6 +162,7 @@ struct Arrival {
     username: String,
     appearance: Appearance,
     level: u32,
+    presence: Presence,
     /// Tells the visit about its place in line.
     place_in_line: watch::Sender<Option<usize>>,
     /// Tells the visit that it has ended.
@@ -153,6 +172,7 @@ struct Arrival {
 /// What an account has while it is in the lounge.
 struct Place {
     person: Person,
+    presence: Presence,
     /// When the last step or turn is over.
     ready_at: Instant,
     /// When the next emote may begin. This is separate, so that nobody has to wait
@@ -183,12 +203,15 @@ impl Visits {
     /// Starts a visit, which begins in line if the lounge is full. If the account has
     /// one already, that one ends at this moment, even if its device takes a while to
     /// notice, and the new one takes over its place in the lounge or in line.
+    ///
+    /// Whoever begins a visit is not away.
     pub fn enter(
         &self,
         user_id: u64,
         username: String,
         appearance: Appearance,
         level: u32,
+        do_not_disturb: bool,
     ) -> Visit<'_> {
         let end = Arc::new(Notify::new());
         let (sender, place_in_line) = watch::channel(None);
@@ -197,6 +220,10 @@ impl Visits {
             username,
             appearance,
             level,
+            presence: Presence {
+                do_not_disturb,
+                is_away: false,
+            },
             place_in_line: sender,
             end: end.clone(),
         };
@@ -249,7 +276,7 @@ impl Visits {
             username: arrival.username,
             appearance: arrival.appearance,
             level: arrival.level,
-            status: Status::in_area(self.map.area(tile)),
+            status: Status::new(arrival.presence, self.map.area(tile)),
             spot: Spot {
                 tile,
                 facing: Facing::Down,
@@ -258,6 +285,7 @@ impl Visits {
         let now = Instant::now();
         let place = Place {
             person: person.clone(),
+            presence: arrival.presence,
             ready_at: now,
             emote_ready_at: now,
             lock_ready_at: now,
@@ -306,6 +334,30 @@ impl Visits {
             self.announce(News::Person(place.person.clone()));
         } else if let Some(waiting) = line.iter_mut().find(|other| other.user_id == user_id) {
             waiting.appearance = appearance;
+        }
+    }
+
+    /// Turns Do not disturb on or off for a user, and shows it to everyone if they are in
+    /// the lounge. If they are in line, they will enter with it.
+    pub fn set_do_not_disturb(&self, user_id: u64, is_on: bool) {
+        let mut current = self.current.lock().unwrap();
+        let Current { people, line, .. } = &mut *current;
+        if let Some(place) = people.get_mut(&user_id) {
+            place.presence.do_not_disturb = is_on;
+            self.update_status(place);
+        } else if let Some(waiting) = line.iter_mut().find(|other| other.user_id == user_id) {
+            waiting.presence.do_not_disturb = is_on;
+        }
+    }
+
+    /// Works out the status of someone again, and tells everyone if it is a new one.
+    /// Call this after every change to what it depends on.
+    fn update_status(&self, place: &mut Place) {
+        let person = &mut place.person;
+        let status = Status::new(place.presence, self.map.area(person.spot.tile));
+        if status != person.status {
+            person.status = status;
+            self.announce(News::Person(person.clone()));
         }
     }
 
@@ -390,14 +442,10 @@ impl Visit<'_> {
             username: person.username.clone(),
             spot: to,
         });
-        let status = Status::in_area(map.area(to.tile));
-        if status != person.status {
-            person.status = status;
-            self.visits.announce(News::Person(person.clone()));
-        }
+        self.visits.update_status(place);
         // Someone who only turns is still in the doorway.
         if to.tile != from.tile {
-            let username = person.username.clone();
+            let username = place.person.username.clone();
             self.visits.tidy_up(&mut current, &username, from.tile);
         }
         Ok(())
@@ -468,6 +516,21 @@ impl Visit<'_> {
         place.emote_ready_at = ready_at;
         let username = place.person.username.clone();
         self.visits.announce(News::Emoted { username, emote });
+    }
+
+    /// Notes whether the user is away, also while they are in line.
+    pub fn set_away(&self, is_away: bool) {
+        let mut current = self.visits.current.lock().unwrap();
+        let Current { people, line, .. } = &mut *current;
+        if let Some(place) = self.place(people) {
+            place.presence.is_away = is_away;
+            self.visits.update_status(place);
+        } else if let Some(waiting) = line
+            .iter_mut()
+            .find(|arrival| Arc::ptr_eq(&arrival.end, &self.end))
+        {
+            waiting.presence.is_away = is_away;
+        }
     }
 
     /// The place of the user in the lounge, unless they are in line, or it belongs to
@@ -545,7 +608,7 @@ mod tests {
     }
 
     fn enter<'a>(visits: &'a Visits, user_id: u64, username: &str) -> Visit<'a> {
-        visits.enter(user_id, username.to_owned(), APPEARANCE, 1)
+        visits.enter(user_id, username.to_owned(), APPEARANCE, 1, false)
     }
 
     fn spot(x: i32, y: i32, facing: Facing) -> Spot {
@@ -977,6 +1040,119 @@ mod tests {
 
         walk(3, Facing::Left);
         assert_eq!(visits.watch().0[0].status, Status::Available);
+    }
+
+    #[test]
+    fn the_first_status_that_applies_wins() {
+        use AreaKind::{LoungeFloor, MeetingRoom, TrainingRoom};
+        for (do_not_disturb, area, is_away, expected) in [
+            (true, MeetingRoom, true, Status::DoNotDisturb),
+            (true, LoungeFloor, false, Status::DoNotDisturb),
+            (false, MeetingRoom, true, Status::InMeeting),
+            (false, MeetingRoom, false, Status::InMeeting),
+            (false, LoungeFloor, true, Status::Away),
+            (false, TrainingRoom, true, Status::Away),
+            (false, LoungeFloor, false, Status::Available),
+            (false, TrainingRoom, false, Status::Available),
+        ] {
+            let presence = Presence {
+                do_not_disturb,
+                is_away,
+            };
+            let status = Status::new(presence, area);
+            assert_eq!(status, expected, "{presence:?} in {area:?}");
+        }
+    }
+
+    /// The statuses that everyone has been told about since the last time.
+    fn status_news(news: &mut broadcast::Receiver<News>) -> Vec<Status> {
+        let news = std::iter::from_fn(|| news.try_recv().ok());
+        let statuses = news.filter_map(|news| match news {
+            News::Person(person) => Some(person.status),
+            _ => None,
+        });
+        statuses.collect()
+    }
+
+    #[test]
+    fn do_not_disturb_stays_on_in_and_out_of_a_meeting_room() {
+        let visits = visits();
+        let visit = enter(&visits, 1, "one");
+        let (_, _, mut news) = visits.watch();
+        visits.set_do_not_disturb(1, true);
+        assert_eq!(status_news(&mut news), [Status::DoNotDisturb]);
+        // Those who come later see it too.
+        assert_eq!(visits.watch().0[0].status, Status::DoNotDisturb);
+
+        // It is still on, so there is nothing to tell.
+        visits.set_do_not_disturb(1, true);
+        visit.set_away(true);
+        visit.set_away(false);
+        let now = walk_inside(&visit);
+        visit.walk(DOORWAY, now).unwrap();
+        visit.walk(INSIDE, now).unwrap();
+        assert_eq!(status_news(&mut news), []);
+
+        visits.set_do_not_disturb(1, false);
+        assert_eq!(status_news(&mut news), [Status::InMeeting]);
+    }
+
+    #[test]
+    fn someone_who_is_away_shows_it_outside_of_meeting_rooms() {
+        let visits = visits();
+        let visit = enter(&visits, 1, "one");
+        let (_, _, mut news) = visits.watch();
+        visit.set_away(true);
+        visit.set_away(true);
+        assert_eq!(status_news(&mut news), [Status::Away]);
+
+        // An avatar that follows someone can still go in and out.
+        let now = walk_inside(&visit);
+        assert_eq!(status_news(&mut news), [Status::InMeeting]);
+        visit.walk(DOORWAY, now).unwrap();
+        assert_eq!(status_news(&mut news), [Status::Away]);
+
+        visit.set_away(false);
+        visit.set_away(false);
+        assert_eq!(status_news(&mut news), [Status::Available]);
+    }
+
+    #[test]
+    fn people_in_line_enter_with_their_status() {
+        let visits = visits_for(1);
+        let inside = enter(&visits, 1, "one");
+        let waiting = enter(&visits, 2, "two");
+        let (_, _, mut news) = visits.watch();
+        waiting.set_away(true);
+        visits.set_do_not_disturb(2, true);
+        assert_eq!(status_news(&mut news), []);
+
+        drop(inside);
+        assert_eq!(status_news(&mut news), [Status::DoNotDisturb]);
+        // This was only hidden.
+        visits.set_do_not_disturb(2, false);
+        assert_eq!(status_news(&mut news), [Status::Away]);
+
+        // Someone who is neither here nor in line does not appear by this.
+        visits.set_do_not_disturb(1, true);
+        assert_eq!(status_news(&mut news), []);
+        assert_eq!(names(&visits), ["two"]);
+    }
+
+    #[test]
+    fn nobody_is_away_on_a_device_that_they_have_just_entered_from() {
+        // Both in the lounge and in line
+        for capacity in [2, 1] {
+            let visits = visits_for(capacity);
+            let inside = enter(&visits, 1, "one");
+            let first = enter(&visits, 2, "two");
+            first.set_away(true);
+            let _second = enter(&visits, 2, "two");
+            // The first device has nothing to say any more.
+            first.set_away(true);
+            drop(inside);
+            assert_eq!(visits.watch().0, [person("two")], "{capacity}");
+        }
     }
 
     #[test]

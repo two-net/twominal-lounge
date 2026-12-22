@@ -118,7 +118,11 @@ fn router(config: &Config, db: Db, is_up: watch::Receiver<bool>) -> Router {
         .route("/live", get(live::connect).with_state(live.clone()))
         .route(
             "/appearance",
-            post(live::change_appearance).with_state(live),
+            post(live::change_appearance).with_state(live.clone()),
+        )
+        .route(
+            "/do-not-disturb",
+            post(live::set_do_not_disturb).with_state(live),
         )
         .route("/sign-up", post(sign_in::sign_up))
         .route("/sign-in", post(sign_in::sign_in))

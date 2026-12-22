@@ -127,7 +127,7 @@ How to read it:
 
 ### 3.3 Status
 
-- **STA-1** Every user has one status. If more than one applies, the one higher in this table wins.
+- **STA-1** Every user has one status. If more than one applies, the one higher in this table wins. Do not disturb stays on until the user turns it off, also when they leave the lounge or change to another device.
 
 | Status | When | Effect |
 |---|---|---|

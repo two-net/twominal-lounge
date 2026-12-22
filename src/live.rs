@@ -71,6 +71,16 @@ enum AppMessage {
     LetIn {
         username: String,
     },
+    /// The user has just pressed a key or moved the pointer, so they are not away
+    /// (STA-1). The other messages do not show that, because an avatar can follow
+    /// someone by itself.
+    Active,
+}
+
+/// What an app asks for to turn Do not disturb on or off.
+#[derive(Deserialize)]
+pub struct DoNotDisturb {
+    is_on: bool,
 }
 
 #[derive(Serialize)]
@@ -156,6 +166,8 @@ pub struct Live {
     visits: Arc<Visits>,
     levels: Levels,
     settings: AppSettings,
+    /// How long someone does nothing until they are away.
+    away_after: Duration,
 }
 
 impl Live {
@@ -180,6 +192,7 @@ impl Live {
             visits: Arc::new(visits),
             levels: Levels::new(&config.training),
             settings,
+            away_after: Duration::from_secs(60 * u64::from(config.presence.away_minutes)),
         }
     }
 
@@ -208,6 +221,25 @@ pub async fn change_appearance(
     match live.accounts.set_appearance(&token, appearance).await {
         Ok(user_id) => {
             live.visits.change(user_id, appearance);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// Turns Do not disturb on or off, and shows it to everyone in the lounge. It stays that
+/// way on every device, until the user changes it again.
+pub async fn set_do_not_disturb(
+    State(live): State<Live>,
+    headers: HeaderMap,
+    Json(DoNotDisturb { is_on }): Json<DoNotDisturb>,
+) -> Response {
+    let Some(token) = sign_in::token(&headers) else {
+        return Refusal::SignedOut.into_response();
+    };
+    match live.accounts.set_do_not_disturb(&token, is_on).await {
+        Ok(user_id) => {
+            live.visits.set_do_not_disturb(user_id, is_on);
             StatusCode::NO_CONTENT.into_response()
         }
         Err(refusal) => refusal.into_response(),
@@ -264,7 +296,10 @@ async fn run(
 ) -> Result<(), axum::Error> {
     let level = live.levels.level(user.total_exp);
     let username = user.username.clone();
-    let visit = live.visits.enter(user.id, username, appearance, level);
+    let do_not_disturb = user.settings.0.do_not_disturb;
+    let visit = live
+        .visits
+        .enter(user.id, username, appearance, level, do_not_disturb);
     let mut place_in_line = visit.place_in_line();
     // Tells the app where the user is. From the lounge, there are news after that.
     let arrive = |place_in_line: &mut watch::Receiver<Option<usize>>| {
@@ -293,10 +328,13 @@ async fn run(
     pings.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut has_answered = true;
     let mut put_backs = 0;
+    // Not set while the user is away already.
+    let mut away_at = Some(Instant::now() + live.away_after);
     // Set while there are news that wait for more.
     let mut send_news_at: Option<Instant> = None;
     let why = loop {
         let news_time = send_news_at.unwrap_or_else(Instant::now);
+        let away_time = away_at.unwrap_or_else(Instant::now);
         let is_signed_out = tokio::select! {
             message = socket.recv() => match message {
                 Some(message) => {
@@ -314,6 +352,10 @@ async fn run(
                         Some(AppMessage::Lock { is_locked }) => visit.set_lock(is_locked, now),
                         Some(AppMessage::Knock) => visit.knock(),
                         Some(AppMessage::LetIn { username }) => visit.let_in(&username),
+                        Some(AppMessage::Active) => {
+                            away_at = Some(Instant::now() + live.away_after);
+                            visit.set_away(false);
+                        }
                         Some(AppMessage::Move { .. }) | None => {}
                     }
                     false
@@ -360,6 +402,11 @@ async fn run(
             () = sleep_until(news_time), if send_news_at.is_some() => {
                 socket.flush().await?;
                 send_news_at = None;
+                false
+            }
+            () = sleep_until(away_time), if away_at.is_some() => {
+                away_at = None;
+                visit.set_away(true);
                 false
             }
             _ = renewals.tick() => live.has_ended(&token).await,
