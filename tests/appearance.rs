@@ -43,18 +43,24 @@ const PARTS: [(&str, &[&str]); 5] = [
 /// Every pet that the web app offers.
 const PETS: [&str; 6] = ["cat", "dog", "rabbit", "fox", "hedgehog", "duck"];
 
-/// What others see of a user.
-fn person(username: &str, appearance: &Value) -> Value {
+/// What others see of a user who has just entered. Each of the first users has a
+/// tile of their own at the entrance.
+fn person(username: &str, user_id: u64, appearance: &Value) -> Value {
     json!({
         "username": username,
         "look": appearance["look"],
         "pet": appearance["pet"],
+        "level": 1,
+        "status": "available",
+        "x": 23 + 3 * (user_id % 4),
+        "y": 34,
+        "facing": "down",
     })
 }
 
 /// The message that shows a user to everyone.
-fn news(username: &str, appearance: &Value) -> Value {
-    let mut news = person(username, appearance);
+fn news(username: &str, user_id: u64, appearance: &Value) -> Value {
+    let mut news = person(username, user_id, appearance);
     news["type"] = json!("person");
     news
 }
@@ -97,12 +103,12 @@ async fn a_new_account_chooses_before_it_enters() {
     assert_eq!(welcome["type"], "welcome");
     let people = welcome["people"].as_array().unwrap();
     assert_eq!(people.len(), 2);
-    assert!(people.contains(&person("Someone", &chosen)), "{welcome}");
-    assert!(people.contains(&person("other", &appearance())));
+    assert!(people.contains(&person("Someone", 2, &chosen)), "{welcome}");
+    assert!(people.contains(&person("other", 1, &appearance())));
 
     // This is the first that anyone else hears of the new user.
     let message = next_of_any_kind(&mut on_other).await;
-    assert_eq!(message, news("Someone", &chosen));
+    assert_eq!(message, news("Someone", 2, &chosen));
     drop(connection);
     let message = next_of_any_kind(&mut on_other).await;
     assert_eq!(message, json!({ "type": "left", "username": "Someone" }));
@@ -118,7 +124,7 @@ async fn a_change_shows_to_everyone_at_once_and_stays() {
     let (mut connection, _) = service.connect(&someone).await;
     assert_eq!(next(&mut connection).await["type"], "welcome");
     let entered = next_of_any_kind(&mut on_other).await;
-    assert_eq!(entered, news("Someone", &appearance()));
+    assert_eq!(entered, news("Someone", 1, &appearance()));
 
     let mut changed = with_pet(Some("fox"));
     changed["look"]["hair"] = json!("curly");
@@ -127,13 +133,13 @@ async fn a_change_shows_to_everyone_at_once_and_stays() {
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     for connection in [&mut on_other, &mut connection] {
         let message = next_of_any_kind(connection).await;
-        assert_eq!(message, news("Someone", &changed));
+        assert_eq!(message, news("Someone", 1, &changed));
     }
 
     let service = service.restart().await;
     let (mut connection, _) = service.connect(&someone).await;
     let welcome = next(&mut connection).await;
-    assert_eq!(welcome["people"], json!([person("Someone", &changed)]));
+    assert_eq!(welcome["people"], json!([person("Someone", 1, &changed)]));
 }
 
 #[tokio::test]
@@ -181,7 +187,7 @@ async fn a_new_account_can_use_every_part_and_every_pet() {
         let response = service.change_appearance(&device, &choice).await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT, "{choice}");
         let message = next_of_any_kind(&mut connection).await;
-        assert_eq!(message, news("someone", &choice));
+        assert_eq!(message, news("someone", 1, &choice));
     }
 }
 

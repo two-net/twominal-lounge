@@ -13,16 +13,19 @@ use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use serde::Serialize;
+use futures_util::SinkExt;
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
-use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, sleep_until, timeout};
 
 use crate::accounts::{Accounts, Refusal, Token, TokenHash};
 use crate::config::Config;
 use crate::database::reason;
-use crate::models::Appearance;
+use crate::level::Levels;
+use crate::map::Map;
+use crate::models::{Appearance, User};
 use crate::sign_in;
-use crate::visits::{News, Person, Visits};
+use crate::visits::{News, Person, Spot, Visits};
 
 /// Proxies often close a connection that is quiet for 60 seconds.
 const PING_INTERVAL: Duration = Duration::from_secs(25);
@@ -36,6 +39,23 @@ const GOODBYE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Far above what an app has to say, and too little to use up the memory.
 const MAX_MESSAGE_BYTES: usize = 4 * 1024;
+
+/// How long news can wait for more, so that they travel together. Sending each
+/// step of 200 people to 200 people by itself would keep the server busy. This is
+/// part of the 150 ms until others see a movement (PRF-1).
+const NEWS_DELAY: Duration = Duration::from_millis(20);
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AppMessage {
+    /// The user begins a step to the tile next to them, or turns.
+    Move {
+        #[serde(flatten)]
+        to: Spot,
+        /// How many times the app has been told [`ServiceMessage::PutBack`].
+        put_backs: u32,
+    },
+}
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -51,6 +71,16 @@ enum ServiceMessage<'a> {
     /// Someone has entered, or appears in a new way. This can be the user of this
     /// device too.
     Person(Person),
+    /// Someone begins a step to this spot, or turns. This can be the user of this
+    /// device too.
+    Moved {
+        username: String,
+        #[serde(flatten)]
+        spot: Spot,
+    },
+    /// The service has refused a move of this device, and the user is still here.
+    /// It ignores everything that the app sends before it knows about this.
+    PutBack(Spot),
     Left {
         username: String,
     },
@@ -90,6 +120,7 @@ struct ShareSettings {
 pub struct Live {
     accounts: Arc<Accounts>,
     visits: Arc<Visits>,
+    levels: Levels,
     settings: AppSettings,
 }
 
@@ -106,7 +137,8 @@ impl Live {
         };
         Self {
             accounts,
-            visits: Arc::default(),
+            visits: Arc::new(Visits::new(Map::shipped())),
+            levels: Levels::new(&config.training),
             settings,
         }
     }
@@ -174,13 +206,7 @@ pub async fn connect(
     let cookie = sign_in::keep(&token);
     let connection = upgrade.on_upgrade(move |mut socket| async move {
         let _ = match appearance {
-            Some(appearance) => {
-                let person = Person {
-                    username: user.username,
-                    appearance,
-                };
-                run(socket, live, token, user.id, person, sign_outs).await
-            }
+            Some(appearance) => run(socket, live, token, user, appearance, sign_outs).await,
             None => say_goodbye(&mut socket, &ServiceMessage::FirstVisit).await,
         };
     });
@@ -192,17 +218,18 @@ async fn run(
     mut socket: WebSocket,
     live: Live,
     token: Token,
-    user_id: u64,
-    person: Person,
+    user: User,
+    appearance: Appearance,
     mut sign_outs: broadcast::Receiver<TokenHash>,
 ) -> Result<(), axum::Error> {
-    let username = person.username.clone();
     let welcome = |people| ServiceMessage::Welcome {
-        username: &username,
+        username: &user.username,
         settings: live.settings,
         people,
     };
-    let visit = live.visits.enter(user_id, person);
+    let level = live.levels.level(user.total_exp);
+    let username = user.username.clone();
+    let visit = live.visits.enter(user.id, username, appearance, level);
     let (people, mut news) = live.visits.watch();
     send(&mut socket, &welcome(people)).await?;
 
@@ -212,12 +239,23 @@ async fn run(
     let mut pings = interval(PING_INTERVAL);
     pings.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut has_answered = true;
+    let mut put_backs = 0;
+    // Set while there are news that wait for more.
+    let mut send_news_at: Option<Instant> = None;
     let why = loop {
+        let news_time = send_news_at.unwrap_or_else(Instant::now);
         let is_signed_out = tokio::select! {
             message = socket.recv() => match message {
                 Some(message) => {
-                    message?;
+                    let message = message?;
                     has_answered = true;
+                    if let Some(AppMessage::Move { to, put_backs: known }) = read(&message)
+                        && known == put_backs
+                        && let Err(spot) = visit.walk(to, Instant::now().into_std())
+                    {
+                        put_backs += 1;
+                        send(&mut socket, &ServiceMessage::PutBack(spot)).await?;
+                    }
                     false
                 }
                 None => return Ok(()),
@@ -238,6 +276,7 @@ async fn run(
             latest = news.recv() => {
                 let message = match latest {
                     Ok(News::Person(person)) => ServiceMessage::Person(person),
+                    Ok(News::Moved { username, spot }) => ServiceMessage::Moved { username, spot },
                     Ok(News::Left { username }) => ServiceMessage::Left { username },
                     // There were too many at once, so start over.
                     Err(_) => {
@@ -246,7 +285,13 @@ async fn run(
                         welcome(people)
                     }
                 };
-                send(&mut socket, &message).await?;
+                socket.feed(text(&message)).await?;
+                send_news_at.get_or_insert_with(|| Instant::now() + NEWS_DELAY);
+                false
+            }
+            () = sleep_until(news_time), if send_news_at.is_some() => {
+                socket.flush().await?;
+                send_news_at = None;
                 false
             }
             _ = renewals.tick() => live.has_ended(&token).await,
@@ -261,9 +306,21 @@ async fn run(
     say_goodbye(&mut socket, &why).await
 }
 
-async fn send(socket: &mut WebSocket, message: &ServiceMessage<'_>) -> Result<(), axum::Error> {
+/// Reads what an app says. Anything that is not understood is ignored.
+fn read(message: &Message) -> Option<AppMessage> {
+    match message {
+        Message::Text(text) => serde_json::from_str(text).ok(),
+        _ => None,
+    }
+}
+
+fn text(message: &ServiceMessage<'_>) -> Message {
     let text = serde_json::to_string(message).expect("the message has only text keys");
-    socket.send(Message::Text(text.into())).await
+    Message::Text(text.into())
+}
+
+async fn send(socket: &mut WebSocket, message: &ServiceMessage<'_>) -> Result<(), axum::Error> {
+    socket.send(text(message)).await
 }
 
 /// Says why the connection ends, and hangs up.

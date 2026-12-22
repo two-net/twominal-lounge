@@ -1,4 +1,5 @@
 import type { Appearance } from './appearance'
+import { Me, Other, type Spot } from './walking'
 
 /** The settings that the service sends to its apps. See `src/live.rs`. */
 export interface AppSettings {
@@ -9,11 +10,18 @@ export interface AppSettings {
 /** Someone in the lounge. The username is unique, and it never changes. */
 export interface Person extends Appearance {
   username: string
+  level: number
+  status: PersonStatus
 }
 
+/** Tells others whether someone is free (STA-1). */
+export type PersonStatus = 'available' | 'in_meeting'
+
 type ServiceMessage =
-  | { type: 'welcome'; username: string; settings: AppSettings; people: Person[] }
-  | ({ type: 'person' } & Person)
+  | { type: 'welcome'; username: string; settings: AppSettings; people: (Person & Spot)[] }
+  | ({ type: 'person' } & Person & Spot)
+  | ({ type: 'moved'; username: string } & Spot)
+  | ({ type: 'put_back' } & Spot)
   | { type: 'left'; username: string }
   | { type: 'first_visit' }
   | { type: 'signed_out' }
@@ -40,10 +48,16 @@ class Live {
   username = $state('')
   /** Set from the first time the app is connected. */
   settings = $state.raw<AppSettings>()
-  /** Everyone in the lounge while the app is connected, by name. */
+  /** Everyone in the lounge while the app is connected. */
   people = $state.raw<Person[]>([])
   /** The user of this app, as everyone sees them. */
   me = $derived(this.people.find((person) => person.username === this.username))
+  /** Where the user of this app is. */
+  walker: Me | undefined
+  /** Where everyone else is, by username. */
+  others = new Map<string, Other>()
+  /** How many times the service has put this user back. */
+  #putBacks = 0
   /** The connection in use. Older ones have nothing to say any more. */
   #socket: WebSocket | undefined
 
@@ -56,6 +70,10 @@ class Live {
     }
 
     this.status = 'connecting'
+    // The next visit starts at the entrance.
+    this.walker = undefined
+    this.others.clear()
+    this.#putBacks = 0
     // The address has no scheme on purpose: from an https page, the browser
     // then always makes an encrypted connection.
     const socket = new WebSocket('/live')
@@ -74,16 +92,29 @@ class Live {
       case 'welcome':
         this.username = message.username
         this.settings = message.settings
-        this.people = sorted(message.people)
+        this.people = message.people
+        for (const username of this.others.keys()) {
+          if (!message.people.some((person) => person.username === username)) {
+            this.others.delete(username)
+          }
+        }
+        for (const person of message.people) this.#place(person.username, person)
         this.status = 'connected'
         break
-      case 'person': {
-        const { type, ...person } = message
-        this.people = sorted([...this.#without(person.username), person])
+      case 'person':
+        this.people = [...this.#without(message.username), message]
+        this.#place(message.username, message)
         break
-      }
+      case 'moved':
+        this.#place(message.username, message)
+        break
+      case 'put_back':
+        this.#putBacks++
+        this.walker?.putBack(message)
+        break
       case 'left':
         this.people = this.#without(message.username)
+        this.others.delete(message.username)
         break
       case 'signed_out':
       case 'first_visit':
@@ -98,10 +129,24 @@ class Live {
   #without(username: string) {
     return this.people.filter((person) => person.username !== username)
   }
-}
 
-function sorted(people: Person[]) {
-  return people.sort((a, b) => a.username.localeCompare(b.username))
+  #place(username: string, spot: Spot) {
+    if (username === this.username) {
+      // After that, this app knows first. The service only speaks up if it does not
+      // agree.
+      this.walker ??= new Me(spot, (to) => this.#move(to))
+      return
+    }
+    const other = this.others.get(username)
+    if (other) other.receive(spot)
+    else this.others.set(username, new Other(spot))
+  }
+
+  #move({ x, y, facing }: Spot) {
+    const message = { type: 'move', x, y, facing, put_backs: this.#putBacks }
+    // While the connection is closing, there is nobody to tell.
+    if (this.#socket?.readyState === WebSocket.OPEN) this.#socket.send(JSON.stringify(message))
+  }
 }
 
 export const live = new Live()

@@ -1,0 +1,94 @@
+import file from './map.json'
+
+/**
+ * The map that everyone in the lounge walks on (MAP-1). The service has the same
+ * file, and the same rules for steps in `src/map.rs`. So change both together, or
+ * the service puts people back who have done nothing wrong.
+ */
+export const map = file
+
+/** A place on the map, counted from the top left. */
+export interface Tile {
+  x: number
+  y: number
+}
+
+export type Facing = 'up' | 'down' | 'left' | 'right'
+
+/** How far each direction goes. */
+export const directions: Record<Facing, Tile> = {
+  up: { x: 0, y: -1 },
+  down: { x: 0, y: 1 },
+  left: { x: -1, y: 0 },
+  right: { x: 1, y: 0 },
+}
+
+export const width = map.rows[0]!.length
+export const height = map.rows.length
+
+/** What is on a tile, or nothing outside of the map. */
+export function character(x: number, y: number): string {
+  return map.rows[y]?.[x] ?? ''
+}
+
+/** Whether an avatar can stand on a tile. Other avatars never matter (MAP-3). */
+export function isFree(x: number, y: number): boolean {
+  return ['.', 'E'].includes(character(x, y))
+}
+
+/** Whether an avatar can walk from a free tile to one next to it. */
+export function canStep(from: Tile, x: number, y: number): boolean {
+  // The sides only matter for diagonal steps, which cannot cut corners.
+  return isFree(from.x + x, from.y + y) && isFree(from.x + x, from.y) && isFree(from.x, from.y + y)
+}
+
+/** The steps to every tile around, straight ones first. */
+const steps = [
+  ...Object.values(directions),
+  ...[-1, 1].flatMap((x) => [-1, 1].map((y) => ({ x, y }))),
+]
+
+// Whole numbers, close enough to 1 and the square root of 2.
+const STRAIGHT_COST = 5
+const DIAGONAL_COST = 7
+
+/**
+ * The shortest way to a tile, without the tile where it starts. If nobody can get
+ * there, it leads to the nearest tile that can be reached.
+ */
+export function findPath(from: Tile, to: Tile): Tile[] {
+  const index = (tile: Tile) => tile.y * width + tile.x
+  const costs = new Map([[index(from), 0]])
+  const previous = new Map<number, Tile>()
+  /** The tiles to continue from, by what it costs to get there. */
+  const open: Tile[][] = [[from]]
+  let best = from
+  let bestDistance = Infinity
+
+  for (let cost = 0; cost < open.length; cost++) {
+    for (const tile of open[cost] ?? []) {
+      // There was a shorter way.
+      if (costs.get(index(tile)) !== cost) continue
+      const distance = Math.hypot(tile.x - to.x, tile.y - to.y)
+      if (distance < bestDistance) {
+        best = tile
+        bestDistance = distance
+      }
+      if (distance === 0) break
+      for (const { x, y } of steps) {
+        if (!canStep(tile, x, y)) continue
+        const next = { x: tile.x + x, y: tile.y + y }
+        const nextCost = cost + (x && y ? DIAGONAL_COST : STRAIGHT_COST)
+        if (nextCost >= (costs.get(index(next)) ?? Infinity)) continue
+        costs.set(index(next), nextCost)
+        previous.set(index(next), tile)
+        ;(open[nextCost] ??= []).push(next)
+      }
+    }
+    if (bestDistance === 0) break
+  }
+
+  const path: Tile[] = []
+  for (let tile = best; tile !== from; tile = previous.get(index(tile))!) path.unshift(tile)
+  return path
+}

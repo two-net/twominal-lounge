@@ -1,0 +1,328 @@
+<script lang="ts">
+  import ChangeAppearance from './ChangeAppearance.svelte'
+  import DeleteAccount from './DeleteAccount.svelte'
+  import { margin } from './furniture'
+  import { live, type Person } from './live.svelte'
+  import { character, height, isFree, map, width, type Facing } from './map'
+  import { Sprites, type Stride } from './sprites'
+  import type { Me, Other } from './walking'
+
+  /** The map with everyone on it, and what the user can do there. */
+  let { ondeleted }: { ondeleted: () => void } = $props()
+
+  /** The size of a tile on the page, more or less. */
+  const TILE = 48
+
+  // By position on the keyboard, so that they are next to each other on every one.
+  const keys: Record<string, Facing> = {
+    ArrowUp: 'up',
+    ArrowDown: 'down',
+    ArrowLeft: 'left',
+    ArrowRight: 'right',
+    KeyW: 'up',
+    KeyS: 'down',
+    KeyA: 'left',
+    KeyD: 'right',
+  }
+
+  const floors = {
+    lounge_floor: ['#ecdcc3', '#e6d4b8'],
+    meeting_room: ['#cfdaea', '#c7d3e5'],
+    training_room: ['#d3e3cc', '#cadcc2'],
+  } as const
+
+  /** One step with each leg, and a moment with both feet on the ground in between. */
+  const gait: Stride[] = [1, 0, -1, 0]
+
+  let couldNotSignOut = $state(false)
+  /** What the user is doing in a dialog. */
+  let doing = $state<'change_avatar' | 'change_pet' | 'delete_account'>()
+  let mapElement: HTMLElement
+  /** The top left corner of what is on the screen, in tiles. */
+  let camera = { x: 0, y: 0 }
+  /** The exact size of a tile on the page. */
+  let tileSize = TILE
+
+  /** The live connection notices when it worked. */
+  async function signOut() {
+    couldNotSignOut = false
+    try {
+      const response = await fetch('/sign-out', { method: 'POST' })
+      couldNotSignOut = !response.ok
+    } catch {
+      couldNotSignOut = true
+    }
+  }
+
+  /** The keys only work while the map has the focus (SET-3). */
+  function closeDialog() {
+    doing = undefined
+    mapElement.focus()
+  }
+
+  function press(event: KeyboardEvent) {
+    // These belong to the browser. On a Mac, the keys that are down would never be
+    // reported as up.
+    if (event.ctrlKey || event.metaKey || event.altKey) return live.walker?.releaseAll()
+    const direction = keys[event.code]
+    if (!direction) return
+    event.preventDefault()
+    if (!event.repeat) live.walker?.press(direction)
+  }
+
+  function release(event: KeyboardEvent) {
+    const direction = keys[event.code]
+    if (direction) live.walker?.release(direction)
+  }
+
+  function click(event: PointerEvent) {
+    if (event.button !== 0) return
+    live.walker?.walkTo({
+      x: Math.floor(camera.x + event.offsetX / tileSize),
+      y: Math.floor(camera.y + event.offsetY / tileSize),
+    })
+  }
+
+  /** Draws the map for as long as it is on the page. */
+  function start(canvas: HTMLCanvasElement) {
+    const context = canvas.getContext('2d', { alpha: false })!
+    let sprites: Sprites | undefined
+    let last = performance.now()
+    let request = requestAnimationFrame(function frame(now) {
+      request = requestAnimationFrame(frame)
+      const passed = Math.max(0, now - last)
+      last = now
+      live.walker?.advance(passed)
+      for (const other of live.others.values()) other.advance(passed)
+
+      // Whole pixels, or there would be gaps between the tiles. This changes with the
+      // zoom of the browser, or on another screen.
+      const tile = Math.round(TILE * devicePixelRatio)
+      if (sprites?.tile !== tile) sprites = new Sprites(tile)
+      tileSize = tile / devicePixelRatio
+      const pixelWidth = Math.round(canvas.clientWidth * devicePixelRatio)
+      const pixelHeight = Math.round(canvas.clientHeight * devicePixelRatio)
+      if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+        canvas.width = pixelWidth
+        canvas.height = pixelHeight
+      }
+      if (live.walker) draw(context, sprites, live.walker, now)
+    })
+    return () => cancelAnimationFrame(request)
+  }
+
+  function draw(context: CanvasRenderingContext2D, sprites: Sprites, me: Me, now: number) {
+    const { tile } = sprites
+    const [across, down] = [context.canvas.width / tile, context.canvas.height / tile]
+    camera = { x: follow(me.x + 0.5, across, width), y: follow(me.y + 0.5, down, height) }
+    /** Whole pixels, or everything would be blurred. */
+    const place = (x: number, y: number) =>
+      [Math.round((x - camera.x) * tile), Math.round((y - camera.y) * tile)] as const
+
+    const [left, top] = [Math.floor(camera.x), Math.floor(camera.y)]
+    const [right, bottom] = [Math.ceil(camera.x + across), Math.ceil(camera.y + down)]
+    context.fillStyle = '#2b2738'
+    context.fillRect(0, 0, context.canvas.width, context.canvas.height)
+    drawFloors(context, place, [left, top, right, bottom])
+
+    const goal = me.goal
+    if (goal) {
+      const [x, y] = place(goal.x + 0.5, goal.y + 0.5)
+      context.strokeStyle = 'rgb(46 38 54 / 0.55)'
+      context.lineWidth = tile * 0.06
+      context.beginPath()
+      context.ellipse(x, y, tile * 0.32, tile * 0.24, 0, 0, 2 * Math.PI)
+      context.stroke()
+    }
+
+    const visible: { person: Person; walker: Me | Other }[] = []
+    for (const person of live.people) {
+      const walker = person.username === live.username ? me : live.others.get(person.username)
+      if (!walker) continue
+      const { x, y } = walker
+      // The label is wider than the avatar and stands above it.
+      if (x < left - 3 || x > right + 3 || y < top - 1 || y > bottom + 2) continue
+      visible.push({ person, walker })
+    }
+    // Whoever is further down is in front. Names keep the order from changing.
+    visible.sort(
+      (a, b) => a.walker.y - b.walker.y || (a.person.username < b.person.username ? -1 : 1),
+    )
+
+    let next = 0
+    for (let y = top; y <= bottom + 1; y++) {
+      // Whoever is on this row or on the way to it stands behind what is on the next.
+      for (let x = left - 1; x <= right; x++) {
+        if (!character(x, y) || isFree(x, y)) continue
+        context.drawImage(sprites.furniture(x, y), ...place(x - margin.side, y - margin.top))
+      }
+      for (; next < visible.length && visible[next]!.walker.y < y + 0.5; next++) {
+        const { person, walker } = visible[next]!
+        const stride = walker.isWalking ? gait[Math.floor(walker.distance * 2.5) % gait.length]! : 0
+        // Everyone breathes at a moment of their own.
+        const breath = walker.isWalking ? 1 : 1 + 0.015 * Math.sin(now / 450 + phase(person.username))
+        const [avatarX, avatarY] = place(walker.x + 0.5, walker.y + 0.8)
+        sprites.drawAvatar(context, person.look, walker.facing, stride, avatarX, avatarY, breath)
+      }
+    }
+
+    for (const { person, walker } of visible) {
+      const label = sprites.label(person.username, person.level, person.status)
+      const [x, y] = place(walker.x + 0.5, walker.y - 0.8)
+      context.drawImage(label, Math.round(x - label.width / 2), y - label.height)
+    }
+  }
+
+  function drawFloors(
+    context: CanvasRenderingContext2D,
+    place: (x: number, y: number) => readonly [number, number],
+    [left, top, right, bottom]: [number, number, number, number],
+  ) {
+    const areas = [{ kind: 'lounge_floor', name: '', x: 0, y: 0, width, height }, ...map.areas]
+    for (const area of areas) {
+      const [light, dark] = floors[area.kind as keyof typeof floors]
+      const [x1, y1] = [Math.max(left, area.x), Math.max(top, area.y)]
+      const [x2, y2] = [
+        Math.min(right, area.x + area.width),
+        Math.min(bottom, area.y + area.height),
+      ]
+      if (x1 >= x2 || y1 >= y2) continue
+      const [startX, startY] = place(x1, y1)
+      const [endX, endY] = place(x2, y2)
+      context.fillStyle = light
+      context.fillRect(startX, startY, endX - startX, endY - startY)
+      context.fillStyle = dark
+      for (let y = y1; y < y2; y++) {
+        for (let x = x1 + ((x1 + y) % 2); x < x2; x += 2) {
+          const [tileX, tileY] = place(x, y)
+          const [nextX, nextY] = place(x + 1, y + 1)
+          context.fillRect(tileX, tileY, nextX - tileX, nextY - tileY)
+        }
+      }
+      // On the row that is always free of furniture
+      const [x, y] = place(area.x + area.width / 2, area.y + 0.55)
+      context.fillStyle = 'rgb(46 38 54 / 0.45)'
+      context.font = `600 ${(endX - startX) / (x2 - x1) / 3}px system-ui, sans-serif`
+      context.textAlign = 'center'
+      context.textBaseline = 'middle'
+      context.fillText(area.name, x, y)
+    }
+  }
+
+  /** Keeps a point in the middle of the screen, but does not go past the edge of the map. */
+  function follow(center: number, visible: number, size: number) {
+    if (visible >= size) return (size - visible) / 2
+    return Math.min(Math.max(center - visible / 2, 0), size - visible)
+  }
+
+  function phase(username: string) {
+    let sum = 0
+    for (const letter of username) sum = (sum * 31 + letter.charCodeAt(0)) % 628
+    return sum / 100
+  }
+</script>
+
+<main>
+  <h1 class="for-screen-readers">Twominal Lounge</h1>
+  <!-- An application handles keys and clicks by itself, but Svelte does not know that. -->
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+  <div
+    class="map"
+    tabindex="0"
+    role="application"
+    aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D."
+    onkeydown={press}
+    onkeyup={release}
+    onblur={() => live.walker?.releaseAll()}
+    onpointerdown={click}
+    {@attach (element) => {
+      mapElement = element
+      mapElement.focus()
+    }}
+  >
+    <canvas {@attach start}></canvas>
+  </div>
+
+  <div class="panel">
+    <p role="status">Signed in as {live.username}</p>
+    <p>Walk with the arrow keys or W, A, S and D, or click a spot on the map.</p>
+    <div class="buttons">
+      <button onclick={() => (doing = 'change_avatar')}>Change avatar</button>
+      <button onclick={() => (doing = 'change_pet')}>Change pet</button>
+      <button onclick={signOut}>Sign out</button>
+      <button onclick={() => (doing = 'delete_account')}>Delete account</button>
+    </div>
+    <p role="alert">
+      {couldNotSignOut
+        ? 'You are still signed in, because the lounge did not answer. Try again.'
+        : ''}
+    </p>
+  </div>
+
+  {#if doing === 'delete_account'}
+    <DeleteAccount {ondeleted} onclose={closeDialog} />
+  {:else if doing && live.me}
+    <ChangeAppearance
+      part={doing === 'change_avatar' ? 'avatar' : 'pet'}
+      current={live.me}
+      onclose={closeDialog}
+    />
+  {/if}
+</main>
+
+<style>
+  main {
+    display: flex;
+    flex-direction: column;
+    position: fixed;
+    inset: 0;
+  }
+
+  .map {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+  }
+
+  /* Inside, because the map goes up to the edge of the page. */
+  .map:focus-visible::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border: 3px solid Highlight;
+    pointer-events: none;
+  }
+
+  .map:focus {
+    outline: none;
+  }
+
+  /* The size of the page decides, not the size of the picture. */
+  canvas {
+    position: absolute;
+    width: 100%;
+    height: 100%;
+  }
+
+  .panel {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem 1.5rem;
+    padding: 0.5rem 1rem;
+  }
+
+  p {
+    margin: 0;
+  }
+
+  [role='status'],
+  [role='alert'] {
+    font-weight: bold;
+  }
+
+  [role='alert']:empty {
+    display: none;
+  }
+</style>

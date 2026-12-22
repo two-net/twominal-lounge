@@ -226,9 +226,9 @@ pub async fn next(connection: &mut LiveConnection) -> Value {
     }
 }
 
-/// Whether a message is only about someone who enters, changes or leaves.
+/// Whether a message is only about someone who enters, changes, moves or leaves.
 pub fn is_news(message: &Value) -> bool {
-    message["type"] == "person" || message["type"] == "left"
+    ["person", "moved", "left"].contains(&message["type"].as_str().unwrap())
 }
 
 /// The next message from the service.
