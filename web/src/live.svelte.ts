@@ -107,9 +107,11 @@ class Live {
   walker: Me | undefined
   /** Where everyone else is, by username. */
   others = new Map<string, Other>()
-  /** The voices of those who are near, and the microphone. */
+  /** The voices and videos of those who are near, the microphone and the camera. */
   voice = new Voice({
     offer: (offer) => this.#send({ type: 'open_voice', offer }),
+    setCamera: (isOn) => this.#send({ type: 'camera', is_on: isOn }),
+    username: () => this.username,
     me: () => this.walker,
     other: (username) => this.others.get(username),
   })
@@ -188,9 +190,10 @@ class Live {
       case 'person':
         this.people = [...this.#without(message.username), message]
         this.#place(message.username, message)
-        // Nobody should be heard who may have left their desk (STA-1).
+        // Nobody should be heard or seen who may have left their desk (STA-1).
         if (message.username === this.username && message.status === 'away') {
           this.voice.mute('Your microphone was muted because you were away.')
+          this.voice.turnOffCamera('Your camera was turned off because you were away.')
         }
         break
       case 'moved':
@@ -312,7 +315,7 @@ class Live {
   }
 
   #send(message: {
-    type: 'move' | 'emote' | 'lock' | 'knock' | 'let_in' | 'active' | 'open_voice'
+    type: 'move' | 'emote' | 'lock' | 'knock' | 'let_in' | 'active' | 'open_voice' | 'camera'
     [key: string]: unknown
   }) {
     // While the connection is closing, there is nobody to tell.

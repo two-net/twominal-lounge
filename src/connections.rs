@@ -1,5 +1,6 @@
-//! Who is connected, and so can hear each other (VOC-1). [`crate::visits`] asks for this
-//! whenever someone moves or changes, and [`crate::relay`] sends sound to nobody else.
+//! Who is connected, and so can hear and see each other (VOC-1). [`crate::visits`] asks for
+//! this whenever someone moves or changes, and [`crate::relay`] sends sound and video to
+//! nobody else.
 
 use std::collections::{HashSet, VecDeque};
 
@@ -94,8 +95,9 @@ impl Rules {
     }
 }
 
-/// The places for the voices that a user hears. An app has a fixed number of them, and
-/// keeps each voice in the same one for as long as the connection lasts.
+/// The places for the voices that a user hears, and for the video of the same people. An
+/// app has a fixed number of them, and keeps each person in the same one for as long as the
+/// connection lasts.
 #[derive(Debug)]
 pub struct Slots {
     /// Whose voice is in each slot, by user ID.

@@ -187,7 +187,7 @@ async fn starts_on_a_server_without_the_database_and_starts_again() {
     assert!(start.elapsed() < Duration::from_secs(30));
     // Nothing else is new, so nothing else is logged.
     let port = Config::parse(&config).unwrap().voice.port;
-    let voice = format!("Apps send voice to 127.0.0.1, port {port}, with UDP and TCP");
+    let voice = format!("Apps send voice and video to 127.0.0.1, port {port}, with UDP and TCP");
     let expected = [
         ("INFO", STARTING),
         ("INFO", &voice),

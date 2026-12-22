@@ -1,19 +1,22 @@
 import { SvelteMap } from 'svelte/reactivity'
+import { open } from './devices'
 import { meetingRoom, type Tile } from './map'
+import { MicrophoneLevel, Speaking, VoiceLevel } from './speaking'
 
 /** What the service says about voice. See `src/live.rs`. */
 export interface VoiceSettings {
   full_volume_tiles: number
   range_tiles: number
   max_people: number
-  /** How many voices this app can receive at once. */
+  /** How many voices this app can receive at once, and how many videos. */
   slots: number
 }
 
-/** Someone who the user is connected to, and which of the voices is theirs (VOC-2). */
+/** Someone who the user is connected to, and which of the voices and videos is theirs (VOC-2). */
 export interface Connection {
   username: string
   slot: number
+  has_camera: boolean
 }
 
 /** How loud the user wants to hear someone (VOC-8). */
@@ -27,6 +30,10 @@ export interface PersonalVolume {
 interface Surroundings {
   /** Sends an offer to the service, which answers with {@link Voice.accept}. */
   offer: (offer: string) => void
+  /** Tells the service whether the camera is on. */
+  setCamera: (isOn: boolean) => void
+  /** The name of the user. */
+  username: () => string
   /** Where the user is on the screen, and the tile they are on. */
   me: () => (Tile & { tile: Tile }) | undefined
   other: (username: string) => (Tile & { tile: Tile }) | undefined
@@ -38,10 +45,20 @@ const RETRY_MS = 2000
 /** How long a connection can take, or be interrupted, before there is a new one. */
 const PATIENCE_MS = 10_000
 
+/** How often to look who is speaking. */
+const SPEAKING_MS = 50
+
+/**
+ * Everyone nearby gets this much, so it has to be little. `src/relay.rs` allows four times
+ * as much, and `OPERATING.md` says what it adds up to.
+ */
+const CAMERA_LIMITS: RTCRtpEncodingParameters = { maxBitrate: 200_000, maxFramerate: 15 }
+
 const NORMAL: PersonalVolume = { level: 1, isMuted: false }
 
 /**
- * The voices of those who the user is connected to, and the microphone.
+ * The voices and videos of those who the user is connected to, the microphone and the
+ * camera.
  *
  * There is one WebRTC connection to the service for the whole visit. The service decides
  * who is connected, and what is in each slot. This only sets how loud it is.
@@ -59,21 +76,37 @@ export class Voice {
   isBlocked = $state(false)
   /** What the user should know about the microphone. */
   notice = $state('')
+  /** What the camera shows. It is off on every arrival, and there is none then (VOC-5). */
+  camera = $state.raw<MediaStream>()
+  /** Whether the browser is asking the user for the camera. */
+  isAskingForCamera = $state(false)
+  /** What the user should know about the camera. */
+  cameraNotice = $state('')
+  /** The video in each slot. */
+  pictures = $state.raw<MediaStream[]>([])
   /** Kept until the page is closed, also for those who leave and come back. */
   #volumes = new SvelteMap<string, PersonalVolume>()
   #surroundings: Surroundings
   #settings: VoiceSettings | undefined
   #link: RTCPeerConnection | undefined
-  #sender: RTCRtpSender | undefined
+  #microphoneSender: RTCRtpSender | undefined
+  #cameraSender: RTCRtpSender | undefined
   /**
    * One for each slot. The browser can only take a voice out of what the microphone picks
    * up if a plain element plays it (VOC-11).
    */
   #speakers: HTMLAudioElement[] = []
+  /** How loud the voice in each slot is. */
+  #levels: VoiceLevel[] = []
+  #microphoneLevel: MicrophoneLevel | undefined
+  #speaking = new Speaking()
+  #speakingAt = 0
   #timer: ReturnType<typeof setTimeout> | undefined
   #microphone: MediaStreamTrack | undefined
   /** Changes when an answer about the microphone comes too late to be of use. */
   #request = 0
+  /** The same for the camera. */
+  #cameraRequest = 0
 
   constructor(surroundings: Surroundings) {
     this.#surroundings = surroundings
@@ -86,16 +119,19 @@ export class Voice {
     this.#connect()
   }
 
-  /** Ends everything at the end of a visit, and lets go of the microphone. */
+  /** Ends everything at the end of a visit, and lets go of the microphone and the camera. */
   close() {
     this.#settings = undefined
     this.#disconnect()
     this.mute()
     this.#microphone?.stop()
     this.#microphone = undefined
+    this.#microphoneLevel?.close()
+    this.#microphoneLevel = undefined
+    this.turnOffCamera()
     this.connections = []
     this.isInterrupted = this.isBlocked = false
-    this.notice = ''
+    this.notice = this.cameraNotice = ''
   }
 
   /** Takes the answer of the service to the last offer. */
@@ -122,16 +158,24 @@ export class Voice {
     if (this.#microphone?.readyState !== 'live') {
       const request = ++this.#request
       this.isAsking = true
-      const track = await this.#askForMicrophone()
+      const { track, problem } = await open('microphone')
       // The visit has ended in the meantime, or the user is away.
       if (request !== this.#request) return track?.stop()
       this.isAsking = false
-      if (!track) return
+      if (!track) {
+        this.notice = problem
+        return
+      }
+      track.addEventListener('ended', () => {
+        if (track === this.#microphone) this.mute('Your microphone was disconnected.')
+      })
       this.#microphone = track
+      this.#microphoneLevel?.close()
+      this.#microphoneLevel = new MicrophoneLevel(track)
     }
     this.#microphone!.enabled = true
     this.isMuted = false
-    this.#send(this.#microphone!)
+    this.#send(this.#microphoneSender, this.#microphone!)
   }
 
   /** From here on, nothing from the microphone leaves this computer. */
@@ -142,7 +186,62 @@ export class Voice {
     this.isMuted = true
     this.notice = notice
     if (this.#microphone) this.#microphone.enabled = false
-    this.#send(null)
+    this.#send(this.#microphoneSender, null)
+  }
+
+  /** Turns the camera on or off. The browser asks the user the first time. */
+  async toggleCamera() {
+    if (this.camera) return this.turnOffCamera()
+    if (this.isAskingForCamera) return
+    this.cameraNotice = ''
+    const request = ++this.#cameraRequest
+    this.isAskingForCamera = true
+    const { track, problem } = await open('camera')
+    // The visit has ended in the meantime, or the user is away.
+    if (request !== this.#cameraRequest) return track?.stop()
+    this.isAskingForCamera = false
+    if (!track) {
+      this.cameraNotice = problem
+      return
+    }
+    const camera = new MediaStream([track])
+    track.addEventListener('ended', () => {
+      if (camera === this.camera) this.turnOffCamera('Your camera was disconnected.')
+    })
+    this.camera = camera
+    this.#send(this.#cameraSender, track)
+    this.#surroundings.setCamera(true)
+  }
+
+  /** Lets go of the camera, so that its light goes out too. */
+  turnOffCamera(notice = '') {
+    this.#cameraRequest++
+    this.isAskingForCamera = false
+    if (!this.camera) return
+    for (const track of this.camera.getTracks()) track.stop()
+    this.camera = undefined
+    this.cameraNotice = notice
+    this.#send(this.#cameraSender, null)
+    this.#surroundings.setCamera(false)
+  }
+
+  /** Everyone who the user hears speaking now, and the user, by username (VOC-7). */
+  get speaking(): ReadonlySet<string> {
+    return this.#speaking.usernames
+  }
+
+  /** Finds out who is speaking. Call this for every picture of the map. */
+  updateSpeaking(now: number) {
+    if (now - this.#speakingAt < SPEAKING_MS) return
+    this.#speakingAt = now
+    const levels = this.connections.map(({ username, slot }): [string, number] => [
+      username,
+      this.#levels[slot]?.read() ?? 0,
+    ])
+    if (!this.isMuted && this.#microphoneLevel) {
+      levels.push([this.#surroundings.username(), this.#microphoneLevel.read()])
+    }
+    this.#speaking.update(levels, now)
   }
 
   /**
@@ -200,9 +299,12 @@ export class Voice {
     const link = new RTCPeerConnection({ bundlePolicy: 'max-bundle' })
     this.#link = link
     // The service counts the slots in this order.
-    this.#sender = link.addTransceiver('audio', { direction: 'sendonly' }).sender
-    this.#speakers = Array.from({ length: this.#settings.slots }, () => {
+    this.#microphoneSender = link.addTransceiver('audio', { direction: 'sendonly' }).sender
+    const { slots } = this.#settings
+    this.#levels = []
+    this.#speakers = Array.from({ length: slots }, () => {
       const { receiver } = link.addTransceiver('audio', { direction: 'recvonly' })
+      this.#levels.push(new VoiceLevel(receiver))
       const speaker = new Audio()
       speaker.volume = 0
       speaker.srcObject = new MediaStream([receiver.track])
@@ -212,9 +314,17 @@ export class Voice {
       })
       return speaker
     })
+    this.#cameraSender = addVideo(link, {
+      direction: 'sendonly',
+      sendEncodings: [CAMERA_LIMITS],
+    }).sender
+    this.pictures = Array.from({ length: slots }, () => {
+      return new MediaStream([addVideo(link, { direction: 'recvonly' }).receiver.track])
+    })
     this.updateVolumes()
     this.#play()
-    if (!this.isMuted) this.#send(this.#microphone!)
+    if (!this.isMuted) this.#send(this.#microphoneSender, this.#microphone!)
+    if (this.camera) this.#send(this.#cameraSender, this.camera.getVideoTracks()[0]!)
 
     link.addEventListener('connectionstatechange', () => {
       if (link !== this.#link) return
@@ -241,9 +351,11 @@ export class Voice {
   #disconnect() {
     clearTimeout(this.#timer)
     this.#link?.close()
-    this.#link = this.#sender = undefined
+    this.#link = this.#microphoneSender = this.#cameraSender = undefined
     for (const speaker of this.#speakers) speaker.srcObject = null
     this.#speakers = []
+    this.#levels = []
+    this.pictures = []
   }
 
   /** Makes a new connection after a while, unless this one works again by then. */
@@ -253,9 +365,9 @@ export class Voice {
     this.#timer = setTimeout(() => this.#connect(), wait)
   }
 
-  #send(track: MediaStreamTrack | null) {
+  #send(sender: RTCRtpSender | undefined, track: MediaStreamTrack | null) {
     // It only fails if the connection is closed, and the next one starts with the track.
-    this.#sender?.replaceTrack(track).catch(() => {})
+    sender?.replaceTrack(track).catch(() => {})
   }
 
   #play() {
@@ -268,28 +380,14 @@ export class Voice {
       })
     }
   }
+}
 
-  async #askForMicrophone(): Promise<MediaStreamTrack | undefined> {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      })
-      const track = stream.getAudioTracks()[0]!
-      track.addEventListener('ended', () => {
-        if (track === this.#microphone) this.mute('Your microphone was disconnected.')
-      })
-      return track
-    } catch (error) {
-      const { name } = error as DOMException
-      if (name === 'NotAllowedError') {
-        this.notice =
-          'The browser does not let the lounge use your microphone. Allow it for this page in the browser, and then unmute again. You can hear others without it.'
-      } else if (name === 'NotFoundError') {
-        this.notice = 'No microphone was found. You can hear others without one.'
-      } else {
-        this.notice = 'Your microphone does not work now. Another app may be using it.'
-      }
-      return undefined
-    }
-  }
+/** Adds a line for video to a connection. */
+function addVideo(link: RTCPeerConnection, init: RTCRtpTransceiverInit): RTCRtpTransceiver {
+  const transceiver = link.addTransceiver('video', init)
+  // The service only knows this one. With all others, the offer would be three times as long.
+  const { codecs } = RTCRtpReceiver.getCapabilities('video')!
+  const wanted = ['video/VP8', 'video/rtx']
+  transceiver.setCodecPreferences(codecs.filter(({ mimeType }) => wanted.includes(mimeType)))
+  return transceiver
 }

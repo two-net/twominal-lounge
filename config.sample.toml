@@ -68,16 +68,16 @@ database.password = ""
 # Days that lounge and direct messages are kept
 #chat.retention_days = 30
 
-# Public IP address of this server. Browsers send voice straight to it, and not
-# through the https address.
+# Public IP address of this server. Browsers send voice and video straight to it,
+# and not through the https address.
 #
 # If it is empty, the service uses the address of the computer that it runs on. That
 # is wrong inside a container, and behind a router. The log says at each start which
 # address is used.
 #voice.address = ""
 
-# Port for voice. Browsers have to reach it from the internet, both with UDP and with
-# TCP. Must not be the same as server.port
+# Port for voice and video. Browsers have to reach it from the internet, both with UDP
+# and with TCP. Must not be the same as server.port
 #voice.port = 8081
 
 # Distance up to which voices are at full volume. Must be below voice.range_tiles

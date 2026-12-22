@@ -22,8 +22,8 @@ services:
     ports:
       # Only for the https proxy on this server.
       - 127.0.0.1:8080:8080
-      # For everyone, because voice does not go through the proxy. The same port as
-      # voice.port in config.toml
+      # For everyone, because voice and video do not go through the proxy. The same port
+      # as voice.port in config.toml
       - 8081:8081/udp
       - 8081:8081/tcp
     volumes:

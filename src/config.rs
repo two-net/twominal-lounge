@@ -89,10 +89,10 @@ pub struct Chat {
 
 #[derive(Debug, PartialEq)]
 pub struct Voice {
-    /// The public address of this service, which browsers send voice to. If it is not set,
-    /// that is the address of this computer.
+    /// The public address of this service, which browsers send voice and video to. If it is
+    /// not set, that is the address of this computer.
     pub address: Option<IpAddr>,
-    /// Port for voice, for both UDP and TCP. Never the same as `server.port`.
+    /// Port for voice and video, for both UDP and TCP. Never the same as `server.port`.
     pub port: u16,
     /// Distance up to which voices are at full volume. Always less than
     /// `range_tiles`.

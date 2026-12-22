@@ -4,7 +4,7 @@
 mod service;
 mod support;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use service::{LiveConnection, Service, next_of_any_kind, next_with_voice};
 use str0m::change::{SdpAnswer, SdpPendingOffer};
-use str0m::media::{Direction, MediaKind, Mid};
+use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::{Protocol, Receive, TcpType};
 use str0m::rtp::{ExtensionValues, RtpWrite};
 use str0m::{Candidate, Event, Input, Output, Rtc};
@@ -32,6 +32,9 @@ const SECOND: Duration = Duration::from_secs(1);
 
 /// How often browsers send a packet with voice.
 const PACKET_TIME: Duration = Duration::from_millis(20);
+
+/// How often the app sends a picture. Each one has two packets here.
+const PICTURE_TIME: Duration = Duration::from_millis(66);
 
 /// Long enough for everything that is on its way.
 const MOMENT: Duration = Duration::from_millis(300);
@@ -85,26 +88,51 @@ fn read_all(mut reader: OwnedReadHalf) -> tokio::sync::mpsc::Receiver<Vec<u8>> {
     receiver
 }
 
-/// What someone has heard, counted for each slot, and what came through the network.
+/// What someone has heard and seen, counted for each slot, and what came through the
+/// network.
 #[derive(Debug, Clone, Default)]
 struct Heard {
     is_connected: bool,
     /// How many packets there were from each voice, by slot and by what was said.
     voices: HashMap<(usize, u8), usize>,
-    /// The largest gap between two numbers in a slot.
+    /// The same for packets with video.
+    videos: HashMap<(usize, u8), usize>,
+    /// Whose video has begun in which slot, and whether that was with a keyframe.
+    video_starts: Vec<(usize, u8, bool)>,
+    /// The numbers of all packets with video in each slot.
+    video_numbers: HashMap<usize, BTreeSet<u64>>,
+    /// How many times this app was asked for a keyframe.
+    keyframes_asked: usize,
+    /// The largest gap between two numbers in a slot for voice.
     largest_gap: u64,
-    /// Every packet with voice, also if it could not be read.
-    voice_packets: usize,
-    /// How long the latest voice has been on its way.
-    delay: Duration,
+    /// Every packet with voice or video, also if it could not be read.
+    packets: usize,
+    /// How long each packet with voice has been on its way.
+    delays: Vec<Duration>,
+    /// How far the time in the latest packet with voice is behind the clock, since the first
+    /// one in its slot. Browsers wait that long before they play it.
+    lag: Duration,
 }
 
-/// The voice part of an app. What it sends is one byte, so that others can tell who it was,
-/// and then when that was.
+/// What an app does at the moment.
+#[derive(Debug, Clone, Copy, Default)]
+struct Controls {
+    /// Whether to send voice, and how loud.
+    microphone: Option<i8>,
+    has_camera: bool,
+    /// How much a packet with video has apart from what the tests need.
+    video_bytes: usize,
+    /// Whether the network loses some of what the app should receive.
+    loses_packets: bool,
+    /// Whether the app keeps asking for keyframes, which no browser does.
+    demands_keyframes: bool,
+}
+
+/// The voice and video part of an app. What it says is one byte, so that others can tell who
+/// it was, and then when that was. Its video has the same byte after what belongs to VP8.
 struct Talker {
     state: tokio::sync::watch::Receiver<Heard>,
-    /// Whether to send, and how loud.
-    microphone: tokio::sync::watch::Sender<Option<i8>>,
+    controls: tokio::sync::watch::Sender<Controls>,
     task: JoinHandle<()>,
 }
 
@@ -121,17 +149,24 @@ fn clock() -> Duration {
 }
 
 impl Talker {
-    /// Connects as an app does, with a line for the microphone and one for each slot.
+    /// Connects as an app does, with a line for the microphone and one for each slot, and
+    /// then the same for video.
     async fn open(app: &mut LiveConnection, name: u8, slots: usize, proto: Protocol) -> Self {
         let mut rtc = Rtc::builder()
             .set_rtp_mode(true)
             .clear_codecs()
             .enable_opus(true, false)
+            .enable_vp8(true)
             .build(Instant::now());
         let mut change = rtc.sdp_api();
-        let mut add = |direction| change.add_media(MediaKind::Audio, direction, None, None, None);
-        let microphone = add(Direction::SendOnly);
-        let slots: Vec<Mid> = (0..slots).map(|_| add(Direction::RecvOnly)).collect();
+        let mut add = |kind| {
+            let mut add = |direction| change.add_media(kind, direction, None, None, None);
+            let own = add(Direction::SendOnly);
+            let slots: Vec<Mid> = (0..slots).map(|_| add(Direction::RecvOnly)).collect();
+            (own, slots)
+        };
+        let (microphone, voices) = add(MediaKind::Audio);
+        let (camera, videos) = add(MediaKind::Video);
         let (offer, pending) = change.apply().unwrap();
 
         let offer = json!({ "type": "open_voice", "offer": offer.to_sdp_string() });
@@ -143,17 +178,19 @@ impl Talker {
             }
         };
         let (state, receiver) = tokio::sync::watch::channel(Heard::default());
-        let (sender, level) = tokio::sync::watch::channel(None);
+        let (sender, controls) = tokio::sync::watch::channel(Controls::default());
         let line = Line {
             name,
             microphone,
-            slots,
-            level,
+            voices,
+            camera,
+            videos,
+            controls,
             state,
         };
         Self {
             state: receiver,
-            microphone: sender,
+            controls: sender,
             task: tokio::spawn(line.run(rtc, pending, answer, proto)),
         }
     }
@@ -164,11 +201,19 @@ impl Talker {
     }
 
     fn talk(&self) {
-        self.microphone.send_replace(Some(-20));
+        self.talk_at(-20);
+    }
+
+    fn talk_at(&self, level: i8) {
+        self.controls.send_modify(|c| c.microphone = Some(level));
     }
 
     fn mute(&self) {
-        self.microphone.send_replace(None);
+        self.controls.send_modify(|c| c.microphone = None);
+    }
+
+    fn turn_camera(&self, is_on: bool) {
+        self.controls.send_modify(|c| c.has_camera = is_on);
     }
 
     fn heard(&self) -> Heard {
@@ -180,11 +225,18 @@ impl Talker {
         let before = self.heard();
         sleep(25 * PACKET_TIME).await;
         let mut heard = self.heard();
-        heard.voice_packets -= before.voice_packets;
-        for (voice, count) in before.voices {
-            *heard.voices.get_mut(&voice).unwrap() -= count;
+        heard.packets -= before.packets;
+        heard.keyframes_asked -= before.keyframes_asked;
+        heard.video_starts.drain(..before.video_starts.len());
+        for (counts, before) in [
+            (&mut heard.voices, before.voices),
+            (&mut heard.videos, before.videos),
+        ] {
+            for (from, count) in before {
+                *counts.get_mut(&from).unwrap() -= count;
+            }
+            counts.retain(|_, count| *count > 0);
         }
-        heard.voices.retain(|_, count| *count > 0);
         heard
     }
 }
@@ -193,8 +245,10 @@ impl Talker {
 struct Line {
     name: u8,
     microphone: Mid,
-    slots: Vec<Mid>,
-    level: tokio::sync::watch::Receiver<Option<i8>>,
+    voices: Vec<Mid>,
+    camera: Mid,
+    videos: Vec<Mid>,
+    controls: tokio::sync::watch::Receiver<Controls>,
     state: tokio::sync::watch::Sender<Heard>,
 }
 
@@ -242,9 +296,18 @@ impl Line {
         rtc.sdp_api().accept_answer(pending, answer).unwrap();
 
         let mut last_numbers: HashMap<Mid, u64> = HashMap::new();
-        // Close to where the number in the packets starts again from 0.
+        let mut first_times = HashMap::new();
+        // Close to where the number in the packets starts again from 0. The time in them comes
+        // from the number, so it stands still while the user is muted, as in some browsers.
         let mut number = 65_500;
         let mut next_packet = tokio::time::Instant::now();
+        let mut video_number = 65_500;
+        let mut next_picture = next_packet;
+        // Only the first picture is a keyframe, until someone asks for another one.
+        let mut is_keyframe = true;
+        // Who is in each slot for video.
+        let mut seen = HashMap::new();
+        let mut arrived = 0;
         loop {
             let next = loop {
                 match rtc.poll_output().unwrap() {
@@ -255,35 +318,71 @@ impl Line {
                     Output::Event(Event::Connected) => {
                         self.state.send_modify(|heard| heard.is_connected = true);
                     }
+                    Output::Event(Event::KeyframeRequest(request)) => {
+                        assert_eq!(request.mid, self.camera);
+                        is_keyframe = true;
+                        self.state.send_modify(|heard| heard.keyframes_asked += 1);
+                    }
                     Output::Event(Event::RtpPacket(packet)) => {
-                        let mid = rtc
-                            .direct_api()
-                            .stream_rx(&packet.header.ssrc)
-                            .unwrap()
-                            .mid();
-                        let slot = self.slots.iter().position(|slot| *slot == mid).unwrap();
+                        let mut api = rtc.direct_api();
+                        let stream = api.stream_rx(&packet.header.ssrc).unwrap();
+                        let mid = stream.mid();
+                        if let Some(slot) = self.videos.iter().position(|slot| *slot == mid) {
+                            if self.controls.borrow().demands_keyframes {
+                                stream.request_keyframe(KeyframeRequestKind::Pli);
+                            }
+                            let [descriptor, header, name, ..] = *packet.payload else {
+                                panic!("{packet:?}");
+                            };
+                            // A picture ends with its last packet, and only there.
+                            assert_eq!(packet.header.marker, descriptor == 0);
+                            let is_new = seen.insert(slot, name) != Some(name);
+                            self.state.send_modify(|heard| {
+                                *heard.videos.entry((slot, name)).or_default() += 1;
+                                let numbers = heard.video_numbers.entry(slot).or_default();
+                                assert!(numbers.insert(*packet.seq_no), "{packet:?}");
+                                if is_new {
+                                    let is_keyframe = (descriptor, header) == (0x10, 0);
+                                    heard.video_starts.push((slot, name, is_keyframe));
+                                }
+                            });
+                            continue;
+                        }
+                        let slot = self.voices.iter().position(|slot| *slot == mid).unwrap();
                         let last = last_numbers.insert(mid, *packet.seq_no);
                         let gap = last.map_or(1, |last| *packet.seq_no - last);
                         let said_at = packet.payload[1..].try_into().unwrap();
                         let said_at = Duration::from_micros(u64::from_be_bytes(said_at));
+                        let time = packet.header.timestamp;
+                        let (start, first_time) =
+                            *first_times.entry(mid).or_insert((clock(), time));
+                        let ms = time.wrapping_sub(first_time) / 48;
+                        let passed = Duration::from_millis(ms.into());
+                        let lag = (clock() - start).saturating_sub(passed);
                         self.state.send_modify(|heard| {
                             *heard.voices.entry((slot, packet.payload[0])).or_default() += 1;
                             heard.largest_gap = heard.largest_gap.max(gap);
-                            heard.delay = clock() - said_at;
+                            heard.delays.push(clock() - said_at);
+                            heard.lag = lag;
                         });
                     }
                     Output::Event(_) => {}
                 }
             };
-            let level = *self.level.borrow_and_update();
+            let controls = *self.controls.borrow_and_update();
+            let is_connected = rtc.is_connected();
             tokio::select! {
-                Ok(()) = self.level.changed() => {}
+                Ok(()) = self.controls.changed() => {}
                 packet = socket.receive() => {
-                    // Voice is the only kind that starts with these bits, apart from reports
-                    // about it (RFC 5761).
-                    let is_voice = packet[0] >> 6 == 2 && !(192..224).contains(&packet[1]);
-                    if is_voice {
-                        self.state.send_modify(|heard| heard.voice_packets += 1);
+                    // Voice and video are the only kinds that start with these bits, apart
+                    // from reports about them (RFC 5761).
+                    let is_media = packet[0] >> 6 == 2 && !(192..224).contains(&packet[1]);
+                    if is_media {
+                        self.state.send_modify(|heard| heard.packets += 1);
+                        arrived += 1;
+                        if controls.loses_packets && arrived % 10 == 0 {
+                            continue;
+                        }
                     }
                     let contents = packet.as_slice().try_into().unwrap();
                     let receive = Receive { proto, source: service, destination: own, contents };
@@ -292,7 +391,27 @@ impl Line {
                 () = sleep_until(next.into()) => {
                     rtc.handle_input(Input::Timeout(Instant::now())).unwrap();
                 }
-                () = sleep_until(next_packet), if level.is_some() && rtc.is_connected() => {
+                () = sleep_until(next_picture), if controls.has_camera && is_connected => {
+                    next_picture = next_picture.max(tokio::time::Instant::now() - PICTURE_TIME);
+                    next_picture += PICTURE_TIME;
+                    let format = rtc.media(self.camera).unwrap().remote_pts()[0];
+                    let time = (video_number as u32 / 2).wrapping_mul(6000);
+                    // Whether a picture begins here (RFC 7741)
+                    for descriptor in [0x10, 0] {
+                        video_number += 1;
+                        // The last bit says that this is not a keyframe.
+                        let mut payload = vec![descriptor, u8::from(!is_keyframe), self.name];
+                        payload.resize(3 + controls.video_bytes, 0);
+                        let number = video_number.into();
+                        let write = RtpWrite::new(format, number, time, Instant::now(), payload);
+                        let write = write.marker(descriptor == 0).nackable(true);
+                        let mut api = rtc.direct_api();
+                        let stream = api.stream_tx_by_mid(self.camera, None).unwrap();
+                        stream.write_rtp(write);
+                    }
+                    is_keyframe = false;
+                }
+                () = sleep_until(next_packet), if controls.microphone.is_some() && is_connected => {
                     next_packet = next_packet.max(tokio::time::Instant::now() - PACKET_TIME);
                     next_packet += PACKET_TIME;
                     number += 1;
@@ -301,7 +420,7 @@ impl Line {
                     let said_at = clock().as_micros() as u64;
                     let payload = [&[self.name], &said_at.to_be_bytes()[..]].concat();
                     let level = ExtensionValues {
-                        audio_level: level,
+                        audio_level: controls.microphone,
                         voice_activity: Some(true),
                         ..Default::default()
                     };
@@ -365,6 +484,24 @@ impl User {
     /// The names of those who the app was told last that the user is connected to, with
     /// their slots.
     async fn connected(&mut self) -> Vec<(u8, usize)> {
+        let latest = self.latest_connected().await;
+        latest.iter().map(name_and_slot).collect()
+    }
+
+    /// The names of those among them who have the camera on.
+    async fn cameras(&mut self) -> Vec<u8> {
+        let latest = self.latest_connected().await;
+        let cameras = latest.iter().filter(|person| person["has_camera"] == true);
+        cameras.map(|person| name_and_slot(person).0).collect()
+    }
+
+    /// Turns the camera on or off, and tells the service about it.
+    async fn turn_camera(&mut self, is_on: bool) {
+        send(&mut self.app, json!({ "type": "camera", "is_on": is_on })).await;
+        self.voice.turn_camera(is_on);
+    }
+
+    async fn latest_connected(&mut self) -> Vec<Value> {
         let mut latest = Vec::new();
         while let Ok(message) = timeout(MOMENT, next_with_voice(&mut self.app)).await {
             assert_ne!(message["type"], "put_back", "{message}");
@@ -372,13 +509,14 @@ impl User {
                 latest = message["people"].as_array().unwrap().clone();
             }
         }
-        let name = |person: &Value| {
-            let username = person["username"].as_str().unwrap();
-            let slot = person["slot"].as_u64().unwrap();
-            (*username.as_bytes().last().unwrap(), slot as usize)
-        };
-        latest.iter().map(name).collect()
+        latest
     }
+}
+
+fn name_and_slot(person: &Value) -> (u8, usize) {
+    let username = person["username"].as_str().unwrap();
+    let slot = person["slot"].as_u64().unwrap();
+    (*username.as_bytes().last().unwrap(), slot as usize)
 }
 
 /// Two people meet at the entrance, talk, and walk apart.
@@ -401,10 +539,11 @@ async fn meet_and_part(service: &Service, proto: Protocol) {
     assert!((20..=30).contains(&count), "{heard:?}");
     assert_eq!(heard.largest_gap, 1);
     // The relay itself hardly takes any time (PRF-2).
-    assert!(heard.delay < Duration::from_millis(50), "{heard:?}");
+    let delay = heard.delays.last().unwrap();
+    assert!(*delay < Duration::from_millis(50), "{heard:?}");
     // Nothing at all is sent to someone who is not connected (SEC-3), or back to the user.
-    assert_eq!(far.voice.heard().voice_packets, 0);
-    assert_eq!(one.voice.heard().voice_packets, 0);
+    assert_eq!(far.voice.heard().packets, 0);
+    assert_eq!(one.voice.heard().packets, 0);
 
     // Both can talk at the same time.
     two.voice.talk();
@@ -428,7 +567,7 @@ async fn meet_and_part(service: &Service, proto: Protocol) {
     sleep(MOMENT).await;
     for user in [&one, &two] {
         let heard = user.voice.listen().await;
-        assert_eq!(heard.voice_packets, 0, "{heard:?}");
+        assert_eq!(heard.packets, 0, "{heard:?}");
     }
     let (one_connected, two_connected) = tokio::join!(one.connected(), two.connected());
     assert_eq!(one_connected, []);
@@ -444,10 +583,10 @@ async fn meet_and_part(service: &Service, proto: Protocol) {
     // Nobody hears someone who has left, or who has muted the microphone.
     two.voice.mute();
     sleep(MOMENT).await;
-    assert_eq!(one.voice.listen().await.voice_packets, 0);
+    assert_eq!(one.voice.listen().await.packets, 0);
     drop(one.app);
     sleep(MOMENT).await;
-    assert_eq!(two.voice.listen().await.voice_packets, 0);
+    assert_eq!(two.voice.listen().await.packets, 0);
 }
 
 const CONFIG: &str = "voice.max_people = 5";
@@ -462,6 +601,148 @@ async fn people_talk_while_they_are_near_each_other() {
 async fn people_talk_from_a_network_that_only_lets_tcp_through() {
     let service = Service::start("voice_tcp", CONFIG).await;
     meet_and_part(&service, Protocol::Tcp).await;
+}
+
+#[tokio::test]
+async fn nobody_is_heard_late_after_they_were_muted() {
+    let service = Service::start("voice_muted", CONFIG).await;
+    let one = User::enter(&service, b'1', Protocol::Udp).await;
+    let two = User::enter(&service, b'2', Protocol::Udp).await;
+    for _ in 0..2 {
+        one.voice.talk();
+        let heard = two.voice.listen().await;
+        assert!(heard.voices[&(0, b'1')] >= 20, "{heard:?}");
+        assert_eq!(heard.largest_gap, 1);
+        assert!(heard.lag < Duration::from_millis(100), "{heard:?}");
+        one.voice.mute();
+        sleep(SECOND).await;
+    }
+}
+
+/// Two people meet at the entrance and turn their cameras on. A third one comes nearer, and
+/// then the first one walks away.
+async fn see_each_other(service: &Service, proto: Protocol) {
+    let mut one = User::enter(service, b'1', proto).await;
+    let mut two = User::enter(service, b'2', proto).await;
+    let mut far = User::enter(service, b'3', proto).await;
+    one.turn_camera(true).await;
+    let (two_cameras, far_cameras) = tokio::join!(two.cameras(), far.cameras());
+    assert_eq!(two_cameras, *b"1");
+    assert_eq!(far_cameras, *b"");
+
+    let heard = two.voice.listen().await;
+    let count = heard.videos[&(0, b'1')];
+    assert!((10..=20).contains(&count), "{heard:?}");
+    assert_eq!(two.voice.heard().video_starts, [(0, b'1', true)]);
+    // Nothing at all is sent to someone who is not connected (SEC-3), or back to the user.
+    assert_eq!(far.voice.heard().packets, 0);
+    assert_eq!(one.voice.heard().packets, 0);
+    assert_eq!(one.voice.heard().keyframes_asked, 0);
+
+    // Someone who comes later needs a keyframe, and does not get anything before it.
+    let (x, y) = (one.x, one.y);
+    far.walk(x + 5, y).await;
+    sleep(SECOND).await;
+    let slot = far
+        .connected()
+        .await
+        .iter()
+        .find(|c| c.0 == b'1')
+        .unwrap()
+        .1;
+    assert_eq!(far.voice.heard().video_starts, [(slot, b'1', true)]);
+    assert!((1..=3).contains(&one.voice.heard().keyframes_asked));
+
+    // Everyone can have the camera on, and talk at the same time.
+    two.turn_camera(true).await;
+    one.voice.talk();
+    let heard = one.voice.listen().await;
+    assert_eq!(heard.videos.keys().collect::<Vec<_>>(), [&(0, b'2')]);
+    let heard = far.voice.listen().await;
+    assert_eq!(
+        (heard.voices.len(), heard.videos.len()),
+        (1, 2),
+        "{heard:?}"
+    );
+    assert!(heard.voices[&(slot, b'1')] >= 20, "{heard:?}");
+    assert!(heard.videos[&(slot, b'1')] >= 10, "{heard:?}");
+    two.turn_camera(false).await;
+
+    // The first one walks out of range.
+    one.walk(x, y - 6).await;
+    sleep(MOMENT).await;
+    for user in [&one, &two, &far] {
+        let heard = user.voice.listen().await;
+        assert_eq!(heard.packets, 0, "{heard:?}");
+    }
+
+    // They meet again, in another slot.
+    one.walk(x, y - 4).await;
+    sleep(SECOND).await;
+    assert_eq!(two.cameras().await, *b"1");
+    let heard = two.voice.listen().await;
+    assert!(heard.videos[&(2, b'1')] >= 10, "{heard:?}");
+    assert_eq!(two.voice.heard().video_starts[1..], [(2, b'1', true)]);
+    // It is one stream without gaps for the app, whatever was left out in between.
+    for user in [&two, &far] {
+        for numbers in user.voice.heard().video_numbers.values() {
+            let (first, last) = (numbers.first().unwrap(), numbers.last().unwrap());
+            assert_eq!(numbers.len() as u64, last - first + 1);
+        }
+    }
+
+    one.turn_camera(false).await;
+    one.voice.mute();
+    assert_eq!(two.cameras().await, *b"");
+    assert_eq!(two.voice.listen().await.packets, 0);
+}
+
+#[tokio::test]
+async fn people_see_each_other_while_they_are_near() {
+    let service = Service::start("video_udp", CONFIG).await;
+    see_each_other(&service, Protocol::Udp).await;
+}
+
+#[tokio::test]
+async fn people_see_each_other_from_a_network_that_only_lets_tcp_through() {
+    let service = Service::start("video_tcp", CONFIG).await;
+    see_each_other(&service, Protocol::Tcp).await;
+}
+
+#[tokio::test]
+async fn lost_packets_of_video_are_sent_again() {
+    let service = Service::start("video_loss", CONFIG).await;
+    let one = User::enter(&service, b'1', Protocol::Udp).await;
+    let two = User::enter(&service, b'2', Protocol::Udp).await;
+    two.voice.controls.send_modify(|c| c.loses_packets = true);
+    one.voice.turn_camera(true);
+    one.voice.talk();
+    sleep(3 * SECOND).await;
+    let heard = two.voice.heard();
+    // Lost sound is of no use any more when it could come again.
+    assert!(heard.largest_gap > 1, "{heard:?}");
+    let numbers = &heard.video_numbers[&0];
+    // The last ones can still be on their way.
+    let expected: Vec<_> = (1..=numbers.last().unwrap() - 15).collect();
+    assert!(expected.len() > 50, "{heard:?}");
+    let arrived: Vec<_> = numbers.iter().copied().take(expected.len()).collect();
+    assert_eq!(arrived, expected);
+}
+
+/// Each keyframe costs the one who sends it, and everyone who sees them.
+#[tokio::test]
+async fn nobody_can_force_others_to_send_many_keyframes() {
+    let service = Service::start("video_keyframes", CONFIG).await;
+    let one = User::enter(&service, b'1', Protocol::Udp).await;
+    let two = User::enter(&service, b'2', Protocol::Udp).await;
+    two.voice
+        .controls
+        .send_modify(|c| c.demands_keyframes = true);
+    one.voice.turn_camera(true);
+    sleep(3 * SECOND).await;
+    let asked = one.voice.heard().keyframes_asked;
+    assert!((2..=7).contains(&asked), "{asked}");
+    assert!(two.voice.listen().await.videos[&(0, b'1')] >= 10);
 }
 
 #[tokio::test]
@@ -485,7 +766,7 @@ async fn a_wall_and_a_block_keep_voices_out() {
     }
     assert_eq!(one.connected().await, []);
     assert_eq!(two.connected().await, [(b'3', 0)]);
-    assert_eq!(one.voice.listen().await.voice_packets, 0);
+    assert_eq!(one.voice.listen().await.packets, 0);
     let heard = two.voice.listen().await;
     assert!(!heard.voices.keys().any(|&(_, name)| name == b'1'));
 
@@ -502,8 +783,8 @@ async fn a_wall_and_a_block_keep_voices_out() {
     // 2 tiles apart, but on both sides of the wall.
     assert_eq!((three.x, three.y, two.x, two.y), (36, 32, 38, 30));
     sleep(MOMENT).await;
-    assert_eq!(two.voice.listen().await.voice_packets, 0);
-    assert_eq!(three.voice.listen().await.voice_packets, 0);
+    assert_eq!(two.voice.listen().await.packets, 0);
+    assert_eq!(three.voice.listen().await.packets, 0);
     assert_eq!(two.connected().await, []);
     assert_eq!(three.connected().await, []);
 }
@@ -514,7 +795,7 @@ async fn a_new_connection_replaces_the_last_one() {
     let mut one = User::enter(&service, b'1', Protocol::Udp).await;
     let two = User::enter(&service, b'2', Protocol::Udp).await;
     two.voice.talk();
-    assert!(one.voice.listen().await.voice_packets >= 20);
+    assert!(one.voice.listen().await.packets >= 20);
 
     // The app has lost its connection, and makes a new one.
     let last = std::mem::replace(
@@ -524,7 +805,7 @@ async fn a_new_connection_replaces_the_last_one() {
     one.voice.connected().await;
     let heard = one.voice.listen().await;
     assert!(heard.voices[&(0, b'2')] >= 20, "{heard:?}");
-    assert_eq!(last.listen().await.voice_packets, 0);
+    assert_eq!(last.listen().await.packets, 0);
 }
 
 /// Strangers can send anything to the port for voice.
@@ -584,7 +865,7 @@ async fn nobody_is_away_while_they_talk() {
     let mut quiet = User::enter(&service, b'2', Protocol::Udp).await;
     talking.voice.talk();
     // This is only noise.
-    quiet.voice.microphone.send_replace(Some(-70));
+    quiet.voice.talk_at(-70);
 
     let end = Instant::now() + 63 * SECOND;
     let (status, quiet_status) = tokio::join!(
@@ -599,4 +880,88 @@ async fn nobody_is_away_while_they_talk() {
     let end = Instant::now() + 2 * SECOND;
     let status = status_until(&mut quiet.app, "user_2", end).await;
     assert_eq!(status.as_deref(), Some("available"));
+}
+
+/// Everyone in a full lounge talks with the camera on, at the rates of the web app, and is
+/// connected to as many others as possible (PRF-2, PRF-7). They all need a connection of their
+/// own, so allow enough of them with `ulimit -n 4096`. Then run this with `--release` and
+/// `-- --ignored --nocapture`, on Linux, because macOS can be too slow at sending packets.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "this measures and does not check anything"]
+async fn how_a_full_lounge_sounds() {
+    let service = Service::start("voice_full", "").await;
+    let enter = async |name: u8| {
+        let response = service
+            .sign_up_from(
+                &format!("198.51.100.{name}"),
+                &format!("user_{name}"),
+                service::PASSWORD,
+            )
+            .await;
+        let cookie = service::cookie(&response);
+        service
+            .change_appearance(&cookie, &service::appearance())
+            .await;
+        User::enter_from(&service, &cookie, name, Protocol::Udp).await
+    };
+    let mut users = Vec::new();
+    for names in (0..200).collect::<Vec<u8>>().chunks(20) {
+        users.extend(futures_util::future::join_all(names.iter().map(|&name| enter(name))).await);
+    }
+    let mut voices = Vec::new();
+    for User { mut app, voice, .. } in users {
+        // Nobody may miss a ping while this waits.
+        tokio::spawn(async move { while app.next().await.is_some() {} });
+        voices.push(voice);
+    }
+    for voice in &voices {
+        // Or everyone would send each picture at the same moment.
+        sleep(Duration::from_millis(1)).await;
+        voice.controls.send_replace(Controls {
+            microphone: Some(-20),
+            has_camera: true,
+            video_bytes: 800,
+            ..Controls::default()
+        });
+    }
+    sleep(3 * SECOND).await;
+    let count = |voice: &Talker| {
+        let heard = voice.state.borrow();
+        let videos: usize = heard.videos.values().sum();
+        (heard.delays.len(), videos)
+    };
+    let before: Vec<_> = voices.iter().map(count).collect();
+    let start = Instant::now();
+    sleep(10 * SECOND).await;
+    let after: Vec<_> = voices.iter().map(count).collect();
+    let seconds = start.elapsed().as_secs_f64();
+
+    let mut delays = Vec::new();
+    let (mut voice_packets, mut video_packets) = (0, 0);
+    for ((voice, before), after) in voices.iter().zip(before).zip(after) {
+        delays.extend_from_slice(&voice.state.borrow().delays[before.0..after.0]);
+        voice_packets += after.0 - before.0;
+        video_packets += after.1 - before.1;
+    }
+    delays.sort_unstable();
+    let partners: usize = voices.iter().map(|v| v.state.borrow().videos.len()).sum();
+    println!("connected to {} others", partners as f64 / 200.0);
+    // Everyone sends 50 packets with voice and 30 with video in a second.
+    for (what, count, rate) in [
+        ("voice", voice_packets, 50.0),
+        ("video", video_packets, 1000.0 / 33.0),
+    ] {
+        let share = count as f64 / (seconds * rate * partners as f64);
+        println!(
+            "{what}: {:.0} packets a second, {:.2}% arrived",
+            count as f64 / seconds,
+            100.0 * share
+        );
+    }
+    for percent in [50, 95, 99] {
+        println!(
+            "{percent}% of voice within {:?}",
+            delays[delays.len() * percent / 100]
+        );
+    }
 }

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import CameraTiles from './CameraTiles.svelte'
   import ChangeAppearance from './ChangeAppearance.svelte'
   import DeleteAccount from './DeleteAccount.svelte'
   import { emotes, type Emote } from './emotes'
@@ -8,6 +9,7 @@
   import MeetingRoom from './MeetingRoom.svelte'
   import PeopleList from './PeopleList.svelte'
   import { post } from './post'
+  import { drawSpeaking } from './speaking'
   import { Sprites, type Stride } from './sprites'
   import { statuses } from './status'
   import StatusIcon from './StatusIcon.svelte'
@@ -157,6 +159,7 @@
       live.walker?.advance(passed)
       for (const other of live.others.values()) other.advance(passed)
       live.voice.updateVolumes()
+      live.voice.updateSpeaking(now)
 
       // Whole pixels, or there would be gaps between the tiles. This changes with the
       // zoom of the browser, or on another screen.
@@ -243,6 +246,8 @@
       const label = sprites.label(person.username, person.level, person.status)
       const [x, y] = place(walker.x + 0.5, walker.y - 0.8)
       context.drawImage(label, Math.round(x - label.width / 2), y - label.height)
+      if (!live.voice.speaking.has(person.username)) continue
+      drawSpeaking(context, x, y - label.height - tile * 0.06, tile * 0.32, now)
     }
   }
 
@@ -305,23 +310,26 @@
 <main>
   <h1 class="for-screen-readers">Twominal Lounge</h1>
   <div class="row">
-    <!-- An application handles keys and clicks by itself, but Svelte does not know that. -->
-    <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
-    <div
-      class="map"
-      tabindex="0"
-      role="application"
-      aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D. Press E beside a chair or sofa to sit, and at a locked door to knock. Emotes: {emoteHint}."
-      onkeydown={press}
-      onkeyup={release}
-      onblur={() => live.walker?.releaseAll()}
-      onpointerdown={click}
-      {@attach (element) => {
-        mapElement = element
-        mapElement.focus()
-      }}
-    >
-      <canvas {@attach start}></canvas>
+    <div class="view">
+      <!-- An application handles keys and clicks by itself, but Svelte does not know that. -->
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+      <div
+        class="map"
+        tabindex="0"
+        role="application"
+        aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D. Press E beside a chair or sofa to sit, and at a locked door to knock. Emotes: {emoteHint}."
+        onkeydown={press}
+        onkeyup={release}
+        onblur={() => live.walker?.releaseAll()}
+        onpointerdown={click}
+        {@attach (element) => {
+          mapElement = element
+          mapElement.focus()
+        }}
+      >
+        <canvas {@attach start}></canvas>
+      </div>
+      <CameraTiles />
     </div>
 
     {#if isListOpen}
@@ -391,10 +399,15 @@
     min-height: 0;
   }
 
-  .map {
+  .view {
     position: relative;
     flex: 1;
     min-width: 0;
+  }
+
+  .map {
+    position: absolute;
+    inset: 0;
   }
 
   /* Inside, because the map goes up to the edge of the page. */

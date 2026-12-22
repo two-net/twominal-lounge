@@ -28,7 +28,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     // The database has just answered.
     let (report, is_up) = watch::channel(true);
     let relay = voice.commands();
-    // On its own, so that nothing else holds up the voices.
+    // On its own, so that nothing else holds up the voices and videos.
     let voice = tokio::spawn(voice.run());
     tokio::select! {
         result = web::serve(listener, &config, db.clone(), is_up, relay) => Ok(result?),

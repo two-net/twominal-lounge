@@ -102,7 +102,7 @@ impl Display for PortError {
 impl Error for PortError {}
 
 /// Answers everyone who connects, for as long as the service runs. The relay is told whose
-/// voice to pass on.
+/// voice and video to pass on.
 pub async fn serve(
     listener: TcpListener,
     config: &Config,

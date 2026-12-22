@@ -133,7 +133,7 @@ How to read it:
 |---|---|---|
 | Do not disturb | The user turns it on | Not connected to anyone outside meeting rooms, protected in PvP, notifications silent |
 | In a meeting | The user is in a meeting room | None beyond the room's own rules |
-| Away | No key press, pointer movement or speech in the app for `presence.away_minutes` minutes | Microphone muted, protected in PvP |
+| Away | No key press, pointer movement or speech in the app for `presence.away_minutes` minutes | Microphone muted, camera off, protected in PvP |
 | Available | At all other times | None |
 
 ### 3.4 Voice and video

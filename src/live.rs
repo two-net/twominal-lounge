@@ -45,8 +45,9 @@ const GOODBYE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Far above what an app has to say, and too little to use up the memory.
 const MAX_MESSAGE_BYTES: usize = 4 * 1024;
 
-/// The offer of a connection for voice has a part for each slot, so it can be longer.
-const MAX_SLOT_BYTES: usize = 2 * 1024;
+/// The offer of a connection for voice and video has two parts for each slot, so it can be
+/// longer. Browsers need about 2,300 bytes for both.
+const MAX_SLOT_BYTES: usize = 4 * 1024;
 
 /// How long news can wait for more, so that they travel together. Sending each
 /// step of 200 people to 200 people by itself would keep the server busy. This is
@@ -82,11 +83,15 @@ enum AppMessage {
     /// (STA-1). The other messages do not show that, because an avatar can follow
     /// someone by itself.
     Active,
-    /// The app wants a connection for voice, or a new one because the last one has
-    /// failed. The offer is what WebRTC calls by this name. It has a line for the
-    /// microphone, and one to receive for each slot.
+    /// The app wants a connection for voice and video, or a new one because the last one
+    /// has failed. The offer is what WebRTC calls by this name. It has a line for the
+    /// microphone and one for the camera, and one of each kind to receive for each slot.
     OpenVoice {
         offer: String,
+    },
+    /// The user has turned the camera on or off.
+    Camera {
+        is_on: bool,
     },
 }
 
@@ -144,8 +149,9 @@ enum ServiceMessage<'a> {
     VoiceAnswer {
         answer: String,
     },
-    /// Everyone who the user is connected to (VOC-2). They hear the user, and the user
-    /// hears them. Replaces the last message of this kind.
+    /// Everyone who the user is connected to (VOC-2), and whether their camera is on. They
+    /// hear and see the user, and the user hears and sees them. Replaces the last message of
+    /// this kind. The app forgets it with every [`ServiceMessage::Welcome`].
     Connected {
         people: Vec<Connection>,
     },
@@ -175,7 +181,7 @@ struct VoiceSettings {
     range_tiles: f64,
     /// Most people in a meeting room.
     max_people: u32,
-    /// How many voices an app can receive at once.
+    /// How many voices an app can receive at once, and how many videos.
     slots: usize,
 }
 
@@ -395,6 +401,7 @@ async fn run(
                         Some(AppMessage::OpenVoice { offer }) => {
                             visit.open_voice(offer, voice.clone(), now);
                         }
+                        Some(AppMessage::Camera { is_on }) => visit.set_camera(is_on, now),
                         Some(AppMessage::Move { .. }) | None => {}
                     }
                     false
@@ -431,6 +438,8 @@ async fn run(
                     Err(_) => {
                         let message;
                         (message, news) = arrive(&mut place_in_line);
+                        // The app has forgotten this too.
+                        connected.mark_changed();
                         message
                     }
                 };

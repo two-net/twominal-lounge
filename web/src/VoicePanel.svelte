@@ -1,7 +1,7 @@
 <script lang="ts">
   import { live } from './live.svelte'
 
-  /** The microphone, and who can hear it. */
+  /** The microphone, the camera, and who can hear and see the user. */
 
   const names = new Intl.ListFormat('en')
 
@@ -26,10 +26,19 @@
     </svg>
     {voice.isMuted ? 'Unmute' : 'Mute'} microphone
   </button>
+  <button disabled={voice.isAskingForCamera} onclick={() => voice.toggleCamera()}>
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <rect x="1.5" y="4" width="8.5" height="8" rx="1.5" />
+      <path class="lens" d="M11.5 7.5L14.5 5.25V10.75L11.5 8.5Z" />
+      {#if !voice.camera}<path class="gap" d="M2 2l12 12" /><path d="M2 2l12 12" />{/if}
+    </svg>
+    Turn {voice.camera ? 'off' : 'on'} camera
+  </button>
   <p role="status">
-    {#if voice.isInterrupted}Voice is interrupted. Connecting again…{/if}
+    {#if voice.isInterrupted}Voice and video are interrupted. Connecting again…{/if}
     {#if voice.isBlocked}Click anywhere or press a key to hear others.{/if}
     {voice.notice}
+    {voice.cameraNotice}
   </p>
 </div>
 
@@ -63,11 +72,16 @@
     stroke-linecap: round;
   }
 
-  rect {
+  rect,
+  .lens {
     fill: currentColor;
   }
 
-  /* Sets the line apart from the microphone behind it. */
+  .lens {
+    stroke-linejoin: round;
+  }
+
+  /* Sets the line apart from the microphone or the camera behind it. */
   .gap {
     stroke: ButtonFace;
     stroke-width: 4.5;

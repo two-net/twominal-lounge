@@ -178,8 +178,8 @@ async fn a_message_that_is_too_long_ends_the_connection() {
     let (mut connection, _) = service.connect(&cookie).await;
     next(&mut connection).await;
 
-    // An offer of a connection for voice has a part for each of the 11 slots.
-    let max_bytes = 4 * 1024 + 11 * 2 * 1024;
+    // An offer of a connection for voice and video has a part for each of the 11 slots.
+    let max_bytes = 4 * 1024 + 11 * 4 * 1024;
     connection
         .send(Message::text("x".repeat(max_bytes)))
         .await

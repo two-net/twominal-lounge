@@ -2,8 +2,8 @@
 //! While the lounge is full, new arrivals wait in line (MAP-10). Meeting rooms can be
 //! full too (VOC-4), or locked (MAP-9).
 //!
-//! Where people are also decides who can hear each other (VOC-1), so this tells
-//! [`crate::relay`] whose voice to pass on to whom.
+//! Where people are also decides who can hear and see each other (VOC-1), so this tells
+//! [`crate::relay`] whose voice and video to pass on to whom.
 //!
 //! The service decides positions, not the apps (SEC-2): [`Visit::walk`] lets nobody
 //! through a wall, onto a taken seat or into a closed room, and nobody walk faster than
@@ -43,8 +43,12 @@ const EMOTE_GAP: Duration = Duration::from_millis(500);
 /// reason.
 const LOCK_GAP: Duration = Duration::from_millis(500);
 
-/// How long it takes until an app can ask for another connection for voice. The service
-/// has to do much more for one than the app.
+/// How long it takes until someone can turn the camera on again, for the same reason.
+/// Turning it off always works.
+const CAMERA_GAP: Duration = Duration::from_millis(500);
+
+/// How long it takes until an app can ask for another connection for voice and video. The
+/// service has to do much more for one than the app.
 const VOICE_GAP: Duration = Duration::from_secs(1);
 
 /// How much too early any of these may be. Networks hold messages up at times
@@ -147,8 +151,11 @@ pub enum News {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Connection {
     pub username: String,
-    /// Which of the voices that the app receives is theirs. The first one is 0.
+    /// Which of the voices that the app receives is theirs, and which video. The first one
+    /// is 0.
     pub slot: usize,
+    /// Whether their camera is on.
+    pub has_camera: bool,
 }
 
 pub struct Visits {
@@ -157,7 +164,7 @@ pub struct Visits {
     capacity: usize,
     /// Who is connected. This also has the most people in a meeting room at once.
     rules: Rules,
-    /// Passes on the voices. Only used while `current` is locked, so that the commands are
+    /// Passes on voices and video. Only used while `current` is locked, so that the commands are
     /// in order.
     relay: UnboundedSender<Command>,
     current: Mutex<Current>,
@@ -203,6 +210,8 @@ struct Place {
     blocks: HashSet<u64>,
     /// Whose voice the user hears, which are all those they are connected to.
     slots: Slots,
+    /// Whether the camera is on. It is off on every arrival (VOC-5).
+    has_camera: bool,
     /// Tells the visit about them.
     connected: watch::Sender<Vec<Connection>>,
     /// When the last step or turn is over.
@@ -212,6 +221,8 @@ struct Place {
     emote_ready_at: Instant,
     /// When they may lock or unlock a door again.
     lock_ready_at: Instant,
+    /// When they may turn the camera on again.
+    camera_ready_at: Instant,
     /// When their app may ask for another connection for voice.
     voice_ready_at: Instant,
     /// Tells the visit that it has ended.
@@ -336,10 +347,12 @@ impl Visits {
             presence: arrival.presence,
             blocks: arrival.blocks,
             slots: Slots::new(self.slots()),
+            has_camera: false,
             connected: arrival.connected,
             ready_at: now,
             emote_ready_at: now,
             lock_ready_at: now,
+            camera_ready_at: now,
             voice_ready_at: now,
             end: arrival.end,
         };
@@ -351,6 +364,10 @@ impl Visits {
             self.tidy_up(current, &last.person.username, last.person.spot.tile);
             let user_id = arrival.user_id;
             self.tell_relay(Command::Leave { user_id });
+            // Those who stay connected would not hear of it otherwise.
+            if last.has_camera {
+                tell_partners(&current.people, last.slots.voices());
+            }
         }
     }
 
@@ -396,13 +413,8 @@ impl Visits {
         };
         let changed: Vec<_> = people.iter_mut().filter_map(has_changed).collect();
         for user_id in changed {
-            let place = &people[&user_id];
-            let voices = place.slots.voices().to_vec();
-            let connected = voices.iter().zip(0..).filter_map(|(&voice, slot)| {
-                let username = people[&voice?].person.username.clone();
-                Some(Connection { username, slot })
-            });
-            place.connected.send_replace(connected.collect());
+            tell_connections(people, user_id);
+            let voices = people[&user_id].slots.voices().to_vec();
             self.tell_relay(Command::Hear { user_id, voices });
         }
     }
@@ -507,8 +519,8 @@ impl Visit<'_> {
         self.connected.clone()
     }
 
-    /// Asks the relay for a connection for voice, which replaces the last one. The answer
-    /// is among the events. Too many times at once are ignored.
+    /// Asks the relay for a connection for voice and video, which replaces the last one. The
+    /// answer is among the events. Too many times at once are ignored.
     pub fn open_voice(&self, offer: String, events: UnboundedSender<relay::Event>, now: Instant) {
         let mut current = self.visits.current.lock().unwrap();
         let Some(place) = self.place(&mut current.people) else {
@@ -523,6 +535,28 @@ impl Visit<'_> {
             offer,
             events,
         });
+    }
+
+    /// Notes whether the camera of the user is on, and tells those they are connected to.
+    /// Turning it on too many times at once is ignored.
+    pub fn set_camera(&self, is_on: bool, now: Instant) {
+        let mut current = self.visits.current.lock().unwrap();
+        let people = &mut current.people;
+        let Some(place) = self.place(people) else {
+            return;
+        };
+        if place.has_camera == is_on {
+            return;
+        }
+        if is_on {
+            let Some(ready_at) = after(place.camera_ready_at, CAMERA_GAP, now) else {
+                return;
+            };
+            place.camera_ready_at = ready_at;
+        }
+        place.has_camera = is_on;
+        let partners = place.slots.voices().to_vec();
+        tell_partners(people, &partners);
     }
 
     /// Takes the user one step further, or turns them, and tells everyone. A step
@@ -699,6 +733,28 @@ impl Drop for Visit<'_> {
         self.visits.let_in(&mut current);
         self.visits.reconnect(&mut current);
     }
+}
+
+/// Tells everyone in the slots of a user again who they are connected to.
+fn tell_partners(people: &HashMap<u64, Place>, slots: &[Option<u64>]) {
+    for &user_id in slots.iter().flatten() {
+        tell_connections(people, user_id);
+    }
+}
+
+/// Tells the visit of a user who they are connected to.
+fn tell_connections(people: &HashMap<u64, Place>, user_id: u64) {
+    let place = &people[&user_id];
+    let connected = place.slots.voices().iter().zip(0..);
+    let connected = connected.filter_map(|(&voice, slot)| {
+        let other = &people[&voice?];
+        Some(Connection {
+            username: other.person.username.clone(),
+            slot,
+            has_camera: other.has_camera,
+        })
+    });
+    place.connected.send_replace(connected.collect());
 }
 
 /// When something is over that takes `time` and begins as soon as the last one is
@@ -1719,6 +1775,92 @@ mod tests {
         drop(other_device);
         assert!(changes.has_changed().unwrap());
         assert_eq!(connected(&first), []);
+    }
+
+    /// Whose camera is on among those who a user is connected to.
+    fn cameras(visit: &Visit) -> Vec<String> {
+        let connected = visit.connected();
+        let connected = connected.borrow();
+        let cameras = connected.iter().filter(|other| other.has_camera);
+        cameras.map(|other| other.username.clone()).collect()
+    }
+
+    #[test]
+    fn only_connected_people_learn_that_a_camera_is_on() {
+        let visits = visits();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let far = enter(&visits, 3, "three");
+        walk_inside(&far);
+        let everyone = [&first, &second, &far];
+        assert_eq!(everyone.map(cameras), [[""; 0]; 3]);
+        let (_, _, mut news) = visits.watch();
+        let mut changes = far.connected();
+        changes.mark_unchanged();
+
+        let now = Instant::now();
+        first.set_camera(true, now);
+        assert_eq!(everyone.map(cameras), [vec![], vec!["one"], vec![]]);
+        assert_eq!(connected(&second), slots(&[("one", 0)]));
+        // Nobody else hears about it in any way.
+        assert!(news.try_recv().is_err());
+        assert!(!changes.has_changed().unwrap());
+
+        // Those who come later see it too.
+        let late = enter(&visits, 4, "four");
+        assert_eq!(cameras(&late), ["one"]);
+        first.set_camera(false, now);
+        assert_eq!([&second, &late].map(cameras), [[""; 0]; 2]);
+
+        // It stays on for those who are connected later.
+        first.set_camera(true, now);
+        visits.set_do_not_disturb(1, true);
+        assert_eq!([&second, &late].map(cameras), [[""; 0]; 2]);
+        visits.set_do_not_disturb(1, false);
+        assert_eq!([&second, &late].map(cameras), [["one"]; 2]);
+    }
+
+    #[test]
+    fn the_camera_is_off_on_every_arrival() {
+        let visits = visits_for(2);
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let now = Instant::now();
+        first.set_camera(true, now);
+        assert_eq!(cameras(&second), ["one"]);
+
+        // The two are still connected, and only the device is another one.
+        let other_device = enter(&visits, 1, "one");
+        assert_eq!(connected(&second), slots(&[("one", 0)]));
+        assert_eq!(cameras(&second), [""; 0]);
+        // The first device has nothing to say any more, and neither has someone in line.
+        first.set_camera(true, now);
+        let waiting = enter(&visits, 3, "three");
+        waiting.set_camera(true, now);
+        drop(other_device);
+        assert_eq!(connected(&second), slots(&[("three", 0)]));
+        assert_eq!(cameras(&second), [""; 0]);
+    }
+
+    #[test]
+    fn nobody_floods_others_with_a_camera_but_it_can_always_be_turned_off() {
+        let visits = visits();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let mut changes = second.connected();
+        changes.mark_unchanged();
+        let mut switches_at_once = |now| {
+            let mut count = 0;
+            for is_on in [true, false].into_iter().cycle().take(100) {
+                first.set_camera(is_on, now);
+                count += usize::from(changes.has_changed().unwrap());
+                changes.mark_unchanged();
+            }
+            assert_eq!(cameras(&second), [""; 0]);
+            count
+        };
+        let now = Instant::now();
+        // On and off, twice
+        assert_eq!(switches_at_once(now), 4);
+        assert_eq!(switches_at_once(now + CAMERA_GAP - MILLISECOND), 0);
+        assert_eq!(switches_at_once(now + CAMERA_GAP), 2);
     }
 
     #[test]
