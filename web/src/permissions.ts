@@ -22,6 +22,27 @@ export async function explain(device: InputName, error: DOMException): Promise<s
   return `Your ${device} does not work now. Another app may be using it. ${rest} without it.`
 }
 
+/** Says why there are no notifications, and what the user can do about it. */
+export function explainNotifications(): string {
+  return `The lounge is not allowed to show notifications in ${browser()}. To allow them, ${howToAllowNotifications()}`
+}
+
+/** Goes on after a comma. */
+function howToAllowNotifications(): string {
+  switch (browser()) {
+    case 'Chrome':
+      return 'click the icon to the left of the address, and turn on Notifications.'
+    case 'Edge':
+      return 'click the icon to the left of the address, and set Notifications to Allow.'
+    case 'Firefox':
+      return 'click the crossed-out speech bubble to the left of the address, and remove the block with the X beside it.'
+    case 'Safari':
+      return 'open Settings in the Safari menu, choose Websites and then Notifications, and set this page to Allow.'
+    default:
+      return "open the browser's settings for this page, and allow notifications."
+  }
+}
+
 async function howToAllow(device: InputName, error: DOMException): Promise<string> {
   // The desktop app itself has nothing against it.
   const state = isDesktop ? 'granted' : await permission(device)

@@ -21,6 +21,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, sleep_until, timeout};
 
 use crate::accounts::{Accounts, Refusal, Token, TokenHash};
+use crate::chat::Delivery;
 use crate::config::Config;
 use crate::connections::Rules;
 use crate::database::reason;
@@ -158,6 +159,9 @@ enum ServiceMessage<'a> {
     Connected {
         people: Vec<Connection>,
     },
+    /// Someone has written to the user, or the user to someone. Lounge and direct messages
+    /// from before a [`ServiceMessage::Welcome`] have to be loaded, see [`crate::chat`].
+    Message(Delivery),
     /// The user has to go through the steps before the first visit (ACC-5).
     /// Always the last message.
     FirstVisit,
@@ -230,6 +234,11 @@ impl Live {
             settings,
             away_after: Duration::from_secs(60 * u64::from(config.presence.away_minutes)),
         }
+    }
+
+    /// Who is in the lounge.
+    pub fn visits(&self) -> Arc<Visits> {
+        self.visits.clone()
     }
 
     /// Whether a sign-in has ended while its device was connected.
@@ -361,6 +370,7 @@ async fn run(
         .enter(user.id, username, appearance, level, do_not_disturb, blocks);
     let mut place_in_line = visit.place_in_line();
     let mut connected = visit.connected();
+    let mut messages = visit.messages();
     let (voice, mut voice_events) = mpsc::unbounded_channel();
     // Tells the app where the user is. From the lounge, there are news after that.
     let arrive = |place_in_line: &mut watch::Receiver<Option<usize>>| {
@@ -454,6 +464,7 @@ async fn run(
                     Ok(News::Emoted { username, emote }) => ServiceMessage::Emoted { username, emote },
                     Ok(News::Left { username }) => ServiceMessage::Left { username },
                     Ok(News::Door(door)) => ServiceMessage::Door(door),
+                    Ok(News::Said(said)) => ServiceMessage::Message(Delivery::Lounge(said)),
                     // There were too many at once, so start over.
                     Err(_) => {
                         let message;
@@ -465,6 +476,20 @@ async fn run(
                 };
                 socket.feed(text(&message)).await?;
                 send_news_at.get_or_insert_with(|| Instant::now() + NEWS_DELAY);
+                false
+            }
+            delivery = messages.recv() => {
+                let message = match delivery {
+                    Ok(delivery) => ServiceMessage::Message(delivery),
+                    // As above. The app then loads all but the nearby messages again.
+                    Err(_) => {
+                        let message;
+                        (message, news) = arrive(&mut place_in_line);
+                        connected.mark_changed();
+                        message
+                    }
+                };
+                send(&mut socket, &message).await?;
                 false
             }
             Ok(()) = connected.changed() => {

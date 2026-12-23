@@ -4,13 +4,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod key;
+mod link;
+mod notification;
 
 use tauri::webview::{PermissionKind, PermissionResponse};
 
 fn main() {
     tauri::Builder::default()
         .manage(key::Watcher::default())
-        .invoke_handler(tauri::generate_handler![key::check_key, key::watch_key])
+        .invoke_handler(tauri::generate_handler![
+            key::check_key,
+            key::watch_key,
+            link::open_link,
+            notification::notify,
+        ])
         // The system asks the user, and that is enough. A second question in the window could
         // wait behind another app, where nobody sees it.
         .on_permission_request(|_, kind| match kind {

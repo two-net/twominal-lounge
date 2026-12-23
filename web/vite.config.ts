@@ -15,6 +15,7 @@ export default defineConfig({
       '/appearance': 'http://localhost:8080',
       '/do-not-disturb': 'http://localhost:8080',
       '/push-to-talk': 'http://localhost:8080',
+      '/chat': 'http://localhost:8080',
     },
   },
 })

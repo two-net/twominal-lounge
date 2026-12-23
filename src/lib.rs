@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod chat;
 pub mod cleanup;
 pub mod config;
 pub mod connections;

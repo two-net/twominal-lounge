@@ -266,7 +266,8 @@ pub enum PetKind {
     Duck,
 }
 
-/// A lounge or direct message. Nearby messages are never stored (DAT-2).
+/// A lounge or direct message. Nearby messages are never stored (DAT-2). See
+/// [`crate::chat`].
 #[derive(Debug, Model)]
 pub struct Message {
     #[key]
@@ -280,6 +281,8 @@ pub struct Message {
     pub text: String,
     #[default(Timestamp::now())]
     pub sent_at: Timestamp,
+    /// When the recipient of a direct message has read it. Always empty for the lounge.
+    pub read_at: Option<Timestamp>,
 }
 
 /// Who a message is for.
@@ -291,7 +294,10 @@ pub struct Message {
 #[derive(Debug, Clone, PartialEq, Embed)]
 pub enum Recipient {
     Lounge,
-    User { id: u64 },
+    User {
+        #[index]
+        id: u64,
+    },
 }
 
 #[derive(Debug, Model)]

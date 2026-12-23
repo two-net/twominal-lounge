@@ -128,7 +128,7 @@ pub struct SignedIn {
     pub recovery_code: Option<RecoveryCode>,
 }
 
-/// Why someone cannot do something with an account, ready to show to them.
+/// Why someone cannot do something with an account or in the chat, ready to show to them.
 #[derive(Debug)]
 pub enum Refusal {
     InvalidUsername,
@@ -143,6 +143,13 @@ pub enum Refusal {
     TooManyWrongPasswords,
     TooManyWrongCodes,
     TooManySignUps,
+    InvalidMessage,
+    TooManyMessages,
+    UnknownUsername,
+    /// They cannot write to themselves.
+    OwnUsername,
+    NobodyNearby,
+    NotInLounge,
     /// Not their fault. The reason is only for the log.
     Database(toasty::Error),
 }
@@ -172,6 +179,14 @@ impl Display for Refusal {
             Self::TooManySignUps => {
                 "Too many new accounts from your network. Try again in an hour."
             }
+            Self::InvalidMessage => "A message has 1 to 500 characters.",
+            Self::TooManyMessages => {
+                "You are sending too many messages at once. Try again in a few seconds."
+            }
+            Self::UnknownUsername => "Nobody has this username.",
+            Self::OwnUsername => "This is your own username. Choose someone else.",
+            Self::NobodyNearby => "Nobody is near you now, so nobody would get this.",
+            Self::NotInLounge => "You are not in the lounge.",
             Self::Database(_) => "The lounge has a problem. Try again later.",
         })
     }
@@ -618,7 +633,8 @@ impl Accounts {
         self.sign_outs.subscribe()
     }
 
-    async fn find(&self, username: &str) -> toasty::Result<Option<User>> {
+    /// Finds an account by its name, regardless of capitals.
+    pub async fn find(&self, username: &str) -> toasty::Result<Option<User>> {
         User::filter_by_username_lower(username.to_ascii_lowercase())
             .first()
             .exec(&mut self.db.clone())
@@ -672,7 +688,7 @@ fn check_password(password: &str) -> Result<(), Refusal> {
 
 /// Reads an account as it is now, and keeps others from changing it until the
 /// transaction ends.
-async fn lock(transaction: &mut Transaction<'_>, user_id: u64) -> toasty::Result<Option<User>> {
+pub async fn lock(transaction: &mut Transaction<'_>, user_id: u64) -> toasty::Result<Option<User>> {
     // Toasty cannot lock rows by itself.
     toasty::sql::statement("SELECT FROM users WHERE id = $1 FOR UPDATE")
         .bind(user_id)

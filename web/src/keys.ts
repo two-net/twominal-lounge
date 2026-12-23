@@ -23,13 +23,16 @@ export const emoteKeys: Record<string, Emote> = Object.fromEntries(
 
 export const INTERACT_KEY = 'KeyE'
 
+export const CHAT_KEY = 'KeyT'
+
 /** Every key that cannot get another job (SET-4). */
 const taken = new Set([
   ...Object.keys(walkKeys),
   ...Object.keys(emoteKeys),
   INTERACT_KEY,
-  // For attacks, the chat, and to mute, which are still to come
-  ...['KeyF', 'KeyT', 'KeyM'],
+  CHAT_KEY,
+  // For attacks and to mute, which are still to come
+  ...['KeyF', 'KeyM'],
   // Lists and sliders
   ...['Home', 'End', 'PageUp', 'PageDown'],
   // The browser and the system

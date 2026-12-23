@@ -143,19 +143,26 @@ pub async fn delete_account(
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
         let status = match &self {
-            Self::InvalidUsername | Self::InvalidPassword | Self::InvalidKey => {
-                StatusCode::UNPROCESSABLE_ENTITY
-            }
-            Self::UsernameTaken => StatusCode::CONFLICT,
+            Self::InvalidUsername
+            | Self::InvalidPassword
+            | Self::InvalidKey
+            | Self::InvalidMessage
+            | Self::OwnUsername => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::UsernameTaken | Self::NobodyNearby | Self::NotInLounge => StatusCode::CONFLICT,
+            Self::UnknownUsername => StatusCode::NOT_FOUND,
             Self::WrongPassword
             | Self::WrongOwnPassword
             | Self::WrongRecoveryCode
             | Self::SignedOut => StatusCode::UNAUTHORIZED,
-            Self::TooManyWrongPasswords | Self::TooManyWrongCodes | Self::TooManySignUps => {
-                StatusCode::TOO_MANY_REQUESTS
-            }
+            Self::TooManyWrongPasswords
+            | Self::TooManyWrongCodes
+            | Self::TooManySignUps
+            | Self::TooManyMessages => StatusCode::TOO_MANY_REQUESTS,
             Self::Database(error) => {
-                tracing::error!("Cannot read or change an account: {}", reason(error));
+                tracing::error!(
+                    "Cannot read or change an account or a message: {}",
+                    reason(error)
+                );
                 StatusCode::SERVICE_UNAVAILABLE
             }
         };

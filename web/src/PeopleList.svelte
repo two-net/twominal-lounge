@@ -5,9 +5,10 @@
   import StatusIcon from './StatusIcon.svelte'
 
   /** Everyone in the lounge, and what the user can do with each of them (MAP-6, VOC-8). */
-  let { id, onwalk, onclose }: {
+  let { id, onwalk, onmessage, onclose }: {
     id: string
     onwalk: (username: string) => void
+    onmessage: (username: string) => void
     onclose: () => void
   } = $props()
 
@@ -165,6 +166,7 @@
               {@attach (element) => element.scrollIntoView({ block: 'nearest' })}
             >
               <button onclick={() => onwalk(person.username)}>Walk to {person.username}</button>
+              <button onclick={() => onmessage(person.username)}>Message {person.username}</button>
               <button
                 onclick={() => live.voice.setVolume(person.username, { isMuted: !volume.isMuted })}
               >

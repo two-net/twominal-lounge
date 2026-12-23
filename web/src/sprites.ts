@@ -49,6 +49,12 @@ const MOST_PICTURES = 400
 /** Emotes take more memory, and nobody plays more than one at a time. */
 const MOST_EMOTES = 200
 
+/** Nobody says the same thing twice, so most of these are only used once. */
+const MOST_BUBBLES = 50
+
+/** The size of the text in a bubble (CHT-2), in tiles, and how much of it there can be. */
+const bubble = { font: 0.28, lineHeight: 0.36, width: 4.5, lines: 4 }
+
 const FONT = 'system-ui, sans-serif'
 
 /**
@@ -60,6 +66,7 @@ export class Sprites {
   readonly tile: number
   #furniture = new Map<string, HTMLCanvasElement>()
   #labels = new Map<string, HTMLCanvasElement>()
+  #bubbles = new Map<string, HTMLCanvasElement>()
   /** The usual poses of a look. */
   #avatars = new Map<string, Sheet>()
   /** The gestures of a look for one emote, seen from one side. */
@@ -238,6 +245,77 @@ export class Sprites {
       return canvas
     })
   }
+
+  /** A speech bubble, whose lower end points at whoever says this (CHT-2). */
+  bubble(text: string): HTMLCanvasElement {
+    const make = () => {
+      const [size, lineHeight] = [this.tile * bubble.font, this.tile * bubble.lineHeight]
+      const font = `${size}px ${FONT}`
+      const [, measure] = picture(1, 1)
+      measure.font = font
+      const widthOf = (line: string) => measure.measureText(line).width
+      const lines = wrap(text, bubble.lines, (line) => widthOf(line) > this.tile * bubble.width)
+
+      const [padding, tail] = [size * 0.6, size * 0.5]
+      const width = Math.max(...lines.map(widthOf), size) + 2 * padding
+      const height = lines.length * lineHeight + 1.4 * padding
+      const [canvas, context] = picture(width, height + tail)
+      context.fillStyle = '#fff'
+      context.beginPath()
+      context.roundRect(0, 0, width, height, size * 0.7)
+      context.moveTo(width / 2 - tail, height)
+      context.lineTo(width / 2, height + tail)
+      context.lineTo(width / 2 + tail, height)
+      context.fill()
+      context.fillStyle = '#211c2b'
+      context.font = font
+      context.textAlign = 'center'
+      context.textBaseline = 'middle'
+      for (const [index, line] of lines.entries()) {
+        context.fillText(line, width / 2, 0.7 * padding + (index + 0.5) * lineHeight)
+      }
+      return canvas
+    }
+    return remember(this.#bubbles, text, make, MOST_BUBBLES)
+  }
+}
+
+/** Breaks text into lines that are not too wide. If there are too many, it ends with a “…”. */
+function wrap(text: string, most: number, isTooWide: (line: string) => boolean): string[] {
+  const lines: string[] = []
+  for (const paragraph of text.split('\n')) {
+    let line = ''
+    // Every word, with the space before it
+    for (const word of paragraph.match(/\s*\S+/g) ?? []) {
+      if (!isTooWide(line + word)) {
+        line += word
+        continue
+      }
+      if (line) lines.push(line)
+      line = ''
+      for (const letter of letters(word.trim())) {
+        if (line && isTooWide(line + letter)) {
+          lines.push(line)
+          line = ''
+        }
+        line += letter
+      }
+      if (lines.length > most) break
+    }
+    if (line) lines.push(line)
+    if (lines.length > most) break
+  }
+  if (lines.length <= most) return lines
+  let last = letters(lines[most - 1]!)
+  while (last.length && isTooWide(`${last.join('')}…`)) last = last.slice(0, -1)
+  return [...lines.slice(0, most - 1), `${last.join('').trimEnd()}…`]
+}
+
+const segmenter = new Intl.Segmenter()
+
+/** What people call letters. An emoji can consist of many characters. */
+function letters(text: string): string[] {
+  return [...segmenter.segment(text)].map(({ segment }) => segment)
 }
 
 /** Many pictures of an avatar in one, or nothing while they are still being drawn. */

@@ -17,10 +17,12 @@ use std::mem;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Notify, broadcast, watch};
 
+use crate::chat::{Delivery, Said};
 use crate::connections::{Pair, Rules, Slots, Someone};
 use crate::doors::Door;
 use crate::map::{AreaKind, Facing, Map, Tile};
@@ -30,6 +32,10 @@ use crate::relay::{self, Command};
 /// News that a busy connection can catch up on, which is 4 seconds of 200 people
 /// walking. One that misses more starts over with [`Visits::watch`].
 const NEWS_BACKLOG: usize = 4096;
+
+/// Nearby and direct messages that a busy connection can catch up on. One that misses more
+/// starts over too.
+const MESSAGE_BACKLOG: usize = 64;
 
 /// How long an avatar takes to turn on the spot. Without this, a changed app could
 /// flood everyone else with turns.
@@ -145,6 +151,9 @@ pub enum News {
     /// Someone has locked or unlocked a meeting room, or something about the knocks
     /// there is new.
     Door(Door),
+    /// Someone has written to everyone. All other messages only go to those they are for, see
+    /// [`Visit::messages`].
+    Said(Said),
 }
 
 /// Someone who a user is connected to, for the app of that user.
@@ -198,6 +207,8 @@ struct Arrival {
     place_in_line: watch::Sender<Option<usize>>,
     /// Tells the visit who the user is connected to.
     connected: watch::Sender<Vec<Connection>>,
+    /// Hands nearby and direct messages to the visit.
+    messages: broadcast::Sender<Delivery>,
     /// Tells the visit that it has ended.
     end: Arc<Notify>,
 }
@@ -214,6 +225,8 @@ struct Place {
     has_camera: bool,
     /// Tells the visit about them.
     connected: watch::Sender<Vec<Connection>>,
+    /// Hands nearby and direct messages to the visit.
+    messages: broadcast::Sender<Delivery>,
     /// When the last step or turn is over.
     ready_at: Instant,
     /// When the next emote may begin. This is separate, so that nobody has to wait
@@ -270,6 +283,7 @@ impl Visits {
         let end = Arc::new(Notify::new());
         let (sender, place_in_line) = watch::channel(None);
         let (connected_sender, connected) = watch::channel(Vec::new());
+        let messages = broadcast::Sender::new(MESSAGE_BACKLOG);
         let arrival = Arrival {
             user_id,
             username,
@@ -282,6 +296,7 @@ impl Visits {
             blocks,
             place_in_line: sender,
             connected: connected_sender,
+            messages: messages.clone(),
             end: end.clone(),
         };
         let mut current = self.current.lock().unwrap();
@@ -304,6 +319,7 @@ impl Visits {
             user_id,
             place_in_line,
             connected,
+            messages,
             end,
         }
     }
@@ -349,6 +365,7 @@ impl Visits {
             slots: Slots::new(self.slots()),
             has_camera: false,
             connected: arrival.connected,
+            messages: arrival.messages,
             ready_at: now,
             emote_ready_at: now,
             lock_ready_at: now,
@@ -481,6 +498,49 @@ impl Visits {
         }
     }
 
+    /// Whether a user is in the lounge, and not only in line.
+    pub fn has(&self, user_id: u64) -> bool {
+        self.current.lock().unwrap().people.contains_key(&user_id)
+    }
+
+    /// Shows everyone in the lounge what someone has written to them.
+    pub fn say(&self, said: Said) {
+        self.announce(News::Said(said));
+    }
+
+    /// Hands what a user has written to everyone they are connected to, and to nobody else
+    /// (SEC-3). Their own app gets it too. It is never stored (DAT-2).
+    ///
+    /// Returns how many others got it. There is no answer if the user is not in the lounge.
+    pub fn say_nearby(&self, user_id: u64, text: String) -> Option<usize> {
+        // Nobody can walk away or come nearer in the meantime.
+        let current = self.current.lock().unwrap();
+        let place = current.people.get(&user_id)?;
+        let others: Vec<_> = place.slots.voices().iter().flatten().collect();
+        if others.is_empty() {
+            return Some(0);
+        }
+        let said = Said {
+            id: None,
+            username: place.person.username.clone(),
+            text,
+            sent_at: Timestamp::now(),
+        };
+        for id in others.iter().copied().chain([&user_id]) {
+            deliver(&current.people[id], Delivery::Nearby(said.clone()));
+        }
+        Some(others.len())
+    }
+
+    /// Hands a direct message to one user, if they are in the lounge. All others find it when
+    /// they return, so store it first.
+    pub fn tell(&self, user_id: u64, with: String, said: Said) {
+        let current = self.current.lock().unwrap();
+        if let Some(place) = current.people.get(&user_id) {
+            deliver(place, Delivery::Direct { with, said });
+        }
+    }
+
     /// Everyone who is in the lounge now, the doors that are locked, and the news from
     /// this moment on.
     pub fn watch(&self) -> (Vec<Person>, Vec<Door>, broadcast::Receiver<News>) {
@@ -503,6 +563,7 @@ pub struct Visit<'a> {
     user_id: u64,
     place_in_line: watch::Receiver<Option<usize>>,
     connected: watch::Receiver<Vec<Connection>>,
+    messages: broadcast::Sender<Delivery>,
     end: Arc<Notify>,
 }
 
@@ -517,6 +578,12 @@ impl Visit<'_> {
     /// nobody.
     pub fn connected(&self) -> watch::Receiver<Vec<Connection>> {
         self.connected.clone()
+    }
+
+    /// The nearby and direct messages for the user, from this moment on. No other connection
+    /// ever gets them.
+    pub fn messages(&self) -> broadcast::Receiver<Delivery> {
+        self.messages.subscribe()
     }
 
     /// Asks the relay for a connection for voice and video, which replaces the last one. The
@@ -733,6 +800,11 @@ impl Drop for Visit<'_> {
         self.visits.let_in(&mut current);
         self.visits.reconnect(&mut current);
     }
+}
+
+fn deliver(place: &Place, delivery: Delivery) {
+    // An error only means that the device is leaving.
+    let _ = place.messages.send(delivery);
 }
 
 /// Tells everyone in the slots of a user again who they are connected to.
@@ -1872,6 +1944,85 @@ mod tests {
         drop(second);
         assert_eq!(connected(&waiting), slots(&[("one", 0)]));
         assert_eq!(connected(&first), slots(&[("three", 0)]));
+    }
+
+    /// What a visit was handed since the last time, as the author and the text.
+    fn handed(messages: &mut broadcast::Receiver<Delivery>) -> Vec<(String, String)> {
+        let messages = std::iter::from_fn(|| messages.try_recv().ok());
+        let messages = messages.map(|delivery| match delivery {
+            Delivery::Nearby(said) => {
+                assert_eq!(said.id, None);
+                (said.username, said.text)
+            }
+            other => panic!("not a nearby message: {other:?}"),
+        });
+        messages.collect()
+    }
+
+    fn texts(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        let expected = expected.iter();
+        let expected = expected.map(|&(name, text)| (name.to_owned(), text.to_owned()));
+        expected.collect()
+    }
+
+    #[test]
+    fn only_connected_people_get_nearby_messages() {
+        let visits = visits();
+        let first = enter(&visits, 1, "one");
+        let mut on_first = first.messages();
+        assert_eq!(visits.say_nearby(1, "alone".to_owned()), Some(0));
+        assert!(handed(&mut on_first).is_empty());
+
+        let second = enter(&visits, 2, "two");
+        let blocker = enter_with(&visits, 3, "three", &[1]);
+        let [mut on_second, mut on_blocker] = [&second, &blocker].map(Visit::messages);
+        let (_, _, mut news) = visits.watch();
+        assert_eq!(visits.say_nearby(1, "hello".to_owned()), Some(1));
+        let hello = texts(&[("one", "hello")]);
+        assert_eq!(handed(&mut on_first), hello);
+        assert_eq!(handed(&mut on_second), hello);
+        assert!(handed(&mut on_blocker).is_empty());
+        // Everyone gets the news, so it must never be in there.
+        assert!(news.try_recv().is_err());
+
+        // The wall is between them now.
+        let now = walk_to_the_doorway(&second);
+        second.walk(INSIDE, now).unwrap();
+        assert_eq!(visits.say_nearby(1, "still there?".to_owned()), Some(0));
+        assert_eq!(visits.say_nearby(3, "no".to_owned()), Some(0));
+        for messages in [&mut on_first, &mut on_second, &mut on_blocker] {
+            assert!(handed(messages).is_empty());
+        }
+    }
+
+    #[test]
+    fn messages_only_reach_the_latest_device_in_the_lounge() {
+        let visits = visits_for(2);
+        let (_first, old) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let new = enter(&visits, 2, "two");
+        let waiting = enter(&visits, 3, "three");
+        let [mut on_old, mut on_new, mut on_waiting] = [&old, &new, &waiting].map(Visit::messages);
+
+        assert_eq!(visits.say_nearby(1, "hello".to_owned()), Some(1));
+        assert_eq!(handed(&mut on_new), texts(&[("one", "hello")]));
+        assert!(handed(&mut on_old).is_empty());
+
+        // Those in line can neither write nor read.
+        assert!(!visits.has(3));
+        assert_eq!(visits.say_nearby(3, "hello".to_owned()), None);
+        let said = Said {
+            id: Some(1),
+            username: "one".to_owned(),
+            text: "hello".to_owned(),
+            sent_at: Timestamp::now(),
+        };
+        visits.tell(3, "one".to_owned(), said);
+        assert!(handed(&mut on_waiting).is_empty());
+        drop(old);
+        drop(new);
+        assert!(visits.has(3));
+        assert_eq!(visits.say_nearby(3, "at last".to_owned()), Some(1));
+        assert_eq!(handed(&mut on_waiting), texts(&[("three", "at last")]));
     }
 
     /// Everything that the relay was told since the last time, in short.

@@ -1,6 +1,7 @@
 import { SvelteMap } from 'svelte/reactivity'
 import { Activity } from './activity'
 import type { Appearance } from './appearance'
+import { Chat, type Delivery } from './chat.svelte'
 import type { Emote } from './emotes'
 import { areaName, doorwayAt, meetingRoom } from './map'
 import type { PersonStatus } from './status'
@@ -48,6 +49,7 @@ type ServiceMessage =
   | ({ type: 'door' } & Door)
   | { type: 'voice_answer'; answer: string }
   | { type: 'connected'; people: Connection[] }
+  | ({ type: 'message' } & Delivery)
   | { type: 'first_visit' }
   | { type: 'signed_out' }
   | { type: 'entered_elsewhere' }
@@ -121,6 +123,11 @@ class Live {
     username: () => this.username,
     me: () => this.walker,
     other: (username) => this.others.get(username),
+  })
+  /** What people write to each other. */
+  chat = new Chat({
+    username: () => this.username,
+    isQuiet: () => this.me?.status === 'do_not_disturb',
   })
   /** Whether the user will be able to test the devices before entering. */
   needsDeviceCheck = $state(recall(DEVICE_CHECK) !== 'done')
@@ -220,6 +227,7 @@ class Live {
         if (this.status !== 'connected') this.voice.setPushToTalk(message.push_to_talk)
         this.status = 'connected'
         this.voice.open(message.settings.voice)
+        this.chat.start()
         break
       case 'person':
         this.people = [...this.#without(message.username), message]
@@ -255,6 +263,9 @@ class Live {
       case 'connected':
         this.voice.setConnections(message.people)
         break
+      case 'message':
+        this.chat.receive(message)
+        break
       case 'signed_out':
       case 'first_visit':
       case 'entered_elsewhere':
@@ -262,6 +273,7 @@ class Live {
         this.#socket = undefined
         this.status = message.type
         this.voice.close()
+        if (message.type === 'signed_out') this.chat.forget()
         break
     }
     // The map does this for every picture, but there are none while the page is hidden.

@@ -1,5 +1,5 @@
 //! The network port, and what the service answers on it: the web app, signing in,
-//! the live connection and whether it is up.
+//! the live connection, the chat and whether it is up.
 //!
 //! The service speaks plain http. The hosting in front of it provides the https
 //! address, which encrypts the web app and the live connection alike (SEC-1).
@@ -23,6 +23,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 
 use crate::accounts::Accounts;
+use crate::chat::{self, Chat};
 use crate::config::{self, Config};
 use crate::live::{self, Live};
 use crate::relay::Command;
@@ -121,8 +122,15 @@ fn router(
     is_up: watch::Receiver<bool>,
     relay: UnboundedSender<Command>,
 ) -> Router {
-    let accounts = Arc::new(Accounts::new(db, config));
+    let accounts = Arc::new(Accounts::new(db.clone(), config));
     let live = Live::new(accounts.clone(), config, relay);
+    let chat = Arc::new(Chat::new(db, accounts.clone(), live.visits(), config));
+    let chat = Router::new()
+        .route("/send", post(chat::send))
+        .route("/history", post(chat::history))
+        .route("/conversations", post(chat::conversations))
+        .route("/read", post(chat::mark_read))
+        .with_state(chat);
     Router::new()
         .route("/health", get(health::answer).with_state(is_up))
         .route("/live", get(live::connect).with_state(live.clone()))
@@ -138,6 +146,7 @@ fn router(
             "/push-to-talk",
             post(live::set_push_to_talk).with_state(live),
         )
+        .nest("/chat", chat)
         .route("/sign-up", post(sign_in::sign_up))
         .route("/sign-in", post(sign_in::sign_in))
         .route("/sign-out", post(sign_in::sign_out))

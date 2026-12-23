@@ -1,5 +1,6 @@
 <script lang="ts">
   import DeviceTests from './DeviceTests.svelte'
+  import NotificationSwitch from './NotificationSwitch.svelte'
   import PushToTalk from './PushToTalk.svelte'
 
   /** What the user can change about the app. Every change applies at once (SET-1). */
@@ -18,6 +19,7 @@
   <h2 id="settings-title">Settings</h2>
   <DeviceTests />
   <PushToTalk />
+  <NotificationSwitch />
   <div class="buttons">
     <button onclick={() => dialog.close()}>Close</button>
   </div>

@@ -333,7 +333,7 @@ How to read it:
 | User | Username, password hash, recovery code hash, avatar look, total EXP, settings, sign-up date, last visit, end date of any mute or ban |
 | Sign-in | User, token hash, device name, last use |
 | Pet | Owner, kind, name, whether it is out |
-| Message | Sender, recipient or lounge, text, time sent |
+| Message | Sender, recipient or lounge, text, time sent, when a direct message was read |
 | Block | Who blocked whom |
 | Report | Who reported whom, reason, note, copied message, time, outcome |
 

@@ -16,10 +16,13 @@ edition = "2024"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+notify-rust = "4.19"
 serde = { version = "1", features = ["derive"] }
 # Only for its table of keys. Tauri uses it already.
 tao = { version = "0.38", default-features = false, features = ["rwh_06", "serde"] }
 tauri = { version = "2", features = [] }
+# Only for its function that opens a link
+tauri-plugin-opener = "2"
 
 # Tauri uses all of these already.
 [target.'cfg(target_os = "macos")'.dependencies]

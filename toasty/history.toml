@@ -14,3 +14,8 @@ snapshot_name = "0001_snapshot.toml"
 id = 7861392232351988641
 name = "0002_avatar_look.sql"
 snapshot_name = "0002_snapshot.toml"
+
+[[migrations]]
+id = 7772971160612821987
+name = "0003_message_read_at.sql"
+snapshot_name = "0003_snapshot.toml"

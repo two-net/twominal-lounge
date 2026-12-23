@@ -1,10 +1,11 @@
 <script lang="ts">
   import CameraTiles from './CameraTiles.svelte'
   import ChangeAppearance from './ChangeAppearance.svelte'
+  import ChatPanel from './ChatPanel.svelte'
   import DeleteAccount from './DeleteAccount.svelte'
   import { emotes } from './emotes'
   import { drawLock, margin } from './furniture'
-  import { emoteKeys, INTERACT_KEY, walkKeys } from './keys'
+  import { CHAT_KEY, emoteKeys, INTERACT_KEY, walkKeys } from './keys'
   import { live, type Person } from './live.svelte'
   import { character, doorways, height, isFree, map, width } from './map'
   import MeetingRoom from './MeetingRoom.svelte'
@@ -35,6 +36,8 @@
   /** One step with each leg, and a moment with both feet on the ground in between. */
   const gait: Stride[] = [1, 0, -1, 0]
 
+  const { chat } = live
+
   /** Why something did not work. */
   let problem = $state('')
   /** This wins over every other status, so it always shows (STA-1). */
@@ -42,11 +45,15 @@
   let isChangingStatus = false
   /** What the user is doing in a dialog. */
   let doing = $state<'change_avatar' | 'change_pet' | 'settings' | 'delete_account'>()
-  let isListOpen = $state(false)
+  /** There is only room for one of them beside the map, and the chat wins. */
+  let wantsList = $state(false)
+  let isListOpen = $derived(wantsList && !chat.isOpen)
   /** What has become of the walk to someone. */
   let walkNews = $state('')
+  let chatPanel = $state<ChatPanel>()
   let mapElement: HTMLElement
   let listButton: HTMLElement
+  let chatButton: HTMLElement
   /** The top left corner of what is on the screen, in tiles. */
   let camera = { x: 0, y: 0 }
   /** The exact size of a tile on the page. */
@@ -80,9 +87,34 @@
     mapElement.focus()
   }
 
+  function toggleList() {
+    wantsList = !isListOpen
+    chat.close()
+  }
+
   function closeList() {
-    isListOpen = false
+    wantsList = false
     listButton.focus()
+  }
+
+  function toggleChat() {
+    if (chat.isOpen) return chat.close()
+    openChat()
+  }
+
+  function openChat() {
+    wantsList = false
+    chat.open()
+  }
+
+  function closeChat() {
+    chat.close()
+    chatButton.focus()
+  }
+
+  function writeTo(username: string) {
+    wantsList = false
+    chat.openDirect(username)
   }
 
   /** The focus goes back to the map, so that the keys work on the way and after it. */
@@ -106,7 +138,8 @@
     const direction = walkKeys[event.code]
     const emote = emoteKeys[event.code]
     const isInteract = event.code === INTERACT_KEY
-    if (!direction && !emote && !isInteract) return
+    const isChat = event.code === CHAT_KEY
+    if (!direction && !emote && !isInteract && !isChat) return
     event.preventDefault()
     if (event.repeat) return
     if (direction) {
@@ -117,6 +150,11 @@
     if (isInteract) {
       if (live.canKnock) live.knock()
       else live.walker?.interact()
+    }
+    if (isChat) {
+      openChat()
+      // It may have been open already.
+      chatPanel?.focus()
     }
   }
 
@@ -193,8 +231,8 @@
       const walker = person.username === live.username ? me : live.others.get(person.username)
       if (!walker) continue
       const { x, y } = walker
-      // The label is wider than the avatar and stands above it.
-      if (x < left - 3 || x > right + 3 || y < top - 1 || y > bottom + 2) continue
+      // The label is wider than the avatar and stands above it, and a bubble above that.
+      if (x < left - 3 || x > right + 3 || y < top - 1 || y > bottom + 4) continue
       visible.push({ person, walker })
     }
     // Whoever is further down is in front. Names keep the order from changing.
@@ -229,13 +267,25 @@
       }
     }
 
+    /** What is above the labels, or the label of someone else could hide it. */
+    const above: (() => void)[] = []
     for (const { person, walker } of visible) {
       const label = sprites.label(person.username, person.level, person.status)
-      const [x, y] = place(walker.x + 0.5, walker.y - 0.8)
-      context.drawImage(label, Math.round(x - label.width / 2), y - label.height)
+      const [x, feet] = place(walker.x + 0.5, walker.y - 0.8)
+      let y = feet - label.height
+      context.drawImage(label, Math.round(x - label.width / 2), y)
+      y -= Math.round(tile * 0.06)
+      const text = chat.bubble(person.username, now)
+      if (text) {
+        const bubble = sprites.bubble(text)
+        const bubbleY = (y -= bubble.height)
+        above.push(() => context.drawImage(bubble, Math.round(x - bubble.width / 2), bubbleY))
+        y -= Math.round(tile * 0.06)
+      }
       if (!live.voice.speaking.has(person.username)) continue
-      drawSpeaking(context, x, y - label.height - tile * 0.06, tile * 0.32, now)
+      above.push(() => drawSpeaking(context, x, y, tile * 0.32, now))
     }
+    for (const drawAbove of above) drawAbove()
   }
 
   function drawFloors(
@@ -304,7 +354,7 @@
         class="map"
         tabindex="0"
         role="application"
-        aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D. Press E beside a chair or sofa to sit, and at a locked door to knock. Emotes: {emoteHint}."
+        aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D. Press E beside a chair or sofa to sit, and at a locked door to knock. Press T to chat. Emotes: {emoteHint}."
         onkeydown={press}
         onkeyup={release}
         onblur={() => live.walker?.releaseAll()}
@@ -319,8 +369,15 @@
       <CameraTiles />
     </div>
 
-    {#if isListOpen}
-      <PeopleList id="people" onwalk={walkToPerson} onclose={closeList} />
+    {#if chat.isOpen}
+      <ChatPanel
+        bind:this={chatPanel}
+        id="chat"
+        onleave={() => mapElement.focus()}
+        onclose={closeChat}
+      />
+    {:else if isListOpen}
+      <PeopleList id="people" onwalk={walkToPerson} onmessage={writeTo} onclose={closeList} />
     {/if}
   </div>
 
@@ -333,7 +390,7 @@
     </p>
     <p>
       Walk with the arrow keys or W, A, S and D, or click a spot on the map. Press E beside a chair
-      or sofa to sit, and at a locked door to knock.
+      or sofa to sit, and at a locked door to knock. Press T to chat.
     </p>
     <p>Emotes: {emoteHint}</p>
     <p role="status">{walkNews}</p>
@@ -343,12 +400,22 @@
       <button
         aria-expanded={isListOpen}
         aria-controls={isListOpen ? 'people' : undefined}
-        onclick={() => (isListOpen = !isListOpen)}
+        onclick={toggleList}
         {@attach (element) => {
           listButton = element
         }}
       >
         People ({live.people.length})
+      </button>
+      <button
+        aria-expanded={chat.isOpen}
+        aria-controls={chat.isOpen ? 'chat' : undefined}
+        onclick={toggleChat}
+        {@attach (element) => {
+          chatButton = element
+        }}
+      >
+        Chat{#if chat.unread}<strong>{` (${chat.unread} unread)`}</strong>{/if}
       </button>
       <button class="toggle" aria-pressed={doNotDisturb} onclick={toggleDoNotDisturb}>
         Do not disturb
@@ -360,6 +427,7 @@
       <button onclick={() => (doing = 'delete_account')}>Delete account</button>
     </div>
     <p role="alert">{problem}</p>
+    <p class="for-screen-readers" role="status">{chat.news}</p>
   </div>
 
   {#if doing === 'delete_account'}
@@ -381,11 +449,13 @@
     flex-direction: column;
     position: fixed;
     inset: 0;
+    /* Only in a window that is too small for the map and everything below it */
+    overflow-y: auto;
   }
 
   .row {
     display: flex;
-    flex: 1;
+    flex: 1 0 15rem;
     min-height: 0;
   }
 
