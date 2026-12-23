@@ -1,7 +1,7 @@
 import { SvelteMap } from 'svelte/reactivity'
 import { Activity } from './activity'
 import type { Appearance } from './appearance'
-import { Chat, type Delivery } from './chat.svelte'
+import { Chat, type Deletion, type Delivery } from './chat.svelte'
 import type { Emote } from './emotes'
 import { areaName, doorwayAt, meetingRoom } from './map'
 import type { PersonStatus } from './status'
@@ -50,6 +50,7 @@ type ServiceMessage =
   | { type: 'voice_answer'; answer: string }
   | { type: 'connected'; people: Connection[] }
   | ({ type: 'message' } & Delivery)
+  | ({ type: 'deleted' } & Deletion)
   | { type: 'first_visit' }
   | { type: 'signed_out' }
   | { type: 'entered_elsewhere' }
@@ -265,6 +266,9 @@ class Live {
         break
       case 'message':
         this.chat.receive(message)
+        break
+      case 'deleted':
+        this.chat.remove(message)
         break
       case 'signed_out':
       case 'first_visit':

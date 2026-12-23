@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Notify, broadcast, watch};
 
-use crate::chat::{Delivery, Said};
+use crate::chat::{Delivery, Handed, Said};
 use crate::connections::{Pair, Rules, Slots, Someone};
 use crate::doors::Door;
 use crate::map::{AreaKind, Facing, Map, Tile};
@@ -154,6 +154,10 @@ pub enum News {
     /// Someone has written to everyone. All other messages only go to those they are for, see
     /// [`Visit::messages`].
     Said(Said),
+    /// A message to everyone is gone (CHT-6).
+    Deleted {
+        id: u64,
+    },
 }
 
 /// Someone who a user is connected to, for the app of that user.
@@ -208,7 +212,7 @@ struct Arrival {
     /// Tells the visit who the user is connected to.
     connected: watch::Sender<Vec<Connection>>,
     /// Hands nearby and direct messages to the visit.
-    messages: broadcast::Sender<Delivery>,
+    messages: broadcast::Sender<Handed>,
     /// Tells the visit that it has ended.
     end: Arc<Notify>,
 }
@@ -226,7 +230,7 @@ struct Place {
     /// Tells the visit about them.
     connected: watch::Sender<Vec<Connection>>,
     /// Hands nearby and direct messages to the visit.
-    messages: broadcast::Sender<Delivery>,
+    messages: broadcast::Sender<Handed>,
     /// When the last step or turn is over.
     ready_at: Instant,
     /// When the next emote may begin. This is separate, so that nobody has to wait
@@ -508,6 +512,12 @@ impl Visits {
         self.announce(News::Said(said));
     }
 
+    /// Tells everyone in the lounge that a message to all of them is gone. This goes the same
+    /// way as the message, so it cannot get there first.
+    pub fn take_back(&self, id: u64) {
+        self.announce(News::Deleted { id });
+    }
+
     /// Hands what a user has written to everyone they are connected to, and to nobody else
     /// (SEC-3). Their own app gets it too. It is never stored (DAT-2).
     ///
@@ -527,7 +537,8 @@ impl Visits {
             sent_at: Timestamp::now(),
         };
         for id in others.iter().copied().chain([&user_id]) {
-            deliver(&current.people[id], Delivery::Nearby(said.clone()));
+            let delivery = Delivery::Nearby(said.clone());
+            hand(&current.people[id], Handed::Message(delivery));
         }
         Some(others.len())
     }
@@ -537,7 +548,16 @@ impl Visits {
     pub fn tell(&self, user_id: u64, with: String, said: Said) {
         let current = self.current.lock().unwrap();
         if let Some(place) = current.people.get(&user_id) {
-            deliver(place, Delivery::Direct { with, said });
+            hand(place, Handed::Message(Delivery::Direct { with, said }));
+        }
+    }
+
+    /// Tells one user that a direct message is gone, if they are in the lounge. This goes the
+    /// same way as the message too.
+    pub fn take_back_from(&self, user_id: u64, id: u64) {
+        let current = self.current.lock().unwrap();
+        if let Some(place) = current.people.get(&user_id) {
+            hand(place, Handed::Deleted { id });
         }
     }
 
@@ -563,7 +583,7 @@ pub struct Visit<'a> {
     user_id: u64,
     place_in_line: watch::Receiver<Option<usize>>,
     connected: watch::Receiver<Vec<Connection>>,
-    messages: broadcast::Sender<Delivery>,
+    messages: broadcast::Sender<Handed>,
     end: Arc<Notify>,
 }
 
@@ -580,9 +600,9 @@ impl Visit<'_> {
         self.connected.clone()
     }
 
-    /// The nearby and direct messages for the user, from this moment on. No other connection
-    /// ever gets them.
-    pub fn messages(&self) -> broadcast::Receiver<Delivery> {
+    /// The nearby and direct messages for the user, from this moment on, and which direct ones
+    /// are gone. No other connection ever gets them.
+    pub fn messages(&self) -> broadcast::Receiver<Handed> {
         self.messages.subscribe()
     }
 
@@ -802,9 +822,9 @@ impl Drop for Visit<'_> {
     }
 }
 
-fn deliver(place: &Place, delivery: Delivery) {
+fn hand(place: &Place, handed: Handed) {
     // An error only means that the device is leaving.
-    let _ = place.messages.send(delivery);
+    let _ = place.messages.send(handed);
 }
 
 /// Tells everyone in the slots of a user again who they are connected to.
@@ -1947,10 +1967,10 @@ mod tests {
     }
 
     /// What a visit was handed since the last time, as the author and the text.
-    fn handed(messages: &mut broadcast::Receiver<Delivery>) -> Vec<(String, String)> {
+    fn handed(messages: &mut broadcast::Receiver<Handed>) -> Vec<(String, String)> {
         let messages = std::iter::from_fn(|| messages.try_recv().ok());
-        let messages = messages.map(|delivery| match delivery {
-            Delivery::Nearby(said) => {
+        let messages = messages.map(|handed| match handed {
+            Handed::Message(Delivery::Nearby(said)) => {
                 assert_eq!(said.id, None);
                 (said.username, said.text)
             }
@@ -2017,7 +2037,11 @@ mod tests {
             sent_at: Timestamp::now(),
         };
         visits.tell(3, "one".to_owned(), said);
+        visits.take_back_from(3, 1);
         assert!(handed(&mut on_waiting).is_empty());
+        visits.take_back_from(2, 1);
+        assert_eq!(on_new.try_recv(), Ok(Handed::Deleted { id: 1 }));
+        assert!(handed(&mut on_old).is_empty());
         drop(old);
         drop(new);
         assert!(visits.has(3));

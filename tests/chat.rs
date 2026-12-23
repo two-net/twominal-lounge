@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use service::{LiveConnection, PASSWORD, Service, is_news, next, next_of_any_kind};
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite;
-use twominal_lounge::models::{Block, Message, Recipient};
+use twominal_lounge::models::{Block, Message, Recipient, Report};
 
 /// Longer than any message takes.
 const MOMENT: Duration = Duration::from_millis(300);
@@ -57,6 +57,17 @@ impl<'a> User<'a> {
     async fn send(&self, message: Value) {
         let sent = self.try_send(&message).await;
         assert_eq!(sent, (StatusCode::NO_CONTENT, String::new()), "{message}");
+    }
+
+    /// Deletes a message, and returns the status and the reason if it was refused.
+    async fn try_delete(&self, id: &Value) -> (StatusCode, String) {
+        let response = self.post("/chat/delete", &json!({ "id": id })).await;
+        (response.status(), response.text().await.unwrap())
+    }
+
+    async fn delete(&self, id: &Value) {
+        let deleted = self.try_delete(id).await;
+        assert_eq!(deleted, (StatusCode::NO_CONTENT, String::new()));
     }
 
     async fn ask(&self, path: &str, body: &Value) -> Value {
@@ -127,6 +138,12 @@ async fn assert_gets(app: &mut LiveConnection, chat: &str, from: &str, text: &st
             .is_ok()
     );
     message
+}
+
+/// Checks that the next thing an app hears is that a message is gone.
+async fn assert_loses(app: &mut LiveConnection, id: &Value, is_direct: bool) {
+    let expected = json!({ "type": "deleted", "id": id, "is_direct": is_direct });
+    assert_eq!(next(app).await, expected);
 }
 
 /// Checks that nobody writes to a user for a while.
@@ -455,6 +472,7 @@ async fn only_people_in_the_lounge_can_write_and_only_to_others() {
             ("/chat/history", json!({})),
             ("/chat/conversations", json!({})),
             ("/chat/read", json!({ "username": "one", "up_to": 1 })),
+            ("/chat/delete", json!({ "id": 1 })),
         ] {
             let status = stranger.post(path, &body).await.status();
             assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -479,6 +497,132 @@ async fn two_people_can_write_to_each_other_at_the_same_moment() {
 }
 
 #[tokio::test]
+async fn a_deleted_message_is_gone_for_everyone() {
+    let service = Service::start("chat_take_back", "").await;
+    let one = User::new(&service, "one").await;
+    let two = User::new(&service, "two").await;
+    let three = User::new(&service, "three").await;
+    let offline = User::new(&service, "offline").await;
+    let (mut on_one, mut on_two) = (one.enter().await, two.enter().await);
+    let mut on_three = three.enter().await;
+
+    let mut ids = Vec::new();
+    for text in ["oops", "hello"] {
+        one.send(lounge(text)).await;
+        for app in [&mut on_two, &mut on_three] {
+            assert_gets(app, "lounge", "one", text).await;
+        }
+        ids.push(assert_gets(&mut on_one, "lounge", "one", text).await["id"].clone());
+    }
+    one.delete(&ids[0]).await;
+    for app in [&mut on_one, &mut on_two, &mut on_three] {
+        assert_loses(app, &ids[0], false).await;
+    }
+    let hello = texts(&[("one", "hello")]);
+    assert_eq!(two.history(json!({})).await, hello);
+
+    // Only the two of them hear about a direct message.
+    let mut ids = Vec::new();
+    for text in ["first", "second"] {
+        one.send(direct("two", text)).await;
+        assert_gets(&mut on_two, "direct", "one", text).await;
+        ids.push(assert_gets(&mut on_one, "direct", "one", text).await["id"].clone());
+    }
+    for (id, left) in [(&ids[1], vec![("one".to_owned(), 1)]), (&ids[0], vec![])] {
+        assert_eq!(two.conversations().await.len(), 1);
+        one.delete(id).await;
+        for app in [&mut on_one, &mut on_two] {
+            assert_loses(app, id, true).await;
+        }
+        assert_eq!(two.conversations().await, left);
+    }
+    assert!(two.history(json!({ "with": "one" })).await.is_empty());
+    assert!(one.history(json!({ "with": "two" })).await.is_empty());
+    assert!(one.conversations().await.is_empty());
+
+    // Those who are not here never get it.
+    one.send(direct("offline", "are you there?")).await;
+    let message = assert_gets(&mut on_one, "direct", "one", "are you there?").await;
+    one.delete(&message["id"]).await;
+    assert_loses(&mut on_one, &message["id"], true).await;
+    let mut on_offline = offline.enter().await;
+    assert_gets_nothing(&mut on_offline).await;
+    assert!(offline.conversations().await.is_empty());
+    assert!(offline.history(json!({ "with": "one" })).await.is_empty());
+
+    assert_gets_nothing(&mut on_three).await;
+    // The text is not only hidden.
+    let stored = stored(&service).await;
+    let stored: Vec<_> = stored.iter().map(|message| &message.text).collect();
+    assert_eq!(stored, ["hello"]);
+}
+
+#[tokio::test]
+async fn nobody_can_delete_the_message_of_someone_else() {
+    let service = Service::start("chat_not_theirs", "").await;
+    let one = User::new(&service, "one").await;
+    let two = User::new(&service, "two").await;
+    let three = User::new(&service, "three").await;
+    let (mut on_one, mut on_two) = (one.enter().await, two.enter().await);
+    let mut ids = Vec::new();
+    for (chat, message) in [
+        ("lounge", lounge("mine")),
+        ("direct", direct("two", "mine")),
+    ] {
+        one.send(message).await;
+        assert_gets(&mut on_two, chat, "one", "mine").await;
+        ids.push(assert_gets(&mut on_one, chat, "one", "mine").await["id"].clone());
+    }
+
+    // Nobody can find out which messages there are, so the answer is always the same.
+    let refused = (
+        StatusCode::NOT_FOUND,
+        "This is not a message of yours, or it is gone already.".to_owned(),
+    );
+    for id in [&ids[0], &ids[1], &json!(1_000_000)] {
+        for user in [&two, &three] {
+            assert_eq!(user.try_delete(id).await, refused);
+        }
+    }
+    for app in [&mut on_one, &mut on_two] {
+        assert_gets_nothing(app).await;
+    }
+    assert_eq!(stored(&service).await.len(), 2);
+
+    one.delete(&ids[0]).await;
+    assert_eq!(one.try_delete(&ids[0]).await, refused);
+}
+
+#[tokio::test]
+async fn a_report_keeps_its_copy_of_a_deleted_message() {
+    let service = Service::start("chat_reported", "").await;
+    let one = User::new(&service, "one").await;
+    let _two = User::new(&service, "two").await;
+    let mut app = one.enter().await;
+    one.send(lounge("something rude")).await;
+    let message = assert_gets(&mut app, "lounge", "one", "something rude").await;
+    let mut db = service.db.clone();
+    toasty::create!(Report {
+        reporter_id: 2,
+        reported_id: 1,
+        reason: "rude",
+        message_text: "something rude",
+    })
+    .exec(&mut db)
+    .await
+    .unwrap();
+
+    one.delete(&message["id"]).await;
+    assert!(stored(&service).await.is_empty());
+    let reports = Report::all().exec(&mut db).await.unwrap();
+    let copies: Vec<_> = reports
+        .iter()
+        .map(|report| report.message_text.as_deref())
+        .collect();
+    assert_eq!(copies, [Some("something rude")]);
+}
+
+#[tokio::test]
 async fn deleting_an_account_ends_its_direct_chats() {
     let service = Service::start("chat_deleted", "").await;
     let leaver = User::new(&service, "leaver").await;
@@ -499,5 +643,7 @@ async fn deleting_an_account_ends_its_direct_chats() {
 /// The other tests rely on this to tell a message from everything else.
 #[test]
 fn a_message_is_not_news() {
-    assert!(!is_news(&json!({ "type": "message" })));
+    for kind in ["message", "deleted"] {
+        assert!(!is_news(&json!({ "type": kind })));
+    }
 }

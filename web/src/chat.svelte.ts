@@ -16,6 +16,12 @@ export interface Said {
 export type Delivery = Said &
   ({ chat: 'lounge' | 'nearby' } | { chat: 'direct'; /** The other one of the two. */ with: string })
 
+/** A lounge or direct message that its author has deleted (CHT-6). */
+export interface Deletion {
+  id: number
+  is_direct: boolean
+}
+
 /** Someone who the user has exchanged direct messages with. */
 export interface Conversation {
   username: string
@@ -69,15 +75,19 @@ export class Log {
   #count = 0
   /** Whether what is being loaded may miss something by now. */
   #isStale = false
+  /** The IDs of messages that are gone, but can still be in what is being loaded. */
+  #deleted: ReadonlySet<number>
 
-  constructor(to: To) {
+  constructor(to: To, deleted: ReadonlySet<number>) {
     this.to = to
+    this.#deleted = deleted
   }
 
   /** Adds messages wherever they belong. Those that are here already do not change. */
   add(messages: Said[]) {
     const all = new Map(this.messages.map((message) => [message.key, message]))
     for (const message of messages) {
+      if (message.id !== null && this.#deleted.has(message.id)) continue
       const key = message.id ?? ++this.#count
       all.set(key, { ...message, key })
     }
@@ -92,6 +102,11 @@ export class Log {
     this.hasMore = this.to.chat !== 'nearby'
   }
 
+  remove(id: number) {
+    if (!this.messages.some((message) => message.id === id)) return
+    this.messages = this.messages.filter((message) => message.id !== id)
+  }
+
   /** Loads the latest messages, or those from before the ones that are here. */
   async load(isOlder = false): Promise<boolean> {
     if (this.isLoading) {
@@ -102,22 +117,25 @@ export class Log {
     this.#isStale = false
     this.problem = ''
     const before = isOlder ? this.messages[0]?.key : undefined
+    const last = isOlder ? [] : this.messages
     const username = this.to.chat === 'direct' ? this.to.username : undefined
     const { problem, answer } = await post('/chat/history', { with: username, before })
     this.isLoading = false
     if (this.#isStale) return this.load()
     this.problem = problem
     if (problem) return false
-    this.take(answer as History, isOlder)
+    this.take(answer as History, last)
     return true
   }
 
-  take({ messages, has_more }: History, isOlder = false) {
-    // There can be some missing in between if these are from before the connection was lost.
-    if (!isOlder && has_more) {
-      const oldest = messages[0]!.id!
-      this.messages = this.messages.filter(({ key }) => key >= oldest)
-    }
+  /**
+   * Adds what the service has sent. That replaces the last messages, if they were here before
+   * the app asked for the latest ones. While the connection was lost, some of them can have been
+   * deleted, and there can be some missing after them.
+   */
+  take({ messages, has_more }: History, last: Said[] = []) {
+    const lastIds = new Set(last.map(({ id }) => id))
+    this.messages = this.messages.filter(({ id }) => !lastIds.has(id))
     this.hasMore = has_more
     this.isLoaded = true
     this.add(messages)
@@ -133,6 +151,14 @@ export class Log {
     this.problem = problem
     // Everyone gets the message over the live connection, and so does this app.
     if (!problem) this.draft = ''
+  }
+
+  /** Deletes a message of the user for everyone (CHT-6). */
+  async delete(id: number) {
+    this.problem = ''
+    const { problem } = await post('/chat/delete', { id })
+    // As for a new message, this app hears about it with everyone else.
+    this.problem = problem
   }
 }
 
@@ -158,8 +184,10 @@ export class Chat {
   news = $state('')
   /** How many direct messages the user has not read yet. */
   unread = $derived(this.conversations.reduce((sum, { unread }) => sum + unread, 0))
-  #lounge = $state.raw(new Log({ chat: 'lounge' }))
-  #nearby = $state.raw(new Log({ chat: 'nearby' }))
+  /** The IDs of all messages that were deleted during this visit. No other gets the same one. */
+  #deleted = new Set<number>()
+  #lounge = $state.raw(this.#newLog({ chat: 'lounge' }))
+  #nearby = $state.raw(this.#newLog({ chat: 'nearby' }))
   /** By username. Only those that the user has opened during this visit. */
   #direct = new SvelteMap<string, Log>()
   /** The messages of the chat in front. */
@@ -200,8 +228,9 @@ export class Chat {
     this.partner = undefined
     this.conversations = []
     this.news = ''
-    this.#lounge = new Log({ chat: 'lounge' })
-    this.#nearby = new Log({ chat: 'nearby' })
+    this.#deleted.clear()
+    this.#lounge = this.#newLog({ chat: 'lounge' })
+    this.#nearby = this.#newLog({ chat: 'nearby' })
     this.#direct.clear()
     this.#bubbles.clear()
   }
@@ -223,6 +252,16 @@ export class Chat {
     }
   }
 
+  /** Takes away a message that its author has deleted (CHT-6). */
+  remove({ id, is_direct }: Deletion) {
+    this.#deleted.add(id)
+    if (!is_direct) return this.#lounge.remove(id)
+    for (const log of this.#direct.values()) log.remove(id)
+    notifications.close(id)
+    // Only the service knows whether it was unread, and which one is the latest now.
+    this.#loadConversations()
+  }
+
   /** Opens a kind of chat, or the last one. */
   open(name = this.name) {
     this.isOpen = true
@@ -242,7 +281,7 @@ export class Chat {
   /** Opens the direct chat with someone. */
   openDirect(username: string) {
     this.partner = username
-    if (!this.#direct.has(username)) this.#direct.set(username, newDirect(username))
+    if (!this.#direct.has(username)) this.#direct.set(username, this.#newDirect(username))
     this.open('direct')
   }
 
@@ -257,9 +296,12 @@ export class Chat {
     const history = answer as History
     // As its owner writes it
     const username = history.with!
-    const log = this.#direct.get(username) ?? newDirect(username)
-    log.take(history)
-    this.#direct.set(username, log)
+    // One that is here already knows more, or is loaded again.
+    if (!this.#direct.has(username)) {
+      const log = this.#newDirect(username)
+      log.take(history)
+      this.#direct.set(username, log)
+    }
     this.openDirect(username)
     return ''
   }
@@ -312,6 +354,7 @@ export class Chat {
     if (this.#isLookingAt(partner)) return this.look()
     this.news = `New message from ${partner}.`
     notifications.show({
+      id: id!,
       title: partner,
       body: text,
       isSilent: this.#surroundings.isQuiet(),
@@ -357,8 +400,12 @@ export class Chat {
     const ms = Math.min(shortest + text.length * perCharacter, longest)
     this.#bubbles.set(username, { text, until: performance.now() + ms })
   }
-}
 
-function newDirect(username: string): Log {
-  return new Log({ chat: 'direct', username })
+  #newLog(to: To): Log {
+    return new Log(to, this.#deleted)
+  }
+
+  #newDirect(username: string): Log {
+    return this.#newLog({ chat: 'direct', username })
+  }
 }

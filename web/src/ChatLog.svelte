@@ -4,6 +4,7 @@
   import type { Log } from './chat.svelte'
   import { isDesktop } from './elsewhere.svelte'
   import { findLinks } from './links'
+  import { live } from './live.svelte'
 
   /** The messages of one chat. Everything in them is only ever text (SEC-6). */
   let { log, label, empty }: { log: Log; label: string; empty: string } = $props()
@@ -19,21 +20,40 @@
   let list: HTMLElement
   /** Whether the user sees the latest message. If so, it stays that way. */
   let isAtEnd = true
-  /** The key of the oldest message until now. */
-  let lastFirst: number | undefined
+  /** The key of the message that the user may be about to delete. */
+  let opened = $state<number>()
+  let isDeleting = false
 
-  // New messages must not move what the user is reading, and older ones come in above it.
+  // What the user is reading must not move when older messages come in above it, or when someone
+  // deletes one there.
   $effect.pre(() => {
-    const first = log.messages[0]?.key
+    const keys = new Set(log.messages.map(({ key }) => String(key)))
     if (!list) return
-    const fromEnd = list.scrollHeight - list.scrollTop
-    const isOlder = first !== lastFirst
-    lastFirst = first
+    const stays = (element: HTMLElement) => keys.has(element.dataset.key!)
+    const elements = [...list.querySelectorAll<HTMLElement>('.message')]
+    const top = list.getBoundingClientRect().top
+    // The first one on the screen that is still there afterwards
+    const anchor = isAtEnd
+      ? undefined
+      : elements.find((element) => stays(element) && element.getBoundingClientRect().bottom > top)
+    const anchorTop = anchor?.getBoundingClientRect().top
+    // The focus would be lost with the message that it is in.
+    const focused = document.activeElement?.closest<HTMLElement>('.message')
+    const losesFocus = !!focused && list.contains(focused) && !stays(focused)
     tick().then(() => {
       if (isAtEnd) list.scrollTop = list.scrollHeight
-      else if (isOlder) list.scrollTop = list.scrollHeight - fromEnd
+      else if (anchor) list.scrollTop += anchor.getBoundingClientRect().top - anchorTop!
+      if (losesFocus) list.focus({ preventScroll: true })
     })
   })
+
+  /** The message disappears when the service tells everyone. */
+  async function remove(id: number) {
+    if (isDeleting) return
+    isDeleting = true
+    await log.delete(id)
+    isDeleting = false
+  }
 
   function noteScrolling() {
     // Browsers round these.
@@ -74,11 +94,22 @@
   }}
 >
   {#if log.hasMore}
-    <button disabled={log.isLoading} onclick={() => log.load(true)}>Show older messages</button>
+    <button class="older" disabled={log.isLoading} onclick={() => log.load(true)}>Show older messages</button>
   {/if}
-  {#each log.messages as { key, username, text, sent_at } (key)}
-    <div class="message">
-      <p class="author"><strong>{username}</strong> <time datetime={sent_at}>{timeOf(sent_at)}</time></p>
+  {#each log.messages as { key, id, username, text, sent_at } (key)}
+    <div class="message" data-key={key}>
+      <div class="author">
+        <p><strong>{username}</strong> <time datetime={sent_at}>{timeOf(sent_at)}</time></p>
+        <!-- Nobody stores nearby messages, so there is nothing to delete. -->
+        {#if id !== null && username === live.username}
+          <button
+            aria-expanded={key === opened}
+            onclick={() => (opened = key === opened ? undefined : key)}
+          >
+            Delete<span class="for-screen-readers">{` your message from ${timeOf(sent_at)}`}</span>
+          </button>
+        {/if}
+      </div>
       <!-- Its own direction must not change the order of what is around it. -->
       <p class="text"><bdi
           >{#each findLinks(text) as part, index (index)}{#if part.url}<a
@@ -88,6 +119,12 @@
                 onclick={(event) => openLink(event, part.url!)}>{part.text}</a
               >{:else}{part.text}{/if}{/each}</bdi
         ></p>
+      {#if id !== null && key === opened}
+        <div class="actions" {@attach (element) => element.scrollIntoView({ block: 'nearest' })}>
+          <span>You cannot get it back.</span>
+          <button onclick={() => remove(id)}>Delete for everyone</button>
+        </div>
+      {/if}
     </div>
   {:else}
     <p>{log.isLoading ? 'Loading…' : empty}</p>
@@ -123,11 +160,32 @@
     white-space: pre-wrap;
   }
 
-  time {
+  time,
+  .message button,
+  .actions {
     font-size: 0.8125rem;
   }
 
-  button {
+  .author,
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.25rem 0.5rem;
+  }
+
+  .actions {
+    margin-top: 0.25rem;
+  }
+
+  /* Smaller than others, because there can be many, but still large enough to hit (ACS-1). */
+  .message button {
+    min-height: 1.5rem;
+    padding: 0.125rem 0.5rem;
+  }
+
+  .older {
     display: block;
     margin: 0 auto 0.625rem;
   }

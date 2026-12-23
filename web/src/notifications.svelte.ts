@@ -7,6 +7,8 @@ const NAME = 'notifications'
 
 /** Something to tell the user, also while another app is in front. */
 interface Notice {
+  /** The ID of the message that it is about. */
+  id: number
   title: string
   body: string
   /** Whether it comes without a sound (STA-1). */
@@ -23,8 +25,8 @@ class Notifications {
   isOn = $state(recall(NAME) !== false)
   /** What the browser has to say. Until the user has answered, it is `'default'`. */
   permission = $state<NotificationPermission>(currentPermission())
-  /** The browser forgets what to do on a click if nothing else knows them. */
-  #shown = new Set<Notification>()
+  /** By message ID. The browser forgets what to do on a click if nothing else knows them. */
+  #shown = new Map<number, Notification>()
 
   /** Browsers only ask right after the user has clicked something. */
   get canAsk(): boolean {
@@ -47,7 +49,7 @@ class Notifications {
     this.permission = currentPermission()
   }
 
-  show({ title, body, isSilent, onclick }: Notice) {
+  show({ id, title, body, isSilent, onclick }: Notice) {
     this.refresh()
     if (!this.isOn || this.permission !== 'granted') return
     if (isDesktop) {
@@ -56,13 +58,21 @@ class Notifications {
       return
     }
     const notification = new Notification(title, { body, silent: isSilent })
-    this.#shown.add(notification)
-    notification.addEventListener('close', () => this.#shown.delete(notification))
+    this.#shown.set(id, notification)
+    notification.addEventListener('close', () => this.#shown.delete(id))
     notification.addEventListener('click', () => {
       window.focus()
       notification.close()
       onclick()
     })
+  }
+
+  /**
+   * Takes away the notification about a message, if it still shows. The desktop app cannot do
+   * that, so it stays there until the user does something about it.
+   */
+  close(id: number) {
+    this.#shown.get(id)?.close()
   }
 }
 

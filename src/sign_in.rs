@@ -149,7 +149,7 @@ impl IntoResponse for Refusal {
             | Self::InvalidMessage
             | Self::OwnUsername => StatusCode::UNPROCESSABLE_ENTITY,
             Self::UsernameTaken | Self::NobodyNearby | Self::NotInLounge => StatusCode::CONFLICT,
-            Self::UnknownUsername => StatusCode::NOT_FOUND,
+            Self::UnknownUsername | Self::UnknownMessage => StatusCode::NOT_FOUND,
             Self::WrongPassword
             | Self::WrongOwnPassword
             | Self::WrongRecoveryCode

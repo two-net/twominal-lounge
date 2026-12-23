@@ -21,7 +21,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, sleep_until, timeout};
 
 use crate::accounts::{Accounts, Refusal, Token, TokenHash};
-use crate::chat::Delivery;
+use crate::chat::{Delivery, Handed};
 use crate::config::Config;
 use crate::connections::Rules;
 use crate::database::reason;
@@ -162,6 +162,12 @@ enum ServiceMessage<'a> {
     /// Someone has written to the user, or the user to someone. Lounge and direct messages
     /// from before a [`ServiceMessage::Welcome`] have to be loaded, see [`crate::chat`].
     Message(Delivery),
+    /// The author of a lounge or direct message has deleted it (CHT-6). The app may not have it,
+    /// or may get it only after this, from what it is loading.
+    Deleted {
+        id: u64,
+        is_direct: bool,
+    },
     /// The user has to go through the steps before the first visit (ACC-5).
     /// Always the last message.
     FirstVisit,
@@ -465,6 +471,7 @@ async fn run(
                     Ok(News::Left { username }) => ServiceMessage::Left { username },
                     Ok(News::Door(door)) => ServiceMessage::Door(door),
                     Ok(News::Said(said)) => ServiceMessage::Message(Delivery::Lounge(said)),
+                    Ok(News::Deleted { id }) => ServiceMessage::Deleted { id, is_direct: false },
                     // There were too many at once, so start over.
                     Err(_) => {
                         let message;
@@ -478,9 +485,10 @@ async fn run(
                 send_news_at.get_or_insert_with(|| Instant::now() + NEWS_DELAY);
                 false
             }
-            delivery = messages.recv() => {
-                let message = match delivery {
-                    Ok(delivery) => ServiceMessage::Message(delivery),
+            handed = messages.recv() => {
+                let message = match handed {
+                    Ok(Handed::Message(delivery)) => ServiceMessage::Message(delivery),
+                    Ok(Handed::Deleted { id }) => ServiceMessage::Deleted { id, is_direct: true },
                     // As above. The app then loads all but the nearby messages again.
                     Err(_) => {
                         let message;

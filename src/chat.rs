@@ -5,6 +5,9 @@
 //! [`crate::live`]. An app that has just entered loads the lounge and the direct messages
 //! after that, so it misses nothing. It can get some twice, and knows them by their IDs.
 //!
+//! The live connection also tells them when someone has deleted a message (CHT-6). What they
+//! load can be from just before that, so they have to remember which ones are gone.
+//!
 //! The web app has the same types in `web/src/chat.svelte.ts`, so change both together.
 //!
 //! Message text must never get into the log (REL-6).
@@ -68,6 +71,16 @@ pub enum Delivery {
     },
 }
 
+/// What the app of one user gets, and the others do not.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Handed {
+    Message(Delivery),
+    /// A direct message is gone (CHT-6).
+    Deleted {
+        id: u64,
+    },
+}
+
 /// Who an app wants to send a message to.
 #[derive(Deserialize)]
 #[serde(tag = "chat", rename_all = "snake_case")]
@@ -121,6 +134,12 @@ pub struct Progress {
     username: String,
     /// The ID of the last one.
     up_to: u64,
+}
+
+/// Which message the user wants to delete.
+#[derive(Deserialize)]
+pub struct Unwanted {
+    id: u64,
 }
 
 pub struct Chat {
@@ -314,6 +333,30 @@ impl Chat {
             .await?;
         Ok(())
     }
+
+    /// Deletes a message that the user has written, for everyone (CHT-6). Reports have a copy
+    /// of their own, which stays.
+    async fn delete(&self, user: User, Unwanted { id }: Unwanted) -> Result<(), Refusal> {
+        let mut db = self.db.clone();
+        let message = Message::filter_by_id(id)
+            .filter(Message::fields().sender_id().eq(user.id))
+            .first()
+            .exec(&mut db)
+            .await?
+            .ok_or(Refusal::UnknownMessage)?;
+        let recipient = message.recipient.clone();
+        message.delete().exec(&mut db).await?;
+
+        match recipient {
+            Recipient::Lounge => self.visits.take_back(id),
+            Recipient::User { id: other_id } => {
+                for user_id in [other_id, user.id] {
+                    self.visits.take_back_from(user_id, id);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Whether a message is a direct one from one user to another.
@@ -389,6 +432,18 @@ pub async fn mark_read(
 ) -> Result<StatusCode, Refusal> {
     let user = chat.user(&headers).await?;
     chat.mark_read(user, progress).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deletes a lounge or direct message of the user. Nearby messages are never stored, so there
+/// is nothing to delete.
+pub async fn delete(
+    State(chat): State<Arc<Chat>>,
+    headers: HeaderMap,
+    Json(unwanted): Json<Unwanted>,
+) -> Result<StatusCode, Refusal> {
+    let user = chat.user(&headers).await?;
+    chat.delete(user, unwanted).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

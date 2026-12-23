@@ -145,6 +145,7 @@ pub enum Refusal {
     TooManySignUps,
     InvalidMessage,
     TooManyMessages,
+    UnknownMessage,
     UnknownUsername,
     /// They cannot write to themselves.
     OwnUsername,
@@ -183,6 +184,8 @@ impl Display for Refusal {
             Self::TooManyMessages => {
                 "You are sending too many messages at once. Try again in a few seconds."
             }
+            // The same for a message of someone else, which is none of their business.
+            Self::UnknownMessage => "This is not a message of yours, or it is gone already.",
             Self::UnknownUsername => "Nobody has this username.",
             Self::OwnUsername => "This is your own username. Choose someone else.",
             Self::NobodyNearby => "Nobody is near you now, so nobody would get this.",

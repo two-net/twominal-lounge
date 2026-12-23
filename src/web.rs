@@ -130,6 +130,7 @@ fn router(
         .route("/history", post(chat::history))
         .route("/conversations", post(chat::conversations))
         .route("/read", post(chat::mark_read))
+        .route("/delete", post(chat::delete))
         .with_state(chat);
     Router::new()
         .route("/health", get(health::answer).with_state(is_up))
