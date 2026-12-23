@@ -3,7 +3,8 @@
 //! full too (VOC-4), or locked (MAP-9).
 //!
 //! Where people are also decides who can hear and see each other (VOC-1), so this tells
-//! [`crate::relay`] whose voice, video and share to pass on to whom.
+//! [`crate::relay`] whose voice, video and share to pass on to whom. The cursors and lines on a
+//! share go through here, see [`crate::marks`].
 //!
 //! The service decides positions, not the apps (SEC-2): [`Visit::walk`] lets nobody
 //! through a wall, onto a taken seat or into a closed room, and nobody walk faster than
@@ -26,6 +27,7 @@ use crate::chat::{Delivery, Handed, Said};
 use crate::connections::{Pair, Rules, Slots, Someone};
 use crate::doors::Door;
 use crate::map::{AreaKind, Facing, Map, Tile};
+use crate::marks::{self, Action, Board, Change, Guest};
 use crate::models::Appearance;
 use crate::relay::{self, Command};
 
@@ -36,6 +38,10 @@ const NEWS_BACKLOG: usize = 4096;
 /// Nearby and direct messages that a busy connection can catch up on. One that misses more
 /// starts over too.
 const MESSAGE_BACKLOG: usize = 64;
+
+/// The same for cursors and lines, which is about 2 seconds of nine others who all move theirs.
+/// One that misses more only starts over with these, see [`Visit::marks`].
+const MARK_BACKLOG: usize = 512;
 
 /// How long an avatar takes to turn on the spot. Without this, a changed app could
 /// flood everyone else with turns.
@@ -55,6 +61,14 @@ const CAMERA_GAP: Duration = Duration::from_millis(500);
 
 /// The same for a share.
 const SHARE_GAP: Duration = Duration::from_millis(500);
+
+/// How often someone can move their cursor or add to a line, which is four times as often as
+/// the apps do. Without this, a changed app could flood everyone on a share.
+const MAX_MARKS_PER_SECOND: u32 = 100;
+
+/// How often someone can erase lines, or change what is allowed on their share. These are clicks
+/// on buttons, and they are counted on their own, so that cursors never keep them from working.
+const MAX_SWITCHES_PER_SECOND: u32 = 5;
 
 /// How long it takes until an app can ask for another connection for voice and video. The
 /// service has to do much more for one than the app.
@@ -176,12 +190,22 @@ pub struct Connection {
     pub has_share: bool,
 }
 
+/// Something new about the cursors and lines on a share that a user is on.
+#[derive(Debug, Clone)]
+pub struct Marked {
+    /// The username of the one who shares it.
+    pub sharer: String,
+    pub change: Arc<Change>,
+}
+
 pub struct Visits {
     map: Map,
     /// Most people in the lounge at once.
     capacity: usize,
     /// Who is connected. This also has the most people in a meeting room at once.
     rules: Rules,
+    /// How long a finished line on a share stays.
+    fade: Duration,
     /// Passes on voices, video and shares. Only used while `current` is locked, so that the commands are
     /// in order.
     relay: UnboundedSender<Command>,
@@ -218,6 +242,8 @@ struct Arrival {
     connected: watch::Sender<Vec<Connection>>,
     /// Hands nearby and direct messages to the visit.
     messages: broadcast::Sender<Handed>,
+    /// Hands the cursors and lines on shares to the visit.
+    marks: broadcast::Sender<Marked>,
     /// Tells the visit that it has ended.
     end: Arc<Notify>,
 }
@@ -232,12 +258,15 @@ struct Place {
     slots: Slots,
     /// Whether the camera is on. It is off on every arrival (VOC-5).
     has_camera: bool,
-    /// Whether they share a screen or a window. Nobody does on arrival.
-    has_share: bool,
+    /// The cursors and lines on what they share, if they share a screen or a window. Nobody
+    /// does on arrival.
+    share: Option<Board>,
     /// Tells the visit about them.
     connected: watch::Sender<Vec<Connection>>,
     /// Hands nearby and direct messages to the visit.
     messages: broadcast::Sender<Handed>,
+    /// Hands the cursors and lines on shares to the visit.
+    marks: broadcast::Sender<Marked>,
     /// When the last step or turn is over.
     ready_at: Instant,
     /// When the next emote may begin. This is separate, so that nobody has to wait
@@ -249,14 +278,45 @@ struct Place {
     camera_ready_at: Instant,
     /// When they may begin another share.
     share_ready_at: Instant,
+    /// How often they have moved their cursor or added to a line.
+    recent_marks: Recent,
+    /// How often they have erased lines, or changed what is allowed on their share.
+    recent_switches: Recent,
     /// When their app may ask for another connection for voice.
     voice_ready_at: Instant,
     /// Tells the visit that it has ended.
     end: Arc<Notify>,
 }
 
+/// How often someone has done something in the last second.
+struct Recent {
+    count: u32,
+    since: Instant,
+}
+
+impl Recent {
+    fn new(since: Instant) -> Self {
+        Self { count: 0, since }
+    }
+
+    /// Counts one more, and returns whether that is too many.
+    fn is_over(&mut self, most: u32, now: Instant) -> bool {
+        if now.saturating_duration_since(self.since) >= Duration::from_secs(1) {
+            *self = Self::new(now);
+        }
+        self.count = self.count.saturating_add(1);
+        self.count > most
+    }
+}
+
 impl Visits {
-    pub fn new(map: Map, capacity: usize, rules: Rules, relay: UnboundedSender<Command>) -> Self {
+    pub fn new(
+        map: Map,
+        capacity: usize,
+        rules: Rules,
+        fade: Duration,
+        relay: UnboundedSender<Command>,
+    ) -> Self {
         let current = Current {
             people: HashMap::new(),
             line: VecDeque::new(),
@@ -267,6 +327,7 @@ impl Visits {
             map,
             capacity,
             rules,
+            fade,
             relay,
             current: Mutex::new(current),
             news: broadcast::Sender::new(NEWS_BACKLOG),
@@ -297,6 +358,7 @@ impl Visits {
         let (sender, place_in_line) = watch::channel(None);
         let (connected_sender, connected) = watch::channel(Vec::new());
         let messages = broadcast::Sender::new(MESSAGE_BACKLOG);
+        let marks = broadcast::Sender::new(MARK_BACKLOG);
         let arrival = Arrival {
             user_id,
             username,
@@ -310,6 +372,7 @@ impl Visits {
             place_in_line: sender,
             connected: connected_sender,
             messages: messages.clone(),
+            marks: marks.clone(),
             end: end.clone(),
         };
         let mut current = self.current.lock().unwrap();
@@ -333,6 +396,7 @@ impl Visits {
             place_in_line,
             connected,
             messages,
+            marks,
             end,
         }
     }
@@ -377,14 +441,17 @@ impl Visits {
             blocks: arrival.blocks,
             slots: Slots::new(self.slots()),
             has_camera: false,
-            has_share: false,
+            share: None,
             connected: arrival.connected,
             messages: arrival.messages,
+            marks: arrival.marks,
             ready_at: now,
             emote_ready_at: now,
             lock_ready_at: now,
             camera_ready_at: now,
             share_ready_at: now,
+            recent_marks: Recent::new(now),
+            recent_switches: Recent::new(now),
             voice_ready_at: now,
             end: arrival.end,
         };
@@ -397,8 +464,13 @@ impl Visits {
             let user_id = arrival.user_id;
             self.tell_relay(Command::Leave { user_id });
             // Those who stay connected would not hear of it otherwise.
-            if last.has_camera || last.has_share {
+            if last.has_camera || last.share.is_some() {
                 tell_partners(&current.people, last.slots.voices());
+            }
+            for &sharer in last.slots.voices().iter().flatten() {
+                change_board(&mut current.people, sharer, |board| {
+                    board.let_go(user_id, now)
+                });
             }
         }
     }
@@ -444,10 +516,16 @@ impl Visits {
             place.slots.fill(&voices).then_some(user_id)
         };
         let changed: Vec<_> = people.iter_mut().filter_map(has_changed).collect();
-        for user_id in changed {
+        for &user_id in &changed {
             tell_connections(people, user_id);
             let voices = people[&user_id].slots.voices().to_vec();
             self.tell_relay(Command::Hear { user_id, voices });
+        }
+        // Only now, because apps forget what is on the share of someone who they are not
+        // connected to.
+        let now = Instant::now();
+        for user_id in changed {
+            update_board(people, user_id, now);
         }
     }
 
@@ -595,6 +673,7 @@ pub struct Visit<'a> {
     place_in_line: watch::Receiver<Option<usize>>,
     connected: watch::Receiver<Vec<Connection>>,
     messages: broadcast::Sender<Handed>,
+    marks: broadcast::Sender<Marked>,
     end: Arc<Notify>,
 }
 
@@ -615,6 +694,23 @@ impl Visit<'_> {
     /// are gone. No other connection ever gets them.
     pub fn messages(&self) -> broadcast::Receiver<Handed> {
         self.messages.subscribe()
+    }
+
+    /// The cursors and lines on all shares that the user is on, their own and those they see.
+    /// It begins with everything that is there now, so call this again after missing something.
+    pub fn marks(&self) -> broadcast::Receiver<Marked> {
+        let mut current = self.visits.current.lock().unwrap();
+        let marks = self.marks.subscribe();
+        let people = &mut current.people;
+        if let Some(place) = self.place(people) {
+            let user_id = self.user_id;
+            let others: Vec<_> = place.slots.voices().iter().flatten().copied().collect();
+            let now = Instant::now();
+            for sharer in others.into_iter().chain([user_id]) {
+                change_board(people, sharer, |board| board.all(user_id, now));
+            }
+        }
+        marks
     }
 
     /// Asks the relay for a connection for voice and video, which replaces the last one. The
@@ -665,7 +761,7 @@ impl Visit<'_> {
         let Some(place) = self.place(people) else {
             return;
         };
-        if place.has_share == is_on {
+        if place.share.is_some() == is_on {
             return;
         }
         if is_on {
@@ -674,25 +770,66 @@ impl Visit<'_> {
             };
             place.share_ready_at = ready_at;
         }
-        place.has_share = is_on;
+        // Every share begins without any marks, and takes them with it when it ends (CUR-11).
+        let colors = self.visits.slots() + 1;
+        place.share = is_on.then(|| Board::new(colors, self.visits.fade));
         let partners = place.slots.voices().to_vec();
         tell_partners(people, &partners);
+        update_board(people, self.user_id, now);
     }
 
     /// Makes the share of someone the large one for the user (SHR-2). It has to be someone who
-    /// they are connected to.
+    /// they are connected to, or the user, who then gets all others small.
     pub fn enlarge(&self, username: &str) {
+        let mut current = self.visits.current.lock().unwrap();
+        if let Some(sharer) = self.sharer(&mut current.people, username) {
+            let user_id = self.user_id;
+            self.visits.tell_relay(Command::Enlarge { user_id, sharer });
+        }
+    }
+
+    /// Moves the cursor of the user on a share, draws there, or changes what is on it. Only those
+    /// on the same share hear of it (SEC-3). Too many times at once are ignored.
+    pub fn mark(&self, sharer: &str, mut action: Action, now: Instant) {
         let mut current = self.visits.current.lock().unwrap();
         let people = &mut current.people;
         let Some(place) = self.place(people) else {
             return;
         };
-        let partners = place.slots.voices().to_vec();
-        let mut partners = partners.into_iter().flatten();
-        if let Some(sharer) = partners.find(|id| people[id].person.username == username) {
-            let user_id = self.user_id;
-            self.visits.tell_relay(Command::Enlarge { user_id, sharer });
-        }
+        let is_over = match action {
+            Action::Point { .. } | Action::Draw { .. } => {
+                place.recent_marks.is_over(MAX_MARKS_PER_SECOND, now)
+            }
+            Action::Erase | Action::Clear | Action::Allow { .. } => {
+                place.recent_switches.is_over(MAX_SWITCHES_PER_SECOND, now)
+            }
+        };
+        let Some(sharer) = self.sharer(people, sharer) else {
+            return;
+        };
+        let user_id = self.user_id;
+        change_board(people, sharer, |board| match &mut action {
+            _ if !is_over => board.act(user_id, action, now),
+            // Or the line would never fade.
+            Action::Draw {
+                points,
+                is_finished: true,
+                ..
+            } => {
+                points.clear();
+                board.act(user_id, action, now)
+            }
+            Action::Allow { request, .. } => board.refuse(user_id, *request),
+            _ => marks::News::new(),
+        });
+    }
+
+    /// Finds someone whose share the user can be on: those who they are connected to, and the
+    /// user.
+    fn sharer(&self, people: &mut HashMap<u64, Place>, username: &str) -> Option<u64> {
+        let partners = self.place(people)?.slots.voices().to_vec();
+        let mut sharers = partners.into_iter().flatten().chain([self.user_id]);
+        sharers.find(|id| people[id].person.username == username)
     }
 
     /// Takes the user one step further, or turns them, and tells everyone. A step
@@ -876,6 +1013,53 @@ fn hand(place: &Place, handed: Handed) {
     let _ = place.messages.send(handed);
 }
 
+/// Changes what is on the share of someone, if they share anything, and hands the news to those
+/// who should have them.
+fn change_board(
+    people: &mut HashMap<u64, Place>,
+    sharer: u64,
+    change: impl FnOnce(&mut Board) -> marks::News,
+) {
+    let Some(place) = people.get_mut(&sharer) else {
+        return;
+    };
+    let Some(board) = &mut place.share else {
+        return;
+    };
+    let news = change(board);
+    let sharer = place.person.username.clone();
+    for (user_id, change) in news {
+        if let Some(place) = people.get(&user_id) {
+            let sharer = sharer.clone();
+            // An error only means that the device is leaving.
+            let _ = place.marks.send(Marked { sharer, change });
+        }
+    }
+}
+
+/// Notes who is on the share of someone, if they share anything: they and everyone they are
+/// connected to. Call this after every change to that.
+fn update_board(people: &mut HashMap<u64, Place>, sharer: u64, now: Instant) {
+    let Some(place) = people.get_mut(&sharer) else {
+        return;
+    };
+    // It cannot stay where it is while this looks at the people around it.
+    let Some(mut board) = place.share.take() else {
+        return;
+    };
+    let partners = people[&sharer].slots.voices().iter().flatten();
+    let guests = [&sharer].into_iter().chain(partners).map(|id| Guest {
+        user_id: *id,
+        username: &people[id].person.username,
+        blocks: &people[id].blocks,
+    });
+    let news = board.set_people(&guests.collect::<Vec<_>>(), now);
+    if let Some(place) = people.get_mut(&sharer) {
+        place.share = Some(board);
+    }
+    change_board(people, sharer, |_| news);
+}
+
 /// Tells everyone in the slots of a user again who they are connected to.
 fn tell_partners(people: &HashMap<u64, Place>, slots: &[Option<u64>]) {
     for &user_id in slots.iter().flatten() {
@@ -893,7 +1077,7 @@ fn tell_connections(people: &HashMap<u64, Place>, user_id: u64) {
             username: other.person.username.clone(),
             slot,
             has_camera: other.has_camera,
-            has_share: other.has_share,
+            has_share: other.share.is_some(),
         })
     });
     place.connected.send_replace(connected.collect());
@@ -909,6 +1093,7 @@ fn after(ready_at: Instant, time: Duration, now: Instant) -> Option<Instant> {
 #[cfg(test)]
 mod tests {
     use futures_util::FutureExt;
+    use serde_json::json;
     use tokio::sync::mpsc;
 
     use super::*;
@@ -928,6 +1113,8 @@ mod tests {
     };
 
     const MILLISECOND: Duration = Duration::from_millis(1);
+
+    const FADE: Duration = Duration::from_secs(5);
 
     /// A lounge with room for everyone.
     fn visits() -> Visits {
@@ -950,7 +1137,7 @@ mod tests {
             range_tiles: 3.0,
             max_people,
         };
-        Visits::new(map::tests::small(), capacity, rules, relay)
+        Visits::new(map::tests::small(), capacity, rules, FADE, relay)
     }
 
     fn enter<'a>(visits: &'a Visits, user_id: u64, username: &str) -> Visit<'a> {
@@ -2076,6 +2263,240 @@ mod tests {
         assert_eq!(sharers(&second), ["one"]);
     }
 
+    /// What an app sends to draw a whole line from one point.
+    fn line(number: u64) -> Action {
+        let line = json!({
+            "action": "draw", "line": number, "points": [[1, 2]], "is_finished": true,
+        });
+        serde_json::from_value(line).unwrap()
+    }
+
+    fn point(x: u16) -> Action {
+        serde_json::from_value(json!({ "action": "point", "at": [x, 0] })).unwrap()
+    }
+
+    /// What a visit has heard about shares since the last time: whose share it is, what kind of
+    /// change, and the names of those who are on it if that is new.
+    fn marked(marks: &mut broadcast::Receiver<Marked>) -> Vec<String> {
+        let marks = std::iter::from_fn(|| marks.try_recv().ok());
+        let marks = marks.map(|Marked { sharer, change }| {
+            let change = serde_json::to_value(&*change).unwrap();
+            let mut words = vec![sharer, change["change"].as_str().unwrap().to_owned()];
+            let people = change["people"].as_array().into_iter().flatten();
+            words.extend(people.map(|person| person["username"].as_str().unwrap().to_owned()));
+            words.join(" ")
+        });
+        marks.collect()
+    }
+
+    #[test]
+    fn marks_only_reach_those_on_the_share() {
+        let visits = visits();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let far = enter(&visits, 3, "three");
+        walk_inside(&far);
+        let [mut on_first, mut on_second, mut on_far] = [&first, &second, &far].map(Visit::marks);
+        let (_, _, mut news) = visits.watch();
+        let now = Instant::now();
+        // There is no share yet.
+        second.mark("one", line(1), now);
+        first.set_share(true, now);
+        for marks in [&mut on_first, &mut on_second] {
+            assert_eq!(marked(marks), ["one all one two"]);
+        }
+
+        second.mark("one", point(1), now);
+        first.mark("one", line(1), now);
+        assert_eq!(marked(&mut on_first), ["one pointed"]);
+        assert_eq!(marked(&mut on_second), ["one drawn"]);
+        // Someone who is not connected can only guess the name.
+        far.mark("one", line(1), now);
+        second.mark("two", line(2), now);
+        second.mark("nobody", line(2), now);
+        for marks in [&mut on_first, &mut on_second, &mut on_far] {
+            assert_eq!(marked(marks), [""; 0]);
+        }
+        assert!(news.try_recv().is_err());
+
+        // Another share has marks of its own.
+        second.set_share(true, now);
+        first.mark("two", line(2), now);
+        assert_eq!(marked(&mut on_second), ["two all two one", "two drawn"]);
+        assert_eq!(marked(&mut on_first), ["two all two one"]);
+    }
+
+    #[test]
+    fn viewers_see_each_other_even_if_they_are_not_connected() {
+        let visits = visits();
+        let (sharer, below) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let above = enter(&visits, 3, "three");
+        let blocker = enter_with(&visits, 4, "four", &[3]);
+        // The sharer stops halfway between the entrance and the one who walks on.
+        let start = Instant::now();
+        for (visit, last) in [(&sharer, 2), (&below, 4)] {
+            for (y, step) in (1..=last).zip(0..) {
+                let now = start + step * map::STEP_TIME;
+                visit.walk(spot(2, y, Facing::Down), now).unwrap();
+            }
+        }
+        let now = start + 4 * map::STEP_TIME;
+        assert_eq!(connected(&sharer).len(), 3);
+        let names = |visit: &Visit| {
+            let mut names: Vec<_> = connected(visit).into_iter().map(|(name, _)| name).collect();
+            names.sort();
+            names
+        };
+        for visit in [&below, &above, &blocker] {
+            assert_eq!(names(visit), ["one"]);
+        }
+
+        let everyone = [&sharer, &below, &above, &blocker];
+        let mut marks = everyone.map(Visit::marks);
+        sharer.set_share(true, now);
+        for marks in &mut marks {
+            assert_eq!(marked(marks).len(), 1);
+        }
+        above.mark("one", line(1), now);
+        // A block still keeps two people apart (MOD-1).
+        let drawn = ["one drawn"];
+        let expected = [&drawn[..], &drawn, &[], &[]];
+        assert_eq!(marks.each_mut().map(marked), expected);
+    }
+
+    #[test]
+    fn marks_follow_who_is_on_the_share() {
+        let visits = visits();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let mut on_first = first.marks();
+        let now = Instant::now();
+        first.set_share(true, now);
+        second.mark("one", line(1), now);
+        assert_eq!(marked(&mut on_first), ["one all one two", "one drawn"]);
+
+        // Those who come get everything, and nobody else gets it again.
+        let third = enter(&visits, 3, "three");
+        assert_eq!(marked(&mut on_first), ["one people one two three"]);
+        let mut on_third = third.marks();
+        assert_eq!(marked(&mut on_third), ["one all one two three"]);
+
+        // Whoever goes on with another device is still on the share, but does not point at
+        // anything there.
+        let mut on_old = second.marks();
+        let other_device = enter(&visits, 2, "two");
+        assert_eq!(marked(&mut on_first), ["one pointed"]);
+        assert_eq!(marked(&mut on_old), ["one all one two three"]);
+        second.mark("one", point(3), now);
+        drop(second);
+        let mut on_second = other_device.marks();
+        assert_eq!(marked(&mut on_second), ["one all one two three"]);
+
+        // Whoever walks away hears nothing any more, and cannot do anything (SEC-3).
+        let later = walk_inside(&other_device);
+        assert_eq!(marked(&mut on_first), ["one people one three"]);
+        other_device.mark("one", line(2), later);
+        third.mark("one", point(4), later);
+        assert_eq!(marked(&mut on_second), [""; 0]);
+        assert_eq!(marked(&mut on_first), ["one pointed"]);
+        drop(third);
+        assert_eq!(marked(&mut on_first), ["one people one"]);
+    }
+
+    #[test]
+    fn all_marks_are_gone_when_the_share_ends() {
+        let visits = visits();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let now = Instant::now();
+        let has_marks = |visit: &Visit| {
+            let mut marks = visit.marks();
+            let marked = std::iter::from_fn(|| marks.try_recv().ok()).next()?;
+            let Change::All { lines, cursors, .. } = &*marked.change else {
+                panic!("not everything: {marked:?}");
+            };
+            assert_eq!(lines.is_empty(), cursors.is_empty());
+            Some(!lines.is_empty())
+        };
+        first.set_share(true, now);
+        second.mark("one", line(1), now);
+        assert_eq!(has_marks(&first), Some(true));
+
+        // Nobody can draw on it any more, and the next share is empty.
+        first.set_share(false, now);
+        second.mark("one", line(2), now);
+        assert_eq!([&first, &second].map(has_marks), [None; 2]);
+        first.set_share(true, now);
+        assert_eq!([&first, &second].map(has_marks), [Some(false); 2]);
+
+        // It also ends with the visit.
+        second.mark("one", line(3), now);
+        let other_device = enter(&visits, 1, "one");
+        assert_eq!([&other_device, &second].map(has_marks), [None; 2]);
+    }
+
+    #[test]
+    fn nobody_floods_a_share_but_a_line_can_always_be_finished() {
+        let visits = visits();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let now = Instant::now();
+        first.set_share(true, now);
+        let mut on_first = first.marks();
+        marked(&mut on_first);
+        let draw = |line: u64, is_finished: bool| {
+            let line = json!({
+                "action": "draw", "line": line, "points": [[1, 2]], "is_finished": is_finished,
+            });
+            serde_json::from_value::<Action>(line).unwrap()
+        };
+        second.mark("one", draw(1, false), now);
+        for x in 0..200 {
+            second.mark("one", point(x), now);
+        }
+        let most = MAX_MARKS_PER_SECOND as usize;
+        assert_eq!(marked(&mut on_first).len(), most);
+        second.mark("one", draw(1, false), now);
+        assert_eq!(marked(&mut on_first), [""; 0]);
+        second.mark("one", draw(1, true), now);
+        assert_eq!(marked(&mut on_first), ["one drawn"]);
+        // This does not get anyone around the limit.
+        for line in 2..100 {
+            second.mark("one", draw(line, true), now);
+        }
+        assert_eq!(marked(&mut on_first), [""; 0]);
+
+        // What the sharer switches off is off, even right after they have pointed too often.
+        let allow = |request: u32, drawing: bool| {
+            let allow = json!({
+                "action": "allow", "request": request,
+                "cursors": true, "drawing": drawing, "keeps_lines": false,
+            });
+            serde_json::from_value::<Action>(allow).unwrap()
+        };
+        let mut on_second = second.marks();
+        marked(&mut on_second);
+        for x in 0..200 {
+            first.mark("one", point(x), now);
+        }
+        marked(&mut on_second);
+        for request in 1..=MAX_SWITCHES_PER_SECOND {
+            first.mark("one", allow(request, request % 2 == 0), now);
+        }
+        let most = MAX_SWITCHES_PER_SECOND as usize;
+        for marks in [&mut on_first, &mut on_second] {
+            assert_eq!(marked(marks), vec!["one allowed"; most]);
+        }
+        // After too many, only the sharer hears that it is still off.
+        first.mark("one", allow(6, true), now);
+        assert_eq!(marked(&mut on_second), [""; 0]);
+        let change = on_first.try_recv().unwrap().change;
+        let expected = json!({
+            "change": "allowed", "request": 6,
+            "cursors": true, "drawing": false, "keeps_lines": false,
+        });
+        assert_eq!(serde_json::to_value(&*change).unwrap(), expected);
+
+        second.mark("one", point(1), now + Duration::from_secs(1));
+        assert_eq!(marked(&mut on_first), ["one pointed"]);
+    }
+
     #[test]
     fn people_in_line_are_not_connected_until_they_enter() {
         let visits = visits_for(2);
@@ -2193,7 +2614,7 @@ mod tests {
             range_tiles: 3.0,
             max_people: 3,
         };
-        let visits = Visits::new(map::tests::small(), 100, rules, relay);
+        let visits = Visits::new(map::tests::small(), 100, rules, FADE, relay);
         assert_eq!(visits.slots(), 2);
         let first = enter(&visits, 1, "one");
         assert_eq!(told(&mut commands), [""; 0]);
@@ -2218,9 +2639,13 @@ mod tests {
         // Only the share of someone who is connected can be the large one.
         third.enlarge("one");
         assert_eq!(told(&mut commands), ["2 enlarges 1"]);
-        for (visit, username) in [(&second, "one"), (&third, "two"), (&third, "nobody")] {
+        for (visit, username) in [(&second, "one"), (&third, "nobody")] {
             visit.enlarge(username);
         }
+        assert_eq!(told(&mut commands), [""; 0]);
+        // Or their own, and then all others are small.
+        third.enlarge("two");
+        assert_eq!(told(&mut commands), ["2 enlarges 2"]);
         visits.set_do_not_disturb(1, true);
         let nobody = ["1 hears [None, None]", "2 hears [None, None]"];
         assert_eq!(told(&mut commands), nobody);

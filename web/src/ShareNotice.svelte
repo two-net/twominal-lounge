@@ -1,9 +1,14 @@
 <script lang="ts">
   import { live } from './live.svelte'
 
-  /** Reminds the user that others see their screen, for as long as they do (SHR-4). */
+  /**
+   * Reminds the user that others see their screen, for as long as they do (SHR-4). Here they also
+   * decide what others can do on it (CUR-5, CUR-7).
+   */
 
-  const { voice } = live
+  const { marks, voice } = live
+
+  let board = $derived(voice.share && marks.on(live.username))
 
   /** Not every browser tells what the user has chosen. */
   const names: Record<string, string> = {
@@ -20,7 +25,35 @@
   <p role="status">
     {#if voice.share}You are sharing {what} with everyone you are connected to.{/if}
   </p>
-  {#if voice.share}<button onclick={() => voice.stopShare()}>Stop sharing</button>{/if}
+  {#if voice.share}
+    {#if board}
+      <label>
+        <input
+          type="checkbox"
+          bind:checked={() => board.allowed.cursors, (cursors) => board.allow({ cursors })}
+        />
+        Others' cursors
+      </label>
+      <label>
+        <input
+          type="checkbox"
+          bind:checked={() => board.allowed.drawing, (drawing) => board.allow({ drawing })}
+        />
+        Drawing
+      </label>
+      <label>
+        <input
+          type="checkbox"
+          bind:checked={
+            () => board.allowed.keeps_lines, (keeps_lines) => board.allow({ keeps_lines })
+          }
+        />
+        Keep lines
+      </label>
+      <button onclick={() => board.clear()}>Clear all lines</button>
+    {/if}
+    <button onclick={() => voice.stopShare()}>Stop sharing</button>
+  {/if}
 </div>
 
 <style>
@@ -42,5 +75,15 @@
   p {
     margin: 0;
     font-weight: bold;
+  }
+
+  label {
+    display: flex;
+    align-items: center;
+    gap: 0.375rem;
+  }
+
+  input {
+    margin: 0;
   }
 </style>

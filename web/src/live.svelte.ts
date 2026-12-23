@@ -4,6 +4,7 @@ import type { Appearance } from './appearance'
 import { Chat, type Deletion, type Delivery } from './chat.svelte'
 import type { Emote } from './emotes'
 import { areaName, doorwayAt, meetingRoom } from './map'
+import { Marks, type Marked } from './marks.svelte'
 import type { PersonStatus } from './status'
 import { recall, remember } from './storage'
 import { Voice, type Connection, type PushToTalk, type VoiceSettings } from './voice.svelte'
@@ -51,6 +52,7 @@ type ServiceMessage =
   | { type: 'connected'; people: Connection[] }
   | ({ type: 'message' } & Delivery)
   | ({ type: 'deleted' } & Deletion)
+  | ({ type: 'marks' } & Marked)
   | { type: 'first_visit' }
   | { type: 'signed_out' }
   | { type: 'entered_elsewhere' }
@@ -121,11 +123,20 @@ class Live {
   voice = new Voice({
     offer: (offer) => this.#send({ type: 'open_voice', offer }),
     setCamera: (isOn) => this.#send({ type: 'camera', is_on: isOn }),
-    setShare: (isOn) => this.#send({ type: 'share', is_on: isOn }),
+    setShare: (isOn) => {
+      this.#send({ type: 'share', is_on: isOn })
+      this.#keepMarks()
+    },
     enlarge: (username) => this.#send({ type: 'enlarge', username }),
     username: () => this.username,
     me: () => this.walker,
     other: (username) => this.others.get(username),
+  })
+  /** Where people point on shares, and what they draw there. */
+  marks = new Marks({
+    send: (sharer, action) => this.#send({ type: 'mark', sharer, ...action }),
+    username: () => this.username,
+    fadeSeconds: () => this.settings?.share.fade_seconds ?? 0,
   })
   /** What people write to each other. */
   chat = new Chat({
@@ -181,7 +192,7 @@ class Live {
     this.room = this.doorway = undefined
     this.#putBacks = 0
     this.#activity.startOver()
-    this.voice.close()
+    this.#leaveOthers()
     // The address has no scheme on purpose: from an https page, the browser
     // then always makes an encrypted connection.
     const socket = new WebSocket('/live')
@@ -194,7 +205,7 @@ class Live {
     socket.addEventListener('close', () => {
       if (this.#socket !== socket) return
       this.status = 'disconnected'
-      this.voice.close()
+      this.#leaveOthers()
     })
   }
 
@@ -229,6 +240,7 @@ class Live {
         // If this comes again during a visit, the service does not know the latest.
         if (this.status !== 'connected') this.voice.setPushToTalk(message.push_to_talk)
         this.status = 'connected'
+        this.marks.forget()
         this.voice.open(message.settings.voice)
         this.chat.start()
         break
@@ -265,6 +277,10 @@ class Live {
         break
       case 'connected':
         this.voice.setConnections(message.people)
+        this.#keepMarks()
+        break
+      case 'marks':
+        this.marks.receive(message)
         break
       case 'message':
         this.chat.receive(message)
@@ -278,7 +294,7 @@ class Live {
         // The service hangs up now, which is not a problem to report.
         this.#socket = undefined
         this.status = message.type
-        this.voice.close()
+        this.#leaveOthers()
         if (message.type === 'signed_out') this.chat.forget()
         break
     }
@@ -315,6 +331,17 @@ class Live {
   /** Keeps the user from being away. Call this whenever they do something (STA-1). */
   noteActivity() {
     this.#activity.note()
+  }
+
+  /** Ends everything that is between the user and those near them. */
+  #leaveOthers() {
+    this.voice.close()
+    this.marks.forget()
+  }
+
+  /** Everything on a share is gone as soon as it ends, or the user does not see it any more. */
+  #keepMarks() {
+    this.marks.keepOnly(this.voice.sharers)
   }
 
   #canEnter(room: string): boolean {
@@ -378,6 +405,7 @@ class Live {
       | 'camera'
       | 'share'
       | 'enlarge'
+      | 'mark'
     [key: string]: unknown
   }) {
     // While the connection is closing, there is nobody to tell.

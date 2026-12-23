@@ -55,7 +55,7 @@ These steps are for one Linux server with systemd, Docker and the Docker Compose
 
    Video and shares need most of the bandwidth. The server sends up to about 2.5 Mbit/s to each user, when nine others near them have their cameras on. In a full lounge where everyone has nine cameras on screen, that is about 500 Mbit/s.
 
-   Each user who looks at a share gets up to about 3 Mbit/s more, and 0.15 Mbit/s for each thumbnail of another one. A share that nine others look at adds up to 27 Mbit/s. In a full lounge where everyone looks at a share, that is about 600 Mbit/s. Shares need much less while nothing moves in them.
+   Each user who looks at a share gets up to about 3 Mbit/s more, and 0.15 Mbit/s for each thumbnail of another one. A share that nine others look at adds up to 27 Mbit/s. In a full lounge where everyone looks at a share, that is about 600 Mbit/s. Shares need much less while nothing moves in them. The cursors and lines on a share go through the https address, and add about 0.03 Mbit/s to each user for everyone else who points or draws at that moment.
 
 ## Update
 

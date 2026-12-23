@@ -28,10 +28,11 @@ use crate::database::reason;
 use crate::doors::Door;
 use crate::level::Levels;
 use crate::map::Map;
+use crate::marks::{Action, Change};
 use crate::models::{Appearance, PushToTalk, User};
 use crate::relay::{self, Command};
 use crate::sign_in;
-use crate::visits::{Connection, Emote, News, Person, Spot, Visits};
+use crate::visits::{Connection, Emote, Marked, News, Person, Spot, Visits};
 
 /// Proxies often close a connection that is quiet for 60 seconds.
 const PING_INTERVAL: Duration = Duration::from_secs(25);
@@ -103,6 +104,14 @@ enum AppMessage {
     /// The user sees this share large from now on (SHR-2).
     Enlarge {
         username: String,
+    },
+    /// The user points at something on a share, draws there, or changes what is on it (CUR-1,
+    /// CUR-3). It can be their own share too.
+    Mark {
+        /// Whose share it is.
+        sharer: String,
+        #[serde(flatten)]
+        action: Action,
     },
 }
 
@@ -179,6 +188,15 @@ enum ServiceMessage<'a> {
         id: u64,
         is_direct: bool,
     },
+    /// Something new about the cursors and lines on a share that the user is on. The app forgets
+    /// them with every [`ServiceMessage::Welcome`], and when the share is not among those of
+    /// [`ServiceMessage::Connected`] any more.
+    Marks {
+        /// Whose share it is. This can be the user of this device.
+        sharer: String,
+        #[serde(flatten)]
+        change: &'a Change,
+    },
     /// The user has to go through the steps before the first visit (ACC-5).
     /// Always the last message.
     FirstVisit,
@@ -232,7 +250,8 @@ impl Live {
             max_people: config.voice.max_people as usize,
         };
         let capacity = config.lounge.capacity as usize;
-        let visits = Visits::new(Map::shipped(), capacity, rules, relay);
+        let fade = Duration::from_secs_f64(config.share.fade_seconds);
+        let visits = Visits::new(Map::shipped(), capacity, rules, fade, relay);
         let settings = AppSettings {
             voice: VoiceSettings {
                 full_volume_tiles: config.voice.full_volume_tiles,
@@ -409,6 +428,7 @@ async fn run(
     };
     let (message, mut news) = arrive(&mut place_in_line);
     send(&mut socket, &message).await?;
+    let mut marks = visit.marks();
 
     let token_hash = token.hash();
     let mut renewals = interval_at(Instant::now() + RENEW_INTERVAL, RENEW_INTERVAL);
@@ -451,6 +471,9 @@ async fn run(
                         Some(AppMessage::Camera { is_on }) => visit.set_camera(is_on, now),
                         Some(AppMessage::Share { is_on }) => visit.set_share(is_on, now),
                         Some(AppMessage::Enlarge { username }) => visit.enlarge(&username),
+                        Some(AppMessage::Mark { sharer, action }) => {
+                            visit.mark(&sharer, action, now);
+                        }
                         Some(AppMessage::Move { .. }) | None => {}
                     }
                     false
@@ -473,6 +496,11 @@ async fn run(
             Ok(()) = place_in_line.changed() => {
                 let message;
                 (message, news) = arrive(&mut place_in_line);
+                if news.is_some() {
+                    // These can be here already, but the app only takes them after the welcome.
+                    connected.mark_changed();
+                    marks = visit.marks();
+                }
                 send(&mut socket, &message).await?;
                 false
             }
@@ -489,8 +517,9 @@ async fn run(
                     Err(_) => {
                         let message;
                         (message, news) = arrive(&mut place_in_line);
-                        // The app has forgotten this too.
+                        // The app has forgotten these too.
                         connected.mark_changed();
+                        marks = visit.marks();
                         message
                     }
                 };
@@ -507,6 +536,7 @@ async fn run(
                         let message;
                         (message, news) = arrive(&mut place_in_line);
                         connected.mark_changed();
+                        marks = visit.marks();
                         message
                     }
                 };
@@ -516,6 +546,19 @@ async fn run(
             Ok(()) = connected.changed() => {
                 let people = connected.borrow_and_update().clone();
                 send(&mut socket, &ServiceMessage::Connected { people }).await?;
+                false
+            }
+            marked = marks.recv() => {
+                match marked {
+                    Ok(Marked { sharer, change }) => {
+                        let change = &*change;
+                        socket.feed(text(&ServiceMessage::Marks { sharer, change })).await?;
+                        send_news_at.get_or_insert_with(|| Instant::now() + NEWS_DELAY);
+                    }
+                    // There were too many at once. What comes now replaces all of them, and
+                    // nothing else has to start over.
+                    Err(_) => marks = visit.marks(),
+                }
                 false
             }
             Some(event) = voice_events.recv() => {

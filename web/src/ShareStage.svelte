@@ -1,14 +1,37 @@
 <script lang="ts">
   import { tick } from 'svelte'
   import { live } from './live.svelte'
+  import SharePicture from './SharePicture.svelte'
 
-  /** The shares of everyone who the user is connected to, one large and the others small (SHR-2). */
+  /**
+   * The shares of everyone who the user is connected to, and their own (CUR-9). One is large and
+   * the others are small (SHR-2).
+   */
 
-  const { voice } = live
+  const { marks, voice } = live
   const { compare } = new Intl.Collator('en')
 
-  let sharers = $derived(voice.connections.filter((other) => other.has_share))
+  interface Share {
+    username: string
+    isOwn: boolean
+    stream: MediaStream | undefined
+  }
+
+  let own = $derived.by((): Share[] => {
+    const { share } = voice
+    if (!share) return []
+    return [{ username: live.username, isOwn: true, stream: new MediaStream([share]) }]
+  })
+  let sharers = $derived([
+    ...own,
+    ...voice.connections
+      .filter((other) => other.has_share)
+      .map(({ username, slot }): Share => {
+        return { username, isOwn: false, stream: voice.sharePictures[slot] }
+      }),
+  ])
   let large = $derived(sharers.find(({ username }) => username === voice.largeShare))
+  let board = $derived(large && marks.on(large.username))
   /** In the order of the people list, which does not change with every step. */
   let others = $derived(
     sharers
@@ -38,27 +61,25 @@
   onfullscreenchange={() => (isFullScreen = !!stage && document.fullscreenElement === stage)}
 />
 
-{#snippet picture(slot: number, label?: string)}
-  <video
-    autoplay
-    playsinline
-    muted
-    aria-label={label}
-    aria-hidden={!label}
-    {@attach (video) => {
-      video.srcObject = voice.sharePictures[slot] ?? null
-    }}
-  ></video>
-{/snippet}
-
 {#if large}
   <!-- A click must not take the focus from the map, or the keys would stop. -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <section aria-label="Shares" onmousedown={(event) => event.preventDefault()}>
     <div class="large" bind:this={stage}>
-      {@render picture(large.slot, `Share of ${large.username}`)}
+      <SharePicture
+        stream={large.stream}
+        {board}
+        label={large.isOwn ? 'Your share' : `Share of ${large.username}`}
+        isLarge
+      />
       <div class="bar">
-        <span class="name">Shared by {large.username}</span>
+        <span class="name">
+          {large.isOwn ? 'Your share, as others see it.' : `Shared by ${large.username}.`}
+          {#if board}
+            {board.allowed.drawing ? 'Press and drag on it to draw.' : 'Drawing is turned off.'}
+          {/if}
+        </span>
+        <button onclick={() => board?.erase()}>Erase my lines</button>
         <button bind:this={fullScreenButton} onclick={toggleFullScreen}>
           {isFullScreen ? 'Leave full screen' : 'Full screen'}
         </button>
@@ -67,15 +88,15 @@
     {#if others.length}
       <!-- Safari only calls it a list with this role, because it has no bullets. -->
       <ul role="list" aria-label="Other shares">
-        {#each others as { username, slot } (username)}
+        {#each others as { username, isOwn, stream } (username)}
           <li>
             <button
               class="small"
-              aria-label="Show the share of {username} large"
+              aria-label="Show {isOwn ? 'your share' : `the share of ${username}`} large"
               onclick={(event) => enlarge(username, event.currentTarget)}
             >
-              {@render picture(slot)}
-              <span class="name">{username}</span>
+              <SharePicture {stream} board={marks.on(username)} />
+              <span class="name">{isOwn ? 'Your share' : username}</span>
             </button>
           </li>
         {/each}
@@ -102,14 +123,7 @@
     background: #211c2b;
   }
 
-  video {
-    display: block;
-    width: 100%;
-    /* Never cut off, because there can be text up to the edge. */
-    object-fit: contain;
-  }
-
-  .large video {
+  .large > :global(.picture) {
     flex: 1;
     min-height: 0;
   }
@@ -152,7 +166,7 @@
     cursor: pointer;
   }
 
-  .small video {
+  .small > :global(.picture) {
     aspect-ratio: 16 / 9;
   }
 

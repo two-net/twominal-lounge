@@ -140,7 +140,7 @@ export class Voice {
   shareNotice = $state('')
   /** The share in each slot. */
   sharePictures = $state.raw<MediaStream[]>([])
-  /** Whose share the user sees large. The others are thumbnails (SHR-2). */
+  /** Whose share the user sees large, which can be their own. The others are thumbnails (SHR-2). */
   largeShare = $state<string>()
   /** Kept until the page is closed, also for those who leave and come back. */
   #volumes = new SvelteMap<string, PersonalVolume>()
@@ -203,8 +203,8 @@ export class Voice {
     this.#disconnect()
     this.mute()
     this.turnOffCamera()
-    this.stopShare()
     this.connections = []
+    this.stopShare()
     this.largeShare = undefined
     this.isInterrupted = this.isBlocked = false
     this.notice = this.cameraNotice = this.shareNotice = ''
@@ -224,11 +224,23 @@ export class Voice {
   setConnections(connections: Connection[]) {
     this.connections = connections
     this.updateVolumes()
-    // Whoever begins to share later does not take the place of what the user looks at.
-    const sharers = connections.filter((other) => other.has_share)
-    if (!sharers.some(({ username }) => username === this.largeShare)) {
-      this.enlarge(sharers[0]?.username)
-    }
+    this.#replaceLarge()
+  }
+
+  /** Everyone whose share is on the screen. The user sees their own too (CUR-9). */
+  get sharers(): string[] {
+    const others = this.connections.filter((other) => other.has_share)
+    const own = this.share ? [this.#surroundings.username()] : []
+    return [...others.map(({ username }) => username), ...own]
+  }
+
+  /**
+   * Shows another share large if the last one is over. Whoever begins to share later does not
+   * take the place of what the user looks at.
+   */
+  #replaceLarge() {
+    const { sharers, largeShare } = this
+    if (!largeShare || !sharers.includes(largeShare)) this.enlarge(sharers[0])
   }
 
   /** Shows the share of someone large, and the last one as a thumbnail. */
@@ -408,6 +420,8 @@ export class Voice {
     this.#smallShare = track.clone()
     this.#sendShare()
     this.#surroundings.setShare(true)
+    // This is where they see what others point at, and where they can draw (CUR-4, CUR-9).
+    this.enlarge(this.#surroundings.username())
   }
 
   stopShare() {
@@ -419,6 +433,7 @@ export class Voice {
     this.share = this.#smallShare = undefined
     this.#sendShare()
     this.#surroundings.setShare(false)
+    this.#replaceLarge()
   }
 
   #sendShare() {
