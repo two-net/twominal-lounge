@@ -68,6 +68,11 @@ export function areaName(tile: Tile): string {
   return areaAt(tile)?.name ?? 'Lounge floor'
 }
 
+/** Whether a tile is outside of all rooms, where people can fight (PVP-1). */
+export function isLoungeFloor(tile: Tile): boolean {
+  return !areaAt(tile)
+}
+
 /** The name of the meeting room that a tile is in. */
 export function meetingRoom(tile: Tile): string | undefined {
   const area = areaAt(tile)

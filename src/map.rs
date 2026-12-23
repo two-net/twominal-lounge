@@ -33,6 +33,22 @@ pub enum Facing {
     Right,
 }
 
+impl Facing {
+    /// Whether a tile is in front of someone who looks this way. That is a quarter of
+    /// everything around them, with both diagonals. It begins with their own tile, because
+    /// avatars can stand on the same one.
+    pub fn is_toward(self, from: Tile, to: Tile) -> bool {
+        let (x, y) = (to.x - from.x, to.y - from.y);
+        let (ahead, aside) = match self {
+            Self::Up => (-y, x),
+            Self::Down => (y, x),
+            Self::Left => (-x, y),
+            Self::Right => (x, y),
+        };
+        ahead >= aside.abs()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AreaKind {
@@ -336,6 +352,28 @@ pub(crate) mod tests {
         assert_eq!(map.seat(tile(2, 3)), None);
         assert_eq!(map.seat(tile(1, 2)), None);
         assert_eq!(map.seat(tile(-1, 3)), None);
+    }
+
+    #[test]
+    fn a_quarter_of_everything_is_in_front_of_someone() {
+        let sides = [
+            (Facing::Up, tile(5, 4)),
+            (Facing::Down, tile(5, 6)),
+            (Facing::Left, tile(4, 5)),
+            (Facing::Right, tile(6, 5)),
+        ];
+        for (facing, _) in sides {
+            let is_toward = |to| facing.is_toward(tile(5, 5), to);
+            assert!(is_toward(tile(5, 5)), "{facing:?}");
+            for (side, next) in sides {
+                assert_eq!(is_toward(next), side == facing, "{facing:?} to {side:?}");
+            }
+            let corners = [tile(4, 4), tile(6, 4), tile(4, 6), tile(6, 6)];
+            let corners = corners.into_iter().filter(|&corner| is_toward(corner));
+            assert_eq!(corners.count(), 2, "{facing:?}");
+        }
+        assert!(Facing::Up.is_toward(tile(5, 5), tile(6, 3)));
+        assert!(!Facing::Up.is_toward(tile(5, 5), tile(7, 4)));
     }
 
     #[test]

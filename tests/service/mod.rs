@@ -238,10 +238,18 @@ pub async fn next(connection: &mut LiveConnection) -> Value {
     }
 }
 
-/// Whether a message is only about someone who enters, changes, moves, plays an emote
-/// or leaves, about a door, or about who can hear each other.
+/// Whether a message is only about someone who enters, changes, moves, plays an emote,
+/// attacks or leaves, about a door, or about who can hear each other.
 pub fn is_news(message: &Value) -> bool {
-    let news = ["person", "moved", "emoted", "left", "door", "connected"];
+    let news = [
+        "person",
+        "moved",
+        "emoted",
+        "attacked",
+        "left",
+        "door",
+        "connected",
+    ];
     news.contains(&message["type"].as_str().unwrap())
 }
 

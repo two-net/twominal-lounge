@@ -3,7 +3,8 @@ import { Activity } from './activity'
 import type { Appearance } from './appearance'
 import { Chat, type Deletion, type Delivery } from './chat.svelte'
 import type { Emote } from './emotes'
-import { areaName, doorwayAt, meetingRoom } from './map'
+import type { Condition, Hit } from './fighting'
+import { areaName, doorwayAt, isLoungeFloor, meetingRoom } from './map'
 import { Marks, type Action, type Marked } from './marks.svelte'
 import { ShareOverlay } from './overlay.svelte'
 import type { PersonStatus } from './status'
@@ -15,6 +16,7 @@ import { Me, Other, type Spot, type WalkEnd } from './walking'
 export interface AppSettings {
   voice: VoiceSettings
   share: { fade_seconds: number }
+  combat: { cooldown_ms: number }
 }
 
 /** Someone in the lounge. The username is unique, and it never changes. */
@@ -40,12 +42,13 @@ type ServiceMessage =
       username: string
       settings: AppSettings
       push_to_talk: PushToTalk
-      people: (Person & Spot)[]
+      people: (Person & Condition & Spot)[]
       doors: Door[]
     }
-  | ({ type: 'person' } & Person & Spot)
+  | ({ type: 'person' } & Person & Condition & Spot)
   | ({ type: 'moved'; username: string } & Spot)
   | { type: 'emoted'; username: string; emote: Emote }
+  | { type: 'attacked'; username: string; hit: Hit | null }
   | ({ type: 'put_back' } & Spot)
   | { type: 'left'; username: string }
   | ({ type: 'door' } & Door)
@@ -243,7 +246,10 @@ class Live {
             this.areas.delete(username)
           }
         }
-        for (const person of message.people) this.#place(person.username, person)
+        for (const person of message.people) {
+          this.#place(person.username, person)
+          this.#walkerOf(person.username)?.fighter.receive(person)
+        }
         this.doors.clear()
         for (const door of message.doors) this.doors.set(door.room, door)
         // If this comes again during a visit, the service does not know the latest.
@@ -256,6 +262,7 @@ class Live {
       case 'person':
         this.people = [...this.#without(message.username), message]
         this.#place(message.username, message)
+        this.#walkerOf(message.username)?.fighter.receive(message)
         // Nobody should be heard or seen who may have left their desk (STA-1).
         if (message.username === this.username && message.status === 'away') {
           this.voice.mute('Your microphone was muted because you were away.')
@@ -268,6 +275,12 @@ class Live {
       case 'emoted':
         // The avatar of the user plays it already.
         this.others.get(message.username)?.react(message.emote)
+        break
+      case 'attacked':
+        // As above
+        this.others.get(message.username)?.attack()
+        this.#walkerOf(message.username)?.fighter.expose()
+        if (message.hit) this.#walkerOf(message.hit.username)?.takeHit(message.hit)
         break
       case 'put_back':
         this.#putBacks++
@@ -321,6 +334,12 @@ class Live {
   isFull(room: string): boolean {
     const inside = [...this.areas.values()].filter((area) => area === room)
     return !!this.settings && inside.length >= this.settings.voice.max_people
+  }
+
+  /** Whether someone cannot attack others or be attacked now (PVP-2). */
+  isProtected({ status }: Person, { tile, fighter }: Me | Other): boolean {
+    const isElsewhere = !isLoungeFloor(tile) || status === 'do_not_disturb' || status === 'away'
+    return isElsewhere || fighter.isProtected
   }
 
   /** Locks or unlocks the meeting room that the user is in. */
@@ -381,6 +400,10 @@ class Live {
     }
   }
 
+  #walkerOf(username: string): Me | Other | undefined {
+    return username === this.username ? this.walker : this.others.get(username)
+  }
+
   #without(username: string) {
     return this.people.filter((person) => person.username !== username)
   }
@@ -397,6 +420,10 @@ class Live {
           this.#send({ type: 'move', x, y, facing, put_backs: this.#putBacks })
         },
         emote: (emote) => this.#send({ type: 'emote', emote }),
+        attack: () => this.#send({ type: 'attack' }),
+        // Whoever presses the key is not away any more, even if the service has not said so yet.
+        canFight: () => isLoungeFloor(this.walker!.tile) && this.me?.status !== 'do_not_disturb',
+        attackGapMs: () => this.settings?.combat.cooldown_ms ?? Infinity,
         isTaken: (seat) => {
           return [...this.others.values()].some(({ tile }) => tile.x === seat.x && tile.y === seat.y)
         },
@@ -416,6 +443,7 @@ class Live {
     type:
       | 'move'
       | 'emote'
+      | 'attack'
       | 'lock'
       | 'knock'
       | 'let_in'

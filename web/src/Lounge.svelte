@@ -5,7 +5,7 @@
   import DeleteAccount from './DeleteAccount.svelte'
   import { emotes } from './emotes'
   import { drawLock, margin } from './furniture'
-  import { CHAT_KEY, emoteKeys, INTERACT_KEY, walkKeys } from './keys'
+  import { ATTACK_KEY, CHAT_KEY, emoteKeys, INTERACT_KEY, walkKeys } from './keys'
   import { live, type Person } from './live.svelte'
   import { character, doorways, height, isFree, map, width } from './map'
   import MeetingRoom from './MeetingRoom.svelte'
@@ -15,7 +15,7 @@
   import ShareNotice from './ShareNotice.svelte'
   import ShareStage from './ShareStage.svelte'
   import { drawSpeaking } from './speaking'
-  import { Sprites, type Stride } from './sprites'
+  import { drawHealth, Sprites, type Stride } from './sprites'
   import { statuses } from './status'
   import StatusIcon from './StatusIcon.svelte'
   import VoicePanel from './VoicePanel.svelte'
@@ -141,7 +141,8 @@
     const emote = emoteKeys[event.code]
     const isInteract = event.code === INTERACT_KEY
     const isChat = event.code === CHAT_KEY
-    if (!direction && !emote && !isInteract && !isChat) return
+    const isAttack = event.code === ATTACK_KEY
+    if (!direction && !emote && !isInteract && !isChat && !isAttack) return
     event.preventDefault()
     if (event.repeat) return
     if (direction) {
@@ -149,6 +150,7 @@
       live.walker?.press(direction)
     }
     if (emote) live.walker?.react(emote)
+    if (isAttack) live.walker?.attack()
     if (isInteract) {
       if (live.canKnock) live.knock()
       else live.walker?.interact()
@@ -163,6 +165,7 @@
   function release(event: KeyboardEvent) {
     const direction = walkKeys[event.code]
     if (direction) live.walker?.release(direction)
+    if (event.code === ATTACK_KEY) live.walker?.stopAttacking()
   }
 
   function click(event: PointerEvent) {
@@ -261,7 +264,8 @@
         // Everyone breathes at a moment of their own.
         const breath = isWalking ? 1 : 1 + 0.015 * Math.sin(now / 450 + phase(person.username))
         const [avatarX, avatarY] = place(walker.x + 0.5, walker.y + 0.8)
-        const action = { facing, stride, isSitting, emote, emoteMs }
+        const fight = walker.moves.animate()
+        const action = { facing, stride, isSitting, emote, emoteMs, fight }
         sprites.drawAvatar(context, person.look, action, avatarX, avatarY, breath)
         if (!isSitting) continue
         const front = sprites.furniture(walker.x, walker.y, true)
@@ -272,11 +276,19 @@
     /** What is above the labels, or the label of someone else could hide it. */
     const above: (() => void)[] = []
     for (const { person, walker } of visible) {
-      const label = sprites.label(person.username, person.level, person.status)
+      const isProtected = live.isProtected(person, walker)
+      const label = sprites.label(person.username, person.level, person.status, isProtected)
       const [x, feet] = place(walker.x + 0.5, walker.y - 0.8)
       let y = feet - label.height
       context.drawImage(label, Math.round(x - label.width / 2), y)
       y -= Math.round(tile * 0.06)
+      const { health } = walker.fighter
+      if (health < 1) {
+        const size = [tile * 1.3, Math.round(tile * 0.18)] as const
+        const barY = (y -= size[1])
+        above.push(() => drawHealth(context, x, barY, size, health))
+        y -= Math.round(tile * 0.06)
+      }
       const text = chat.bubble(person.username, now)
       if (text) {
         const bubble = sprites.bubble(text)
@@ -359,7 +371,7 @@
           class="map"
           tabindex="0"
           role="application"
-          aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D. Press E beside a chair or sofa to sit, and at a locked door to knock. Press T to chat. Emotes: {emoteHint}."
+          aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D. Press E beside a chair or sofa to sit, and at a locked door to knock. Press T to chat. Press F to attack someone in front of you, just for fun. Emotes: {emoteHint}."
           onkeydown={press}
           onkeyup={release}
           onblur={() => live.walker?.releaseAll()}
@@ -397,6 +409,10 @@
     <p>
       Walk with the arrow keys or W, A, S and D, or click a spot on the map. Press E beside a chair
       or sofa to sit, and at a locked door to knock. Press T to chat.
+    </p>
+    <p>
+      Press F to attack someone in front of you, just for fun. A shield marks those who are out of
+      all fights.
     </p>
     <p>Emotes: {emoteHint}</p>
     <p role="status">{walkNews}</p>

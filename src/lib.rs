@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod chat;
 pub mod cleanup;
+pub mod combat;
 pub mod config;
 pub mod connections;
 pub mod database;

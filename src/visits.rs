@@ -8,7 +8,7 @@
 //!
 //! The service decides positions, not the apps (SEC-2): [`Visit::walk`] lets nobody
 //! through a wall, onto a taken seat or into a closed room, and nobody walk faster than
-//! others.
+//! others. It decides who is hit in a fight too, see [`Visit::attack`].
 //!
 //! This is kept in memory only, because the database holds nothing of the kind
 //! (DAT-1) and only one copy of the service runs (ARC-4).
@@ -24,6 +24,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Notify, broadcast, watch};
 
 use crate::chat::{Delivery, Handed, Said};
+use crate::combat::{Condition, Fighter, Fighting};
 use crate::connections::{Pair, Rules, Slots, Someone};
 use crate::doors::Door;
 use crate::map::{AreaKind, Facing, Map, Tile};
@@ -78,6 +79,10 @@ const VOICE_GAP: Duration = Duration::from_secs(1);
 /// and then deliver several at once, and that is not cheating.
 const LEEWAY: Duration = Duration::from_millis(500);
 
+/// The same for attacks. There is less of it, or a changed app could begin every fight with two
+/// hits at once.
+const ATTACK_LEEWAY: Duration = Duration::from_millis(100);
+
 /// Someone in the lounge, as everyone there sees them.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Person {
@@ -87,8 +92,20 @@ pub struct Person {
     pub appearance: Appearance,
     pub level: u32,
     pub status: Status,
+    /// Changes with time, see [`Place::person`].
+    #[serde(flatten)]
+    pub condition: Condition,
     #[serde(flatten)]
     pub spot: Spot,
+}
+
+/// Someone who was hit in a fight.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Hit {
+    pub username: String,
+    /// How they are doing after it.
+    #[serde(flatten)]
+    pub condition: Condition,
 }
 
 /// Where someone is, or will be at the end of the step that they are taking.
@@ -162,6 +179,12 @@ pub enum News {
         username: String,
         emote: Emote,
     },
+    /// Someone attacks (PVP-1).
+    Attacked {
+        username: String,
+        /// Nobody, if they have missed.
+        hit: Option<Hit>,
+    },
     Left {
         username: String,
     },
@@ -204,6 +227,7 @@ pub struct Visits {
     capacity: usize,
     /// Who is connected. This also has the most people in a meeting room at once.
     rules: Rules,
+    fighting: Fighting,
     /// How long a finished line on a share stays.
     fade: Duration,
     /// Passes on voices, video and shares. Only used while `current` is locked, so that the commands are
@@ -250,7 +274,9 @@ struct Arrival {
 
 /// What an account has while it is in the lounge.
 struct Place {
+    /// All of this is up to date but the condition, so tell others about [`Place::person`].
     person: Person,
+    fighter: Fighter,
     presence: Presence,
     /// Those who the user has blocked, and those who have blocked them.
     blocks: HashSet<u64>,
@@ -272,6 +298,9 @@ struct Place {
     /// When the next emote may begin. This is separate, so that nobody has to wait
     /// for an emote before they can walk.
     emote_ready_at: Instant,
+    /// When the next attack may begin. This is separate too, so that people can fight while
+    /// they walk.
+    attack_ready_at: Instant,
     /// When they may lock or unlock a door again.
     lock_ready_at: Instant,
     /// When they may turn the camera on again.
@@ -286,6 +315,16 @@ struct Place {
     voice_ready_at: Instant,
     /// Tells the visit that it has ended.
     end: Arc<Notify>,
+}
+
+impl Place {
+    /// The user as everyone sees them at this moment.
+    fn person(&self, now: Instant) -> Person {
+        Person {
+            condition: self.fighter.condition(now),
+            ..self.person.clone()
+        }
+    }
 }
 
 /// How often someone has done something in the last second.
@@ -314,6 +353,7 @@ impl Visits {
         map: Map,
         capacity: usize,
         rules: Rules,
+        fighting: Fighting,
         fade: Duration,
         relay: UnboundedSender<Command>,
     ) -> Self {
@@ -327,6 +367,7 @@ impl Visits {
             map,
             capacity,
             rules,
+            fighting,
             fade,
             relay,
             current: Mutex::new(current),
@@ -423,20 +464,23 @@ impl Visits {
     /// Puts someone at the entrance (MAP-4), and tells everyone. If the account is in
     /// the lounge already, that visit ends.
     fn admit(&self, current: &mut Current, arrival: Arrival) {
+        let now = Instant::now();
+        let fighter = Fighter::new(&self.fighting, arrival.level, now);
         let tile = self.map.entrance(arrival.user_id);
         let person = Person {
             username: arrival.username,
             appearance: arrival.appearance,
             level: arrival.level,
             status: Status::new(arrival.presence, self.map.area(tile)),
+            condition: fighter.condition(now),
             spot: Spot {
                 tile,
                 facing: Facing::Down,
             },
         };
-        let now = Instant::now();
         let place = Place {
             person: person.clone(),
+            fighter,
             presence: arrival.presence,
             blocks: arrival.blocks,
             slots: Slots::new(self.slots()),
@@ -447,6 +491,7 @@ impl Visits {
             marks: arrival.marks,
             ready_at: now,
             emote_ready_at: now,
+            attack_ready_at: now,
             lock_ready_at: now,
             camera_ready_at: now,
             share_ready_at: now,
@@ -560,7 +605,7 @@ impl Visits {
         let Current { people, line, .. } = &mut *current;
         if let Some(place) = people.get_mut(&user_id) {
             place.person.appearance = appearance;
-            self.announce(News::Person(place.person.clone()));
+            self.announce(News::Person(place.person(Instant::now())));
         } else if let Some(waiting) = line.iter_mut().find(|other| other.user_id == user_id) {
             waiting.appearance = appearance;
         }
@@ -583,12 +628,49 @@ impl Visits {
     /// Works out the status of someone again, and tells everyone if it is a new one.
     /// Call this after every change to what it depends on.
     fn update_status(&self, place: &mut Place) {
-        let person = &mut place.person;
-        let status = Status::new(place.presence, self.map.area(person.spot.tile));
-        if status != person.status {
-            person.status = status;
-            self.announce(News::Person(person.clone()));
+        let status = Status::new(place.presence, self.map.area(place.person.spot.tile));
+        if status != place.person.status {
+            place.person.status = status;
+            self.announce(News::Person(place.person(Instant::now())));
         }
+    }
+
+    /// Whether someone is out of all fights because of where they are, or because they are not
+    /// there to fight (PVP-2). This is what it is right now, so it also ends a fight.
+    fn is_protected(&self, place: &Place) -> bool {
+        let Presence {
+            do_not_disturb,
+            is_away,
+        } = place.presence;
+        let area = self.map.area(place.person.spot.tile);
+        area != AreaKind::LoungeFloor || do_not_disturb || is_away
+    }
+
+    /// The nearest person who an attack from a spot can hit, if there is one.
+    fn target(
+        &self,
+        people: &HashMap<u64, Place>,
+        attacker: u64,
+        from: Spot,
+        now: Instant,
+    ) -> Option<u64> {
+        let blocks = &people.get(&attacker)?.blocks;
+        let reach = self.fighting.reach_tiles;
+        let targets = people.iter().filter_map(|(&user_id, place)| {
+            let to = place.person.spot.tile;
+            let [x, y] = [to.x - from.tile.x, to.y - from.tile.y].map(i64::from);
+            let distance = x * x + y * y;
+            let can_be_hit = user_id != attacker
+                && distance as f64 <= reach * reach
+                && from.facing.is_toward(from.tile, to)
+                && !self.is_protected(place)
+                && !place.fighter.is_safe(now)
+                // The two cannot attack each other (MOD-1).
+                && !blocks.contains(&user_id);
+            // If two are as near as each other, it is always the same one.
+            can_be_hit.then_some((distance, user_id))
+        });
+        targets.min().map(|(_, user_id)| user_id)
     }
 
     /// Whether a user is in the lounge, and not only in line.
@@ -654,7 +736,8 @@ impl Visits {
     /// this moment on.
     pub fn watch(&self) -> (Vec<Person>, Vec<Door>, broadcast::Receiver<News>) {
         let current = self.current.lock().unwrap();
-        let people = current.people.values().map(|place| place.person.clone());
+        let now = Instant::now();
+        let people = current.people.values().map(|place| place.person(now));
         let locked = current.doors.iter().filter(|door| door.is_locked).cloned();
         (people.collect(), locked.collect(), self.news.subscribe())
     }
@@ -860,6 +943,10 @@ impl Visit<'_> {
         if to == from {
             return Ok(());
         }
+        // They get up on the same spot (PVP-6).
+        if place.fighter.is_knocked_out(now) {
+            return Err(from);
+        }
         // Everyone on a seat looks the way it does.
         if is_taken || seat.is_some_and(|facing| facing != to.facing) {
             return Err(from);
@@ -946,12 +1033,56 @@ impl Visit<'_> {
         }
     }
 
+    /// Attacks the nearest person in front of the user, and shows it to everyone (PVP-4). It
+    /// passes by all who cannot be hit. Attacks that come too soon are ignored, and so are those
+    /// of someone who is protected or knocked out.
+    pub fn attack(&self, now: Instant) {
+        let visits = self.visits;
+        let mut current = visits.current.lock().unwrap();
+        let people = &mut current.people;
+        let Some(place) = self.place(people) else {
+            return;
+        };
+        if visits.is_protected(place) || place.fighter.is_knocked_out(now) {
+            return;
+        }
+        let cooldown = visits.fighting.cooldown;
+        let ready_at = after_with(ATTACK_LEEWAY, place.attack_ready_at, cooldown, now);
+        let Some(ready_at) = ready_at else {
+            return;
+        };
+        place.attack_ready_at = ready_at;
+        // This one still counts.
+        place.fighter.expose(now);
+
+        let Person {
+            username,
+            level,
+            spot,
+            ..
+        } = place.person.clone();
+        let damage = visits.fighting.damage(level);
+        let target = visits.target(people, self.user_id, spot, now);
+        let target = target.and_then(|user_id| people.get_mut(&user_id));
+        let hit = target.map(|target| {
+            target.fighter.hit(&visits.fighting, damage, now);
+            Hit {
+                username: target.person.username.clone(),
+                condition: target.fighter.condition(now),
+            }
+        });
+        visits.announce(News::Attacked { username, hit });
+    }
+
     /// Shows everyone an emote of the user. Too many at once are ignored.
     pub fn emote(&self, emote: Emote, now: Instant) {
         let mut current = self.visits.current.lock().unwrap();
         let Some(place) = self.place(&mut current.people) else {
             return;
         };
+        if place.fighter.is_knocked_out(now) {
+            return;
+        }
         let Some(ready_at) = after(place.emote_ready_at, EMOTE_GAP, now) else {
             return;
         };
@@ -1087,8 +1218,19 @@ fn tell_connections(people: &HashMap<u64, Place>, user_id: u64) {
 /// When something is over that takes `time` and begins as soon as the last one is
 /// over. There is no answer if it comes too early.
 fn after(ready_at: Instant, time: Duration, now: Instant) -> Option<Instant> {
+    after_with(LEEWAY, ready_at, time, now)
+}
+
+/// The same with another leeway. Whoever uses it has to wait longer after that, so nobody is
+/// faster than others for long.
+fn after_with(
+    leeway: Duration,
+    ready_at: Instant,
+    time: Duration,
+    now: Instant,
+) -> Option<Instant> {
     let start = ready_at.max(now);
-    (start <= now + LEEWAY).then(|| start + time)
+    (start <= now + leeway).then(|| start + time)
 }
 
 #[cfg(test)]
@@ -1098,6 +1240,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::combat::tests::RULES;
     use crate::doors::Knock;
     use crate::map;
     use crate::models::{Hair, HairColor, Look, Outfit, OutfitColor, PetKind, Skin};
@@ -1116,6 +1259,13 @@ mod tests {
     const MILLISECOND: Duration = Duration::from_millis(1);
 
     const FADE: Duration = Duration::from_secs(5);
+
+    /// Without protection on arrival, so that nothing about anyone changes with time until they
+    /// are hit.
+    const FIGHTING: Fighting = Fighting {
+        protect: Duration::ZERO,
+        ..RULES
+    };
 
     /// A lounge with room for everyone.
     fn visits() -> Visits {
@@ -1138,7 +1288,15 @@ mod tests {
             range_tiles: 3.0,
             max_people,
         };
-        Visits::new(map::tests::small(), capacity, rules, FADE, relay)
+        Visits::new(map::tests::small(), capacity, rules, FIGHTING, FADE, relay)
+    }
+
+    /// A lounge where people are protected after they arrive.
+    fn visits_with_protection() -> Visits {
+        Visits {
+            fighting: RULES,
+            ..visits()
+        }
     }
 
     fn enter<'a>(visits: &'a Visits, user_id: u64, username: &str) -> Visit<'a> {
@@ -1156,6 +1314,12 @@ mod tests {
         visits.enter(user_id, username.to_owned(), APPEARANCE, 1, false, blocks)
     }
 
+    const UNHURT: Condition = Condition {
+        health: 1.0,
+        recovers_in_ms: 0,
+        protected_ms: 0,
+    };
+
     fn spot(x: i32, y: i32, facing: Facing) -> Spot {
         let tile = Tile { x, y };
         Spot { tile, facing }
@@ -1168,6 +1332,7 @@ mod tests {
             appearance: APPEARANCE,
             level: 1,
             status: Status::Available,
+            condition: UNHURT,
             spot: spot(1, 1, Facing::Down),
         }
     }
@@ -1556,6 +1721,325 @@ mod tests {
 
         // Nobody has to wait for an emote before they can walk.
         assert_eq!(steps_at_once(&visit, now), 3);
+    }
+
+    /// Who was hit since the last time, or nobody for each attack that has missed.
+    fn hits(news: &mut broadcast::Receiver<News>) -> Vec<Option<String>> {
+        let news = std::iter::from_fn(|| news.try_recv().ok());
+        let hits = news.filter_map(|news| match news {
+            News::Attacked { hit, .. } => Some(hit.map(|hit| hit.username)),
+            _ => None,
+        });
+        hits.collect()
+    }
+
+    fn hit(username: &str) -> Option<String> {
+        Some(username.to_owned())
+    }
+
+    /// Attacks as often as it takes to knock out a user of level 1, and returns the time of the
+    /// last attack.
+    fn knock_out(attacker: &Visit, start: Instant) -> Instant {
+        for count in 0..10 {
+            attacker.attack(start + count * RULES.cooldown);
+        }
+        start + 9 * RULES.cooldown
+    }
+
+    #[test]
+    fn everyone_learns_who_attacks_and_who_is_hit() {
+        let visits = visits();
+        let (first, _second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let (_, _, mut news) = visits.watch();
+        first.attack(Instant::now());
+        let attacked = News::Attacked {
+            username: "one".to_owned(),
+            hit: Some(Hit {
+                username: "two".to_owned(),
+                condition: Condition {
+                    health: 0.9,
+                    recovers_in_ms: 10_000,
+                    protected_ms: 0,
+                },
+            }),
+        };
+        assert_eq!(news.try_recv().unwrap(), attacked);
+        assert!(news.try_recv().is_err());
+        // Those who come later see it too.
+        let people = visits.watch().0;
+        let mut health: Vec<_> = people.iter().map(|one| one.condition.health).collect();
+        health.sort_by(f64::total_cmp);
+        assert_eq!(health, [0.9, 1.0]);
+    }
+
+    #[test]
+    fn an_attack_hits_the_nearest_person_in_front() {
+        let visits = visits();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let third = enter(&visits, 3, "three");
+        let (_, _, mut news) = visits.watch();
+        let mut now = Instant::now();
+        let mut attack_after = |steps: &[(&Visit, Spot)]| {
+            for &(visit, step) in steps {
+                now += Duration::from_secs(1);
+                visit.walk(step, now).unwrap();
+            }
+            first.attack(now);
+            hits(&mut news).pop().unwrap()
+        };
+        // Both are to the right, and the user looks down.
+        let steps = [
+            (&second, spot(2, 1, Facing::Right)),
+            (&third, spot(2, 1, Facing::Right)),
+            (&third, spot(3, 1, Facing::Right)),
+        ];
+        assert_eq!(attack_after(&steps), None);
+        assert_eq!(
+            attack_after(&[(&first, spot(1, 1, Facing::Right))]),
+            hit("two")
+        );
+        // Two tiles are too far.
+        let steps = [
+            (&second, spot(2, 2, Facing::Down)),
+            (&second, spot(2, 3, Facing::Down)),
+        ];
+        assert_eq!(attack_after(&steps), None);
+        // A diagonal is not, and it is in front from both sides.
+        let up = (&second, spot(2, 2, Facing::Up));
+        assert_eq!(attack_after(&[up]), hit("two"));
+        let down = (&first, spot(1, 1, Facing::Down));
+        assert_eq!(attack_after(&[down]), hit("two"));
+        let left = (&first, spot(1, 1, Facing::Left));
+        assert_eq!(attack_after(&[left]), None);
+        // Nobody is nearer than someone on the same tile.
+        let steps = [
+            (&first, spot(1, 1, Facing::Right)),
+            (&third, spot(2, 1, Facing::Left)),
+            (&third, spot(1, 1, Facing::Left)),
+        ];
+        assert_eq!(attack_after(&steps), hit("three"));
+    }
+
+    #[test]
+    fn an_attack_passes_by_those_who_cannot_be_hit() {
+        let visits = visits();
+        let first = enter_with(&visits, 1, "one", &[2]);
+        // Both sides of a block know about it.
+        let _blocked = enter_with(&visits, 2, "two", &[1]);
+        let _busy = enter(&visits, 3, "three");
+        let _next = enter(&visits, 4, "four");
+        let _last = enter(&visits, 5, "five");
+        visits.set_do_not_disturb(3, true);
+        let (_, _, mut news) = visits.watch();
+        let now = knock_out(&first, Instant::now()) + RULES.cooldown;
+        assert_eq!(hits(&mut news), vec![hit("four"); 10]);
+        // They are knocked out now.
+        first.attack(now);
+        assert_eq!(hits(&mut news), [hit("five")]);
+    }
+
+    #[test]
+    fn protection_begins_in_the_middle_of_a_fight() {
+        type Change = fn(&Visits, &Visit, bool, Instant);
+        let ways: [(&str, Change); 3] = [
+            ("room", |_, visit, is_on, now| {
+                let to = if is_on { INSIDE } else { DOORWAY };
+                visit.walk(to, now).unwrap();
+            }),
+            ("away", |_, visit, is_on, _| visit.set_away(is_on)),
+            ("do not disturb", |visits, visit, is_on, _| {
+                visits.set_do_not_disturb(visit.user_id, is_on);
+            }),
+        ];
+        for (how, change) in ways {
+            let visits = visits();
+            let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+            let mut now = walk_to_the_doorway(&first).max(walk_to_the_doorway(&second));
+            let (_, _, mut news) = visits.watch();
+            let mut fight = || {
+                now += RULES.cooldown;
+                first.attack(now);
+                second.attack(now);
+                (hits(&mut news), now)
+            };
+            let both = [hit("two"), hit("one")];
+            assert_eq!(fight().0, both, "{how}");
+
+            let (_, now) = fight();
+            change(&visits, &second, true, now);
+            // Only the other one can still attack, and hits nobody.
+            assert_eq!(fight().0, [None], "{how}");
+            let (_, now) = fight();
+            change(&visits, &second, false, now);
+            assert_eq!(fight().0, both, "{how}");
+        }
+    }
+
+    #[test]
+    fn nobody_can_fight_in_the_training_room() {
+        let visits = Visits {
+            map: Map::shipped(),
+            ..visits()
+        };
+        let (first, _second) = (enter(&visits, 1, "one"), enter(&visits, 5, "two"));
+        let (_, _, mut news) = visits.watch();
+        let now = Instant::now();
+        first.attack(now);
+        assert_eq!(hits(&mut news), [hit("two")]);
+
+        // Every step on the way there would take too long.
+        let inside = spot(40, 5, Facing::Down);
+        assert_eq!(visits.map.area(inside.tile), AreaKind::TrainingRoom);
+        for place in visits.current.lock().unwrap().people.values_mut() {
+            place.person.spot = inside;
+        }
+        first.attack(now + RULES.cooldown);
+        assert_eq!(hits(&mut news), []);
+    }
+
+    #[test]
+    fn arriving_protects_people_until_they_attack() {
+        let visits = visits_with_protection();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let (people, _, mut news) = visits.watch();
+        assert!(people.iter().all(|one| one.condition.protected_ms > 4000));
+        let now = Instant::now();
+        // The attack counts, but the other one is still protected.
+        first.attack(now);
+        assert_eq!(hits(&mut news), [None]);
+        second.attack(now);
+        assert_eq!(hits(&mut news), [hit("one")]);
+        first.attack(now + RULES.cooldown);
+        assert_eq!(hits(&mut news), [hit("two")]);
+
+        // It also ends by itself.
+        let third = enter(&visits, 3, "three");
+        second.walk(spot(2, 1, Facing::Right), now).unwrap();
+        let later = Instant::now() + RULES.protect;
+        first.attack(later - Duration::from_secs(1));
+        assert_eq!(hits(&mut news), [None]);
+        first.attack(later);
+        assert_eq!(hits(&mut news), [hit("three")]);
+        drop(third);
+    }
+
+    #[test]
+    fn nobody_attacks_faster_than_others() {
+        let visits = visits();
+        let (first, _second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let (_, _, mut news) = visits.watch();
+        let mut attacks_at_once = |now| {
+            (0..100).for_each(|_| first.attack(now));
+            hits(&mut news).len()
+        };
+        let now = Instant::now();
+        assert_eq!(attacks_at_once(now), 1);
+        let early = RULES.cooldown - ATTACK_LEEWAY;
+        assert_eq!(attacks_at_once(now + early - MILLISECOND), 0);
+        // The leeway is there once, and not again right after.
+        assert_eq!(attacks_at_once(now + early), 1);
+        assert_eq!(attacks_at_once(now + 2 * early), 0);
+        assert_eq!(attacks_at_once(now + early + RULES.cooldown), 1);
+        // Waiting for longer does not save up any more.
+        assert_eq!(attacks_at_once(now + 100 * RULES.cooldown), 1);
+    }
+
+    #[test]
+    fn someone_who_is_knocked_out_can_do_nothing_until_they_get_up() {
+        let visits = visits_with_protection();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let now = knock_out(&first, Instant::now() + RULES.protect);
+        let (_, _, mut news) = visits.watch();
+        let start = person("two").spot;
+        let step = spot(2, 1, Facing::Right);
+        let last = now + RULES.knockout - MILLISECOND;
+        for now in [now, last] {
+            assert_eq!(second.walk(step, now), Err(start));
+            assert_eq!(second.walk(spot(1, 1, Facing::Up), now), Err(start));
+            second.emote(Emote::Cry, now);
+            second.attack(now);
+            assert!(news.try_recv().is_err());
+        }
+
+        // They get up on the same spot, and are protected.
+        let up = now + RULES.knockout;
+        let condition = |now| {
+            let current = visits.current.lock().unwrap();
+            current.people[&2].person(now).condition
+        };
+        assert_eq!(condition(last).health, 0.0);
+        let protected = Condition {
+            protected_ms: 5000,
+            ..UNHURT
+        };
+        assert_eq!(condition(up), protected);
+        first.attack(up);
+        assert_eq!(hits(&mut news), [None]);
+        assert_eq!(second.walk(step, up), Ok(()));
+        second.walk(start, up + map::STEP_TIME).unwrap();
+        second.attack(up + map::STEP_TIME);
+        assert_eq!(hits(&mut news), [hit("one")]);
+        first.attack(up + RULES.cooldown);
+        assert_eq!(hits(&mut news), [hit("two")]);
+    }
+
+    #[test]
+    fn higher_levels_win_with_fewer_hits() {
+        let visits = visits();
+        let first = enter(&visits, 1, "one");
+        let strong = visits.enter(2, "two".to_owned(), APPEARANCE, 10, false, HashSet::new());
+        let (_, _, mut news) = visits.watch();
+        for (attacker, user_id, expected) in [(&strong, 1, 9), (&first, 2, 12)] {
+            // After everything that has happened before
+            let start = Instant::now() + u32::try_from(user_id).unwrap() * Duration::from_secs(60);
+            let is_up = |&count: &u32| {
+                let now = start + count * RULES.cooldown;
+                attacker.attack(now);
+                let current = visits.current.lock().unwrap();
+                !current.people[&user_id].fighter.is_knocked_out(now)
+            };
+            let count = (0..100).take_while(is_up).count() + 1;
+            assert_eq!(count, expected);
+            assert_eq!(hits(&mut news).len(), expected);
+        }
+    }
+
+    #[test]
+    fn everything_else_goes_on_during_a_knockout() {
+        let (relay, mut commands) = mpsc::unbounded_channel();
+        let visits = Visits { relay, ..visits() };
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let now = Instant::now();
+        second.set_camera(true, now);
+        second.set_share(true, false, now);
+        let mut changes = [&first, &second].map(Visit::connected);
+        changes
+            .iter_mut()
+            .for_each(|change| change.mark_unchanged());
+        told(&mut commands);
+
+        let now = knock_out(&first, now);
+        assert!(
+            visits.current.lock().unwrap().people[&2]
+                .fighter
+                .is_knocked_out(now)
+        );
+        assert_eq!(told(&mut commands), [""; 0]);
+        for changes in &changes {
+            assert!(!changes.has_changed().unwrap());
+        }
+        assert_eq!(
+            (cameras(&first), sharers(&first)),
+            (vec!["two".into()], vec!["two".into()])
+        );
+        // They can still talk, and draw on the share.
+        let mut on_first = first.messages();
+        assert_eq!(visits.say_nearby(2, "ouch".to_owned()), Some(1));
+        assert_eq!(handed(&mut on_first), texts(&[("two", "ouch")]));
+        let mut marks = first.marks();
+        marked(&mut marks);
+        second.mark("two", line(1), now);
+        assert_eq!(marked(&mut marks), ["two drawn"]);
     }
 
     #[test]
@@ -2615,7 +3099,7 @@ mod tests {
             range_tiles: 3.0,
             max_people: 3,
         };
-        let visits = Visits::new(map::tests::small(), 100, rules, FADE, relay);
+        let visits = Visits::new(map::tests::small(), 100, rules, FIGHTING, FADE, relay);
         assert_eq!(visits.slots(), 2);
         let first = enter(&visits, 1, "one");
         assert_eq!(told(&mut commands), [""; 0]);

@@ -2,8 +2,9 @@ import { flushSync, mount, unmount } from 'svelte'
 import type { Look } from './appearance'
 import AvatarPicture from './AvatarPicture.svelte'
 import { animate, gestures, type Emote, type Gesture } from './emotes'
+import { fightGestures, type Animation, type FightPose } from './fighting'
 import { drawDoor, drawFurniture, margin } from './furniture'
-import { character, type Facing } from './map'
+import { character, directions, type Facing } from './map'
 import { statuses, type PersonStatus } from './status'
 
 /** The size of `AvatarPicture`, and how far down the feet are. */
@@ -35,6 +36,8 @@ export interface Action {
   emote: Emote | undefined
   /** How long it has been playing the emote. */
   emoteMs: number
+  /** What it does in a fight, which hides the emote. */
+  fight: Animation | undefined
 }
 
 /** The poses that every avatar needs all the time. The last column is for sitting. */
@@ -46,8 +49,11 @@ const usualPoses: Pose[][] = views.map((view) => [
 /** More than there are people in the lounge, so that nobody on the screen is drawn twice. */
 const MOST_PICTURES = 400
 
-/** Emotes take more memory, and nobody plays more than one at a time. */
-const MOST_EMOTES = 200
+/** Emotes and fights take more memory, and nobody needs more than a few at a time. */
+const MOST_GESTURES = 200
+
+/** A shield, which marks those who are out of all fights (PVP-2). It is 2 high. */
+const SHIELD = 'M0-1L.85-.7V0C.85.5.5.8 0 1C-.5.8-.85.5-.85 0V-.7Z'
 
 /** Nobody says the same thing twice, so most of these are only used once. */
 const MOST_BUBBLES = 50
@@ -69,8 +75,8 @@ export class Sprites {
   #bubbles = new Map<string, HTMLCanvasElement>()
   /** The usual poses of a look. */
   #avatars = new Map<string, Sheet>()
-  /** The gestures of a look for one emote, seen from one side. */
-  #emotes = new Map<string, Sheet>()
+  /** The gestures of a look for one emote or one pose in a fight, seen from one side. */
+  #gestures = new Map<string, Sheet>()
 
   constructor(tile: number) {
     this.tile = tile
@@ -116,7 +122,7 @@ export class Sprites {
   drawAvatar(
     context: CanvasRenderingContext2D,
     look: Look,
-    { facing, stride, isSitting, emote, emoteMs }: Action,
+    { facing, stride, isSitting, emote, emoteMs, fight }: Action,
     x: number,
     y: number,
     breath: number,
@@ -127,17 +133,40 @@ export class Sprites {
     let row = views.indexOf(view)
     let column = isSitting ? strides.length : strides.indexOf(stride)
     let [hop, lean, stretch] = [0, 0, breath]
-
-    if (emote) {
-      const emoteKey = [key, emote, view, isSitting].join()
-      const drawEmote = () => {
-        const poses = gestures(emote).map((gesture): Pose => ({ view, isSitting, gesture }))
+    /** The pictures of an emote or a fight, once they are drawn. */
+    const gestureSheet = (name: Emote | FightPose, all: readonly Gesture[]) => {
+      const draw = () => {
+        const poses = all.map((gesture): Pose => ({ view, isSitting, gesture }))
         return this.#drawSheet(look, [poses])
       }
-      const drawn = remember(this.#emotes, emoteKey, drawEmote, MOST_EMOTES)
-      if (drawn.sheet) {
+      return remember(this.#gestures, [key, name, view, isSitting].join(), draw, MOST_GESTURES).sheet
+    }
+
+    if (fight) {
+      const { pose, gesture, forward, back, down } = fight
+      const drawn = gestureSheet(pose, fightGestures(pose))
+      if (drawn) {
+        ;[sheet, row, column] = [drawn, 0, gesture]
+        if (!isSitting) drawShadow(context, x, y, this.#avatarScale, 1 + down)
+      }
+      // All of this also moves the usual picture, or nobody would see the first attack.
+      const { x: aheadX, y: aheadY } = directions[facing]
+      const leap = this.tile * (isSitting ? 0.1 : 0.3) * forward
+      x += aheadX * leap
+      y += aheadY * leap
+      // Away from where the avatar looks
+      const side = facing === 'left' ? 1 : -1
+      lean = side * (0.22 * back + (isSitting ? 0.35 : Math.PI / 2) * down)
+      if (!isSitting) {
+        // The middle of the avatar ends up where its feet were.
+        x -= side * this.tile * 0.7 * down
+        y -= this.tile * 0.15 * down
+      }
+    } else if (emote) {
+      const drawn = gestureSheet(emote, gestures(emote))
+      if (drawn) {
         const now = animate(emote, emoteMs)
-        ;[sheet, row, column] = [drawn.sheet, 0, now.gesture]
+        ;[sheet, row, column] = [drawn, 0, now.gesture]
         ;[hop, lean, stretch] = [now.hop * this.tile, now.lean, now.stretch]
         // Nobody jumps off a chair.
         if (isSitting) hop /= 3
@@ -212,9 +241,14 @@ export class Sprites {
     return drawn
   }
 
-  /** What shows above an avatar (MAP-5). */
-  label(username: string, level: number, status: PersonStatus): HTMLCanvasElement {
-    return remember(this.#labels, [username, level, status].join(), () => {
+  /** What shows above an avatar (MAP-5), with a shield for those who are protected. */
+  label(
+    username: string,
+    level: number,
+    status: PersonStatus,
+    isProtected: boolean,
+  ): HTMLCanvasElement {
+    return remember(this.#labels, [username, level, status, isProtected].join(), () => {
       const size = this.tile * 0.26
       const nameFont = `600 ${size}px ${FONT}`
       const smallFont = `${size * 0.85}px ${FONT}`
@@ -222,7 +256,8 @@ export class Sprites {
 
       const [, measure] = picture(1, 1)
       measure.font = nameFont
-      const nameWidth = measure.measureText(username).width
+      const shieldWidth = isProtected ? size * 1.05 : 0
+      const nameWidth = measure.measureText(username).width + shieldWidth
       measure.font = smallFont
       const smallWidth = measure.measureText(small).width + size * 1.05
       const width = Math.max(nameWidth, smallWidth) + size * 1.2
@@ -236,9 +271,14 @@ export class Sprites {
       context.textBaseline = 'middle'
       context.fillStyle = '#fff'
       context.font = nameFont
-      context.fillText(username, (width - nameWidth) / 2, size * 0.88)
+      const nameStart = (width - nameWidth) / 2
+      context.fillText(username, nameStart + shieldWidth, size * 0.88)
+      if (isProtected) {
+        drawIcon(context, SHIELD, '#8fd0ff', nameStart + size * 0.38, size * 0.86, size * 0.45)
+      }
       const start = (width - smallWidth) / 2
-      drawStatus(context, status, start + size * 0.38, size * 1.92, size * 0.38)
+      const { icon, color } = statuses[status]
+      drawIcon(context, icon, color, start + size * 0.38, size * 1.92, size * 0.38)
       context.fillStyle = '#e6e2ee'
       context.font = smallFont
       context.fillText(small, start + size * 1.05, size * 1.95)
@@ -323,22 +363,54 @@ interface Sheet {
   sheet?: HTMLCanvasElement
 }
 
-/** Stays on the floor while the avatar jumps. `AvatarPicture` has the same one. */
-function drawShadow(context: CanvasRenderingContext2D, x: number, y: number, scale: number) {
+/**
+ * Stays on the floor while the avatar jumps, and gets wider while it falls over.
+ * `AvatarPicture` has the same one.
+ */
+function drawShadow(
+  context: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  scale: number,
+  width = 1,
+) {
   context.fillStyle = 'rgb(0 0 0 / 0.18)'
   context.beginPath()
-  context.ellipse(x, y, 17 * scale, 4 * scale, 0, 0, 2 * Math.PI)
+  context.ellipse(x, y, 17 * scale * width, 4 * scale, 0, 0, 2 * Math.PI)
   context.fill()
 }
 
-function drawStatus(
+/** Draws how much health someone has left, from 0 to 1, with its upper edge in the middle at `x`, `y`. */
+export function drawHealth(
   context: CanvasRenderingContext2D,
-  status: PersonStatus,
+  x: number,
+  y: number,
+  [width, height]: readonly [number, number],
+  health: number,
+) {
+  const border = height / 5
+  context.fillStyle = 'rgb(33 28 43 / 0.82)'
+  context.beginPath()
+  context.roundRect(x - width / 2, y, width, height, height / 2)
+  context.fill()
+  if (!health) return
+  const [left, inside] = [x - width / 2 + border, height - 2 * border]
+  context.fillStyle = health > 0.5 ? '#5fd08a' : health > 0.25 ? '#f5b04c' : '#ff7d74'
+  context.beginPath()
+  const filled = Math.max((width - 2 * border) * health, inside)
+  context.roundRect(left, y + border, filled, inside, inside / 2)
+  context.fill()
+}
+
+/** Draws an icon that is about 2 high around its middle. */
+function drawIcon(
+  context: CanvasRenderingContext2D,
+  icon: string,
+  color: string,
   x: number,
   y: number,
   radius: number,
 ) {
-  const { color, icon } = statuses[status]
   context.save()
   context.translate(x, y)
   context.scale(radius, radius)

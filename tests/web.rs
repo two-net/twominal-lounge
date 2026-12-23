@@ -20,6 +20,8 @@ const CONFIG: &str = "
     voice.range_tiles = 7.5
     voice.max_people = 12
     share.fade_seconds = 2
+    combat.cooldown_ms = 600
+    pvp.protect_seconds = 0
     admins = ['private_admin']
 ";
 
@@ -97,7 +99,7 @@ async fn the_live_connection_starts_with_the_settings_for_apps_and_no_secret() {
     // user may know it.
     assert_eq!(
         welcome.to_text().unwrap(),
-        r#"{"type":"welcome","username":"Someone","settings":{"voice":{"full_volume_tiles":4.0,"range_tiles":7.5,"max_people":12,"slots":11},"share":{"fade_seconds":2.0}},"push_to_talk":{"is_on":false,"key":"V"},"people":[{"username":"Someone","look":{"skin":"tan","hair":"bob","hair_color":"pink","outfit":"hoodie","outfit_color":"blue"},"pet":null,"level":1,"status":"available","x":26,"y":34,"facing":"down"}],"doors":[]}"#
+        r#"{"type":"welcome","username":"Someone","settings":{"voice":{"full_volume_tiles":4.0,"range_tiles":7.5,"max_people":12,"slots":11},"share":{"fade_seconds":2.0},"combat":{"cooldown_ms":600}},"push_to_talk":{"is_on":false,"key":"V"},"people":[{"username":"Someone","look":{"skin":"tan","hair":"bob","hair_color":"pink","outfit":"hoodie","outfit_color":"blue"},"pet":null,"level":1,"status":"available","health":1.0,"recovers_in_ms":0,"protected_ms":0,"x":26,"y":34,"facing":"down"}],"doors":[]}"#
     );
 }
 

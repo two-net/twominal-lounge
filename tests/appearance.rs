@@ -43,6 +43,9 @@ const PARTS: [(&str, &[&str]); 5] = [
 /// Every pet that the web app offers.
 const PETS: [&str; 6] = ["cat", "dog", "rabbit", "fox", "hedgehog", "duck"];
 
+/// Without protection on arrival, what others see of a user does not change with time.
+const CONFIG: &str = "pvp.protect_seconds = 0";
+
 /// What others see of a user who has just entered. Each of the first users has a
 /// tile of their own at the entrance.
 fn person(username: &str, user_id: u64, appearance: &Value) -> Value {
@@ -52,6 +55,9 @@ fn person(username: &str, user_id: u64, appearance: &Value) -> Value {
         "pet": appearance["pet"],
         "level": 1,
         "status": "available",
+        "health": 1.0,
+        "recovers_in_ms": 0,
+        "protected_ms": 0,
         "x": 23 + 3 * (user_id % 4),
         "y": 34,
         "facing": "down",
@@ -81,7 +87,7 @@ async fn pets(db: &mut Db) -> Vec<(PetKind, Option<String>, bool)> {
 
 #[tokio::test]
 async fn a_new_account_chooses_before_it_enters() {
-    let service = Service::start("first_visit", "").await;
+    let service = Service::start("first_visit", CONFIG).await;
     let other = service.new_user("other").await;
     let (mut on_other, _) = service.connect(&other).await;
     assert_eq!(next(&mut on_other).await["type"], "welcome");
@@ -116,7 +122,7 @@ async fn a_new_account_chooses_before_it_enters() {
 
 #[tokio::test]
 async fn a_change_shows_to_everyone_at_once_and_stays() {
-    let service = Service::start("change", "").await;
+    let service = Service::start("change", CONFIG).await;
     let someone = service.new_user("Someone").await;
     let other = service.new_user("other").await;
     let (mut on_other, _) = service.connect(&other).await;
@@ -170,7 +176,7 @@ async fn an_appearance_that_is_incomplete_or_unknown_changes_nothing() {
 
 #[tokio::test]
 async fn a_new_account_can_use_every_part_and_every_pet() {
-    let service = Service::start("every_part", "").await;
+    let service = Service::start("every_part", CONFIG).await;
     let device = service.new_user("someone").await;
     let (mut connection, _) = service.connect(&device).await;
     assert_eq!(next(&mut connection).await["type"], "welcome");

@@ -22,6 +22,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, sleep_unti
 
 use crate::accounts::{Accounts, Refusal, Token, TokenHash};
 use crate::chat::{Delivery, Handed};
+use crate::combat::Fighting;
 use crate::config::Config;
 use crate::connections::Rules;
 use crate::database::reason;
@@ -32,7 +33,7 @@ use crate::marks::{Action, Change};
 use crate::models::{Appearance, PushToTalk, User};
 use crate::relay::{self, Command};
 use crate::sign_in;
-use crate::visits::{Connection, Emote, Marked, News, Person, Spot, Visits};
+use crate::visits::{Connection, Emote, Hit, Marked, News, Person, Spot, Visits};
 
 /// Proxies often close a connection that is quiet for 60 seconds.
 const PING_INTERVAL: Duration = Duration::from_secs(25);
@@ -71,6 +72,8 @@ enum AppMessage {
     Emote {
         emote: Emote,
     },
+    /// The user attacks whoever is in front of them (PVP-4).
+    Attack,
     /// Locks or unlocks the meeting room that the user is in (MAP-9).
     Lock {
         is_locked: bool,
@@ -162,6 +165,11 @@ enum ServiceMessage<'a> {
         username: String,
         emote: Emote,
     },
+    /// Someone attacks. This can be the user of this device too, and so can the one who is hit.
+    Attacked {
+        username: String,
+        hit: Option<Hit>,
+    },
     /// The service has refused a move of this device, and the user is still here.
     /// It ignores everything that the app sends before it knows about this.
     PutBack(Spot),
@@ -219,6 +227,7 @@ enum ServiceMessage<'a> {
 struct AppSettings {
     voice: VoiceSettings,
     share: ShareSettings,
+    combat: CombatSettings,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -234,6 +243,11 @@ struct VoiceSettings {
 #[derive(Clone, Copy, Serialize)]
 struct ShareSettings {
     fade_seconds: f64,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct CombatSettings {
+    cooldown_ms: u32,
 }
 
 /// What every live connection needs.
@@ -255,7 +269,8 @@ impl Live {
         };
         let capacity = config.lounge.capacity as usize;
         let fade = Duration::from_secs_f64(config.share.fade_seconds);
-        let visits = Visits::new(Map::shipped(), capacity, rules, fade, relay);
+        let fighting = Fighting::new(config);
+        let visits = Visits::new(Map::shipped(), capacity, rules, fighting, fade, relay);
         let settings = AppSettings {
             voice: VoiceSettings {
                 full_volume_tiles: config.voice.full_volume_tiles,
@@ -265,6 +280,9 @@ impl Live {
             },
             share: ShareSettings {
                 fade_seconds: config.share.fade_seconds,
+            },
+            combat: CombatSettings {
+                cooldown_ms: config.combat.cooldown_ms,
             },
         };
         Self {
@@ -462,6 +480,7 @@ async fn run(
                             }
                         }
                         Some(AppMessage::Emote { emote }) => visit.emote(emote, now),
+                        Some(AppMessage::Attack) => visit.attack(now),
                         Some(AppMessage::Lock { is_locked }) => visit.set_lock(is_locked, now),
                         Some(AppMessage::Knock) => visit.knock(),
                         Some(AppMessage::LetIn { username }) => visit.let_in(&username),
@@ -515,6 +534,7 @@ async fn run(
                     Ok(News::Person(person)) => ServiceMessage::Person(person),
                     Ok(News::Moved { username, spot }) => ServiceMessage::Moved { username, spot },
                     Ok(News::Emoted { username, emote }) => ServiceMessage::Emoted { username, emote },
+                    Ok(News::Attacked { username, hit }) => ServiceMessage::Attacked { username, hit },
                     Ok(News::Left { username }) => ServiceMessage::Left { username },
                     Ok(News::Door(door)) => ServiceMessage::Door(door),
                     Ok(News::Said(said)) => ServiceMessage::Message(Delivery::Lounge(said)),

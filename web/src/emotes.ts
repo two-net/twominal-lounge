@@ -9,22 +9,24 @@ export type Emote = (typeof emotes)[number]
 /** How long an avatar plays an emote. */
 export const EMOTE_MS = 2500
 
-/** One picture of an emote, for `AvatarPicture`. */
+/** One picture of an emote or a fight, for `AvatarPicture`. */
 export interface Gesture {
   /**
    * The arms from the front, as paths from the shoulder to the hand. The first one is
    * on the left of the picture.
    */
   front: readonly [string, string]
+  /** The same from behind, if the arms are not where they are from the front. */
+  back?: readonly [string, string]
   /** The arms from the side, where the first one is further away. */
   side: readonly [string, string]
   /** What the arms are in front of. Without this, they are beside the body. */
   over?: 'body' | 'head'
-  face?: 'laugh' | 'cheer' | 'cry'
+  face?: 'laugh' | 'cheer' | 'cry' | 'hurt'
   /** Which leg is up, unless the avatar sits. */
   stride?: -1 | 0 | 1
   /** What flies off to both sides. This also shows an emote from behind. */
-  marks?: 'laugh' | 'tears' | 'clap'
+  marks?: 'laugh' | 'tears' | 'clap' | 'stars'
   /** Whether it has flown a bit further already. */
   isFurther?: boolean
 }

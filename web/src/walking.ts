@@ -1,4 +1,5 @@
 import { EMOTE_MS, type Emote } from './emotes'
+import { Fighter, Moves, type Condition } from './fighting'
 import {
   canStep,
   directions,
@@ -50,6 +51,10 @@ abstract class Walker {
   emote: Emote | undefined
   /** How long it has been playing that. */
   emoteMs = 0
+  /** How this person is doing in fights. */
+  readonly fighter = new Fighter()
+  /** What the avatar does in a fight. A step does not end this, unlike an emote. */
+  readonly moves = new Moves()
   /** The step in progress, or the last one. */
   #from: Tile
   #to: Tile
@@ -109,6 +114,33 @@ abstract class Walker {
     if (this.emoteMs >= EMOTE_MS) this.emote = undefined
   }
 
+  /** Shows an attack (PVP-4). */
+  protected strike() {
+    this.emote = undefined
+    this.moves.begin('attack')
+  }
+
+  /** Shows that someone has hit this person, and how they are doing after it. */
+  takeHit(condition: Condition) {
+    this.fighter.receive(condition)
+    // Many people can attack at once, and it would never get far if each of them began it again.
+    if (!this.moves.has('hit')) this.moves.begin('hit')
+  }
+
+  /** Goes on with the fight, if there is one. */
+  protected proceedFight(ms: number) {
+    this.moves.proceed(ms)
+    const { isKnockedOut } = this.fighter
+    if (isKnockedOut === this.moves.has('fall')) return
+    if (isKnockedOut) {
+      this.emote = undefined
+      this.moves.begin('fall')
+    } else {
+      this.moves.end('fall')
+      this.moves.begin('get_up')
+    }
+  }
+
   protected jump({ x, y, facing }: Spot) {
     this.emote = undefined
     this.x = x
@@ -134,6 +166,12 @@ export interface Surroundings {
   move(to: Spot): void
   /** Tells the service about an emote. */
   emote(emote: Emote): void
+  /** Tells the service about an attack. */
+  attack(): void
+  /** Whether the user can attack others where they are, unless they are knocked out. */
+  canFight(): boolean
+  /** The shortest time between two attacks. */
+  attackGapMs(): number
   /** Whether someone else sits on a seat. */
   isTaken(seat: Tile): boolean
   /** Whether no closed door is between two tiles next to each other. */
@@ -175,6 +213,11 @@ export class Me extends Walker {
   /** What the user wants to play as soon as the avatar stands still or sits. */
   #nextEmote: Emote | undefined
   #sinceEmote = EMOTE_GAP_MS
+  /** Whether the key for attacks is held down. */
+  #holdsAttack = false
+  /** Whether it was pressed since the last attack, even if it is up again. */
+  #wantsAttack = false
+  #sinceAttack = Infinity
   #surroundings: Surroundings
 
   constructor(spot: Spot, surroundings: Surroundings) {
@@ -205,6 +248,16 @@ export class Me extends Walker {
   releaseAll() {
     this.#held = []
     this.#pressed = undefined
+    this.#holdsAttack = false
+  }
+
+  /** Attacks as soon as possible, and again and again until `stopAttacking` (PVP-4). */
+  attack() {
+    this.#holdsAttack = this.#wantsAttack = true
+  }
+
+  stopAttacking() {
+    this.#holdsAttack = false
   }
 
   /** Walks to a tile, or as close to it as possible (MAP-2). */
@@ -261,10 +314,34 @@ export class Me extends Walker {
       this.#nextEmote = undefined
       this.#sinceEmote = 0
     }
+    this.proceedFight(ms)
+    this.#fight(ms)
+  }
+
+  /** Attacks if the user wants to, also on the way to somewhere. */
+  #fight(ms: number) {
+    this.#sinceAttack += ms
+    if (this.fighter.isKnockedOut || !this.#surroundings.canFight()) this.#wantsAttack = false
+    else if (
+      (this.#wantsAttack || this.#holdsAttack) &&
+      this.#sinceAttack >= this.#surroundings.attackGapMs()
+    ) {
+      this.strike()
+      this.#surroundings.attack()
+      this.#wantsAttack = false
+      this.#sinceAttack = 0
+    }
   }
 
   /** Where to go now. A seat comes first, and then the keys. */
   #next(): Spot | undefined {
+    if (this.fighter.isKnockedOut) {
+      // Keys that are still down work again after getting up.
+      this.#stop()
+      this.#pressed = this.#nextEmote = undefined
+      this.#wantsSeat = false
+      return
+    }
     const seat = this.#wantsSeat ? this.#seat() : undefined
     this.#wantsSeat = false
     if (seat) {
@@ -361,7 +438,7 @@ export class Me extends Walker {
 export class Other extends Walker {
   #last: Spot
   /** The steps that the avatar still has to take, and what it plays in between. */
-  #waiting: (Spot | Emote)[] = []
+  #waiting: (Spot | Emote | 'attack')[] = []
   #stoodFor = PAUSE_MS
 
   constructor(spot: Spot) {
@@ -381,6 +458,12 @@ export class Other extends Walker {
     this.#waiting.push(emote)
   }
 
+  /** Shows an attack where this person has begun it. */
+  attack() {
+    // One is enough after a long break, such as in a hidden tab.
+    if (this.#waiting.at(-1) !== 'attack') this.#waiting.push('attack')
+  }
+
   /** Goes to where the service says that this person is. */
   receive({ x, y, facing }: Spot) {
     const last = this.#last
@@ -396,11 +479,16 @@ export class Other extends Walker {
 
   advance(ms: number) {
     this.proceedEmote(ms)
+    this.proceedFight(ms)
     // Whoever is behind catches up little by little.
     let left = this.proceed(ms * (1 + 0.15 * this.#waiting.length))
     while (left > 0) {
       const next = this.#waiting.shift()
       if (!next) break
+      if (next === 'attack') {
+        this.strike()
+        continue
+      }
       if (typeof next === 'string') {
         this.play(next)
         // After a long break, such as in a hidden tab, it is over already.

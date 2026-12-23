@@ -25,14 +25,17 @@ export const INTERACT_KEY = 'KeyE'
 
 export const CHAT_KEY = 'KeyT'
 
+export const ATTACK_KEY = 'KeyF'
+
 /** Every key that cannot get another job (SET-4). */
 const taken = new Set([
   ...Object.keys(walkKeys),
   ...Object.keys(emoteKeys),
   INTERACT_KEY,
   CHAT_KEY,
-  // For attacks and to mute, which are still to come
-  ...['KeyF', 'KeyM'],
+  ATTACK_KEY,
+  // To mute, which is still to come
+  'KeyM',
   // Lists and sliders
   ...['Home', 'End', 'PageUp', 'PageDown'],
   // The browser and the system

@@ -71,11 +71,11 @@
   </g>
 {/snippet}
 
-{#snippet bentArms(gesture: Gesture)}
+{#snippet bentArms([left, right]: Gesture['front'])}
   <!-- From behind, the arms change sides. -->
   <g transform={view === 'back' ? 'matrix(-1 0 0 1 64 0)' : undefined}>
-    {@render bentArm(gesture.front[0])}
-    {@render bentArm(gesture.front[1])}
+    {@render bentArm(left)}
+    {@render bentArm(right)}
   </g>
 {/snippet}
 
@@ -109,6 +109,13 @@
       transform={isFurther ? 'translate(-2 8)' : undefined}
       d="M9 31C13 36 12 39 9 39S5 36 9 31Z"
     />
+  {:else if marks === 'stars'}
+    <path
+      fill="#ffd34d"
+      stroke-width="1.4"
+      transform={isFurther ? 'translate(3 -8)' : undefined}
+      d="M7 11L8.6 15.4L13 17L8.6 18.6L7 23L5.4 18.6L1 17L5.4 15.4Z"
+    />
   {/if}
 {/snippet}
 
@@ -137,7 +144,7 @@
 
 <!-- From back to front, so that each part can be combined with every other. -->
 <svg viewBox="0 0 64 88" aria-hidden="true">
-  <!-- The seat has a shadow of its own, and the map draws the one of an emote. -->
+  <!-- The seat has a shadow of its own, and the map draws the one of an emote or a fight. -->
   {#if !isSitting && !gesture}
     <ellipse cx="32" cy="83" rx="17" ry="4" fill="#000" opacity="0.18" />
   {/if}
@@ -205,12 +212,14 @@
         <path d="M39.5 34.5Q42.5 30.5 45.5 34.5" />
       {:else if face === 'cry'}
         <path d="M39.5 33.5Q42.5 36.5 45.5 33.5" />
+      {:else if face === 'hurt'}
+        <path d="M40 31.5L45 35.5M45 31.5L40 35.5" />
       {:else}
         <ellipse cx="42.5" cy="33.5" rx="2" ry="2.9" fill={INK} stroke="none" />
         <circle cx="43.2" cy="32.5" r="0.8" fill="#fff" stroke="none" />
       {/if}
       <ellipse cx="39.5" cy="39.5" rx="2.6" ry="1.6" fill="#e8536b" stroke="none" opacity="0.35" />
-      {#if face === 'cry'}
+      {#if face === 'cry' || face === 'hurt'}
         <path stroke-width="1.6" d="M42.5 43C43.5 41.6 45.2 41.4 46.5 42" />
       {:else if face}
         <path fill={MOUTH} stroke-width="1.4" d="M41.5 40.5L47.3 39.5C47.5 44.5 42.5 46 41.5 40.5Z" />
@@ -260,8 +269,10 @@
       {#if !gesture}
         {@render arm(up[1])}
         <g transform="matrix(-1 0 0 1 64 0)">{@render arm(up[0])}</g>
-      {:else if view === 'back' || !gesture.over}
-        {@render bentArms(gesture)}
+      {:else if view === 'back'}
+        {@render bentArms(gesture.back ?? gesture.front)}
+      {:else if !gesture.over}
+        {@render bentArms(gesture.front)}
       {/if}
 
       {#if look.outfit === 'dress'}
@@ -307,7 +318,7 @@
         <g transform="matrix(-1 0 0 1 64 0)">{@render bentLeg()}</g>
       {/if}
       {#if gesture?.over === 'body' && view === 'front'}
-        {@render bentArms(gesture)}
+        {@render bentArms(gesture.front)}
       {/if}
 
       <g fill={skin}>
@@ -320,6 +331,8 @@
           <path d="M22.5 36Q25.5 32 28.5 36M35.5 36Q38.5 32 41.5 36" />
         {:else if face === 'cry'}
           <path d="M22.5 34.5Q25.5 37.5 28.5 34.5M35.5 34.5Q38.5 37.5 41.5 34.5" />
+        {:else if face === 'hurt'}
+          <path d="M23 33L28 37M28 33L23 37M36 33L41 37M41 33L36 37" />
         {:else}
           <g fill={INK} stroke="none">
             <ellipse cx="25.5" cy="35" rx="2.1" ry="2.9" />
@@ -334,7 +347,7 @@
           <ellipse cx="21.5" cy="40" rx="2.6" ry="1.6" />
           <ellipse cx="42.5" cy="40" rx="2.6" ry="1.6" />
         </g>
-        {#if face === 'cry'}
+        {#if face === 'cry' || face === 'hurt'}
           <path stroke-width="1.6" d="M29 43.5C30.5 41.5 33.5 41.5 35 43.5" />
         {:else if face}
           <path fill={MOUTH} stroke-width="1.4" d="M27.5 40H36.5C36.5 45.5 27.5 45.5 27.5 40Z" />
@@ -360,7 +373,7 @@
           {/if}
         </g>
         {#if gesture?.over === 'head'}
-          {@render bentArms(gesture)}
+          {@render bentArms(gesture.front)}
         {/if}
       {:else}
         <g fill={hair}>
