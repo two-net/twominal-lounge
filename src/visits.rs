@@ -3,7 +3,7 @@
 //! full too (VOC-4), or locked (MAP-9).
 //!
 //! Where people are also decides who can hear and see each other (VOC-1), so this tells
-//! [`crate::relay`] whose voice and video to pass on to whom.
+//! [`crate::relay`] whose voice, video and share to pass on to whom.
 //!
 //! The service decides positions, not the apps (SEC-2): [`Visit::walk`] lets nobody
 //! through a wall, onto a taken seat or into a closed room, and nobody walk faster than
@@ -52,6 +52,9 @@ const LOCK_GAP: Duration = Duration::from_millis(500);
 /// How long it takes until someone can turn the camera on again, for the same reason.
 /// Turning it off always works.
 const CAMERA_GAP: Duration = Duration::from_millis(500);
+
+/// The same for a share.
+const SHARE_GAP: Duration = Duration::from_millis(500);
 
 /// How long it takes until an app can ask for another connection for voice and video. The
 /// service has to do much more for one than the app.
@@ -164,11 +167,13 @@ pub enum News {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Connection {
     pub username: String,
-    /// Which of the voices that the app receives is theirs, and which video. The first one
-    /// is 0.
+    /// Which of the voices that the app receives is theirs, which video and which share. The
+    /// first one is 0.
     pub slot: usize,
     /// Whether their camera is on.
     pub has_camera: bool,
+    /// Whether they share a screen or a window.
+    pub has_share: bool,
 }
 
 pub struct Visits {
@@ -177,7 +182,7 @@ pub struct Visits {
     capacity: usize,
     /// Who is connected. This also has the most people in a meeting room at once.
     rules: Rules,
-    /// Passes on voices and video. Only used while `current` is locked, so that the commands are
+    /// Passes on voices, video and shares. Only used while `current` is locked, so that the commands are
     /// in order.
     relay: UnboundedSender<Command>,
     current: Mutex<Current>,
@@ -227,6 +232,8 @@ struct Place {
     slots: Slots,
     /// Whether the camera is on. It is off on every arrival (VOC-5).
     has_camera: bool,
+    /// Whether they share a screen or a window. Nobody does on arrival.
+    has_share: bool,
     /// Tells the visit about them.
     connected: watch::Sender<Vec<Connection>>,
     /// Hands nearby and direct messages to the visit.
@@ -240,6 +247,8 @@ struct Place {
     lock_ready_at: Instant,
     /// When they may turn the camera on again.
     camera_ready_at: Instant,
+    /// When they may begin another share.
+    share_ready_at: Instant,
     /// When their app may ask for another connection for voice.
     voice_ready_at: Instant,
     /// Tells the visit that it has ended.
@@ -368,12 +377,14 @@ impl Visits {
             blocks: arrival.blocks,
             slots: Slots::new(self.slots()),
             has_camera: false,
+            has_share: false,
             connected: arrival.connected,
             messages: arrival.messages,
             ready_at: now,
             emote_ready_at: now,
             lock_ready_at: now,
             camera_ready_at: now,
+            share_ready_at: now,
             voice_ready_at: now,
             end: arrival.end,
         };
@@ -386,7 +397,7 @@ impl Visits {
             let user_id = arrival.user_id;
             self.tell_relay(Command::Leave { user_id });
             // Those who stay connected would not hear of it otherwise.
-            if last.has_camera {
+            if last.has_camera || last.has_share {
                 tell_partners(&current.people, last.slots.voices());
             }
         }
@@ -646,6 +657,44 @@ impl Visit<'_> {
         tell_partners(people, &partners);
     }
 
+    /// Notes whether the user shares a screen or a window, and tells those they are connected
+    /// to. Beginning too many times at once is ignored.
+    pub fn set_share(&self, is_on: bool, now: Instant) {
+        let mut current = self.visits.current.lock().unwrap();
+        let people = &mut current.people;
+        let Some(place) = self.place(people) else {
+            return;
+        };
+        if place.has_share == is_on {
+            return;
+        }
+        if is_on {
+            let Some(ready_at) = after(place.share_ready_at, SHARE_GAP, now) else {
+                return;
+            };
+            place.share_ready_at = ready_at;
+        }
+        place.has_share = is_on;
+        let partners = place.slots.voices().to_vec();
+        tell_partners(people, &partners);
+    }
+
+    /// Makes the share of someone the large one for the user (SHR-2). It has to be someone who
+    /// they are connected to.
+    pub fn enlarge(&self, username: &str) {
+        let mut current = self.visits.current.lock().unwrap();
+        let people = &mut current.people;
+        let Some(place) = self.place(people) else {
+            return;
+        };
+        let partners = place.slots.voices().to_vec();
+        let mut partners = partners.into_iter().flatten();
+        if let Some(sharer) = partners.find(|id| people[id].person.username == username) {
+            let user_id = self.user_id;
+            self.visits.tell_relay(Command::Enlarge { user_id, sharer });
+        }
+    }
+
     /// Takes the user one step further, or turns them, and tells everyone. A step
     /// onto a seat sits them down. If they cannot get to this spot now, this returns
     /// the one where they still are.
@@ -844,6 +893,7 @@ fn tell_connections(people: &HashMap<u64, Place>, user_id: u64) {
             username: other.person.username.clone(),
             slot,
             has_camera: other.has_camera,
+            has_share: other.has_share,
         })
     });
     place.connected.send_replace(connected.collect());
@@ -1955,6 +2005,77 @@ mod tests {
         assert_eq!(switches_at_once(now + CAMERA_GAP), 2);
     }
 
+    /// Who shares something among those who a user is connected to.
+    fn sharers(visit: &Visit) -> Vec<String> {
+        let connected = visit.connected();
+        let connected = connected.borrow();
+        let sharers = connected.iter().filter(|other| other.has_share);
+        sharers.map(|other| other.username.clone()).collect()
+    }
+
+    #[test]
+    fn only_connected_people_learn_of_a_share() {
+        let visits = visits();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let far = enter(&visits, 3, "three");
+        walk_inside(&far);
+        let everyone = [&first, &second, &far];
+        let (_, _, mut news) = visits.watch();
+        let mut changes = far.connected();
+        changes.mark_unchanged();
+
+        let now = Instant::now();
+        first.set_share(true, now);
+        assert_eq!(everyone.map(sharers), [vec![], vec!["one"], vec![]]);
+        assert_eq!(everyone.map(cameras), [[""; 0]; 3]);
+        // Nobody else hears about it in any way.
+        assert!(news.try_recv().is_err());
+        assert!(!changes.has_changed().unwrap());
+
+        // It goes on for those who are connected later, and while the user is away.
+        visits.set_do_not_disturb(1, true);
+        assert_eq!(sharers(&second), [""; 0]);
+        visits.set_do_not_disturb(1, false);
+        first.set_away(true);
+        assert_eq!(sharers(&second), ["one"]);
+        first.set_share(false, now);
+        assert_eq!(sharers(&second), [""; 0]);
+    }
+
+    #[test]
+    fn nobody_shares_anything_on_arrival() {
+        let visits = visits();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let now = Instant::now();
+        first.set_share(true, now);
+        assert_eq!(sharers(&second), ["one"]);
+        let _other_device = enter(&visits, 1, "one");
+        assert_eq!(sharers(&second), [""; 0]);
+        // The first device has nothing to say any more.
+        first.set_share(true, now);
+        assert_eq!(sharers(&second), [""; 0]);
+    }
+
+    #[test]
+    fn nobody_floods_others_with_a_share_but_it_can_always_be_ended() {
+        let visits = visits();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let mut changes = second.connected();
+        changes.mark_unchanged();
+        let now = Instant::now();
+        let mut count = 0;
+        for is_on in [true, false].into_iter().cycle().take(100) {
+            first.set_share(is_on, now);
+            count += usize::from(changes.has_changed().unwrap());
+            changes.mark_unchanged();
+        }
+        // On and off, twice
+        assert_eq!(count, 4);
+        assert_eq!(sharers(&second), [""; 0]);
+        first.set_share(true, now + SHARE_GAP);
+        assert_eq!(sharers(&second), ["one"]);
+    }
+
     #[test]
     fn people_in_line_are_not_connected_until_they_enter() {
         let visits = visits_for(2);
@@ -2056,6 +2177,7 @@ mod tests {
             .map(|command| match command {
                 Command::Open { user_id, offer, .. } => format!("{user_id} opens {offer}"),
                 Command::Hear { user_id, voices } => format!("{user_id} hears {voices:?}"),
+                Command::Enlarge { user_id, sharer } => format!("{user_id} enlarges {sharer}"),
                 Command::Leave { user_id } => format!("{user_id} leaves"),
             })
             .collect();
@@ -2092,6 +2214,21 @@ mod tests {
         assert_eq!(told(&mut commands), ["2 opens a"]);
         third.open_voice("d".to_owned(), events, now + VOICE_GAP);
         assert_eq!(told(&mut commands), ["2 opens d"]);
+
+        // Only the share of someone who is connected can be the large one.
+        third.enlarge("one");
+        assert_eq!(told(&mut commands), ["2 enlarges 1"]);
+        for (visit, username) in [(&second, "one"), (&third, "two"), (&third, "nobody")] {
+            visit.enlarge(username);
+        }
+        visits.set_do_not_disturb(1, true);
+        let nobody = ["1 hears [None, None]", "2 hears [None, None]"];
+        assert_eq!(told(&mut commands), nobody);
+        third.enlarge("one");
+        assert_eq!(told(&mut commands), [""; 0]);
+        visits.set_do_not_disturb(1, false);
+        let both = ["1 hears [None, Some(2)]", "2 hears [None, Some(1)]"];
+        assert_eq!(told(&mut commands), both);
 
         drop(second);
         assert_eq!(told(&mut commands), [""; 0]);

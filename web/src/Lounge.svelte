@@ -12,6 +12,8 @@
   import PeopleList from './PeopleList.svelte'
   import { post } from './post'
   import Settings from './Settings.svelte'
+  import ShareNotice from './ShareNotice.svelte'
+  import ShareStage from './ShareStage.svelte'
   import { drawSpeaking } from './speaking'
   import { Sprites, type Stride } from './sprites'
   import { statuses } from './status'
@@ -346,27 +348,31 @@
 
 <main>
   <h1 class="for-screen-readers">Twominal Lounge</h1>
-  <div class="row">
+  <ShareNotice />
+  <div class={['row', { shares: live.voice.largeShare }]}>
     <div class="view">
-      <!-- An application handles keys and clicks by itself, but Svelte does not know that. -->
-      <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
-      <div
-        class="map"
-        tabindex="0"
-        role="application"
-        aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D. Press E beside a chair or sofa to sit, and at a locked door to knock. Press T to chat. Emotes: {emoteHint}."
-        onkeydown={press}
-        onkeyup={release}
-        onblur={() => live.walker?.releaseAll()}
-        onpointerdown={click}
-        {@attach (element) => {
-          mapElement = element
-          mapElement.focus()
-        }}
-      >
-        <canvas {@attach start}></canvas>
+      <ShareStage />
+      <div class="ground">
+        <!-- An application handles keys and clicks by itself, but Svelte does not know that. -->
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+        <div
+          class="map"
+          tabindex="0"
+          role="application"
+          aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D. Press E beside a chair or sofa to sit, and at a locked door to knock. Press T to chat. Emotes: {emoteHint}."
+          onkeydown={press}
+          onkeyup={release}
+          onblur={() => live.walker?.releaseAll()}
+          onpointerdown={click}
+          {@attach (element) => {
+            mapElement = element
+            mapElement.focus()
+          }}
+        >
+          <canvas {@attach start}></canvas>
+        </div>
+        <CameraTiles />
       </div>
-      <CameraTiles />
     </div>
 
     {#if chat.isOpen}
@@ -459,10 +465,27 @@
     min-height: 0;
   }
 
+  /* Enough for a share above the map */
+  .shares {
+    flex-basis: 32rem;
+  }
+
   .view {
-    position: relative;
+    display: flex;
+    flex-direction: column;
     flex: 1;
     min-width: 0;
+  }
+
+  /* Where the user can walk, also while they look at a share */
+  .ground {
+    position: relative;
+    flex: 1;
+  }
+
+  /* Still enough to see who is near, and to walk away */
+  .shares .ground {
+    flex: 0 0 max(9rem, 25%);
   }
 
   .map {

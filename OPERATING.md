@@ -21,7 +21,7 @@ These steps are for one Linux server with systemd, Docker and the Docker Compose
    voice.address = "the public IP address of this server"
    ```
 
-   Browsers send voice and video straight to `voice.address`. It has to be an IP address, and not a name. If the server is behind a router, use the address of the router, and let it pass port 8081 on to the server.
+   Browsers send voice, video and shares straight to `voice.address`. It has to be an IP address, and not a name. If the server is behind a router, use the address of the router, and let it pass port 8081 on to the server.
 
 3. Start the database, and create the account. Enter the password from the config file when it asks:
 
@@ -49,11 +49,13 @@ These steps are for one Linux server with systemd, Docker and the Docker Compose
 
    Each network address can create 20 accounts an hour. Without the header, all visitors together can only create 20. The same happens to visitors who share an address, for example behind a second proxy or a CDN in front of this one.
 
-6. Let everyone reach port 8081, with both UDP and TCP. Voice and video go through it, and they are encrypted. A firewall at your hosting provider may need a rule for this too.
+6. Let everyone reach port 8081, with both UDP and TCP. Voice, video and shares go through it, and they are encrypted. A firewall at your hosting provider may need a rule for this too.
 
    To check it, open the lounge in two browsers that are in different networks, such as a computer and a phone with Wi-Fi turned off. Put both avatars next to each other, unmute the microphone and turn on the camera on one device, and listen and watch on the other.
 
-   Video needs most of the bandwidth. The server sends up to about 2.5 Mbit/s to each user, when nine others near them have their cameras on. In a full lounge where everyone has nine cameras on screen, that is about 500 Mbit/s.
+   Video and shares need most of the bandwidth. The server sends up to about 2.5 Mbit/s to each user, when nine others near them have their cameras on. In a full lounge where everyone has nine cameras on screen, that is about 500 Mbit/s.
+
+   Each user who looks at a share gets up to about 3 Mbit/s more, and 0.15 Mbit/s for each thumbnail of another one. A share that nine others look at adds up to 27 Mbit/s. In a full lounge where everyone looks at a share, that is about 600 Mbit/s. Shares need much less while nothing moves in them.
 
 ## Update
 
@@ -66,7 +68,7 @@ docker compose up -d --build
 docker compose restart backup
 ```
 
-If your server is from before the lounge had voice, add `voice.address` to `config.toml` first, and open port 8081. Steps 2 and 6 of the set-up explain both. Without them, everything but voice and video works.
+If your server is from before the lounge had voice, add `voice.address` to `config.toml` first, and open port 8081. Steps 2 and 6 of the set-up explain both. Without them, everything but voice, video and shares works.
 
 The service applies new migrations by itself. An older version does not start with a database that a newer one has changed, so going back also means restoring that backup.
 

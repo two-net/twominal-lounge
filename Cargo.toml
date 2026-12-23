@@ -14,7 +14,9 @@ rust-embed = { version = "8", features = ["debug-embed", "interpolate-folder-pat
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
+# The commit after 0.26.0 that lets Firefox send at full speed. Go back to a version when
+# there is a newer one (https://github.com/algesten/str0m/pull/1247).
+str0m = { git = "https://github.com/algesten/str0m", rev = "5201fc73b21495f93357976ce83a13b99b54fbc9", default-features = false, features = ["aws-lc-rs"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-postgres = "0.7"
 toasty = { version = "0.12", features = ["jiff", "migration", "postgresql", "serde"] }

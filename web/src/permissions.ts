@@ -22,6 +22,20 @@ export async function explain(device: InputName, error: DOMException): Promise<s
   return `Your ${device} does not work now. Another app may be using it. ${rest} without it.`
 }
 
+/** Says why nothing is shared, unless the user has just closed the question of the browser. */
+export function explainShare(error: DOMException): string {
+  // Only Chrome and Edge say that it was the system. Firefox says that it found nothing.
+  const isSystem = /system/i.test(error.message) || error.name === 'NotFoundError'
+  if (error.name === 'NotAllowedError' && !isSystem) {
+    // Safari and the desktop app on a Mac show the system's own list, which needs no permission.
+    return ''
+  }
+  if (isSystem && navigator.userAgent.includes('Mac OS X')) {
+    return `Your system does not let ${browser()} share the screen. To allow it, open System Settings, choose Privacy & Security and then Screen & System Audio Recording, turn on ${browser()}, and restart it.`
+  }
+  return 'Nothing is shared, because your system did not allow it or did not answer. Try again.'
+}
+
 /** Says why there are no notifications, and what the user can do about it. */
 export function explainNotifications(): string {
   return `The lounge is not allowed to show notifications in ${browser()}. To allow them, ${howToAllowNotifications()}`

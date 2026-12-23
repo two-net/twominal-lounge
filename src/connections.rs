@@ -1,6 +1,6 @@
 //! Who is connected, and so can hear and see each other (VOC-1). [`crate::visits`] asks for
-//! this whenever someone moves or changes, and [`crate::relay`] sends sound and video to
-//! nobody else.
+//! this whenever someone moves or changes, and [`crate::relay`] sends sound, video and
+//! shares to nobody else.
 
 use std::collections::{HashSet, VecDeque};
 
@@ -95,7 +95,8 @@ impl Rules {
     }
 }
 
-/// The places for the voices that a user hears, and for the video of the same people. An
+/// The places for the voices that a user hears, and for the video and the shares of the same
+/// people. An
 /// app has a fixed number of them, and keeps each person in the same one for as long as the
 /// connection lasts.
 #[derive(Debug)]

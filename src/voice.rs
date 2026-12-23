@@ -1,5 +1,6 @@
-//! The network port for voice and video. Apps send both straight to it, and not through the
-//! https address, because that would add delay. They are encrypted all the same (SEC-1).
+//! The network port for voice, video and shares. Apps send them straight to it, and not
+//! through the https address, because that would add delay. They are encrypted all the same
+//! (SEC-1).
 //!
 //! [`crate::relay`] decides what to do with the packets. This only sends and receives
 //! them, with UDP and, for networks that do not let that through, with TCP.
@@ -29,9 +30,9 @@ const MAX_PACKET_BYTES: usize = 2000;
 const TCP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Packets that can wait until a TCP connection takes them, which is about half a second of
-/// nine people with their cameras on. Later ones are lost, because old sound is of no use to
-/// anyone.
-const TCP_BACKLOG: usize = 300;
+/// nine people with their cameras on who all share something, and a large keyframe. Later ones
+/// are lost, because old sound is of no use to anyone.
+const TCP_BACKLOG: usize = 800;
 
 /// How often the relay can be ahead of the network. This is less than a tenth of a second
 /// when 200 people talk at the same time with their cameras on, and later packets are lost.
@@ -44,9 +45,9 @@ const RELAY_BACKLOG: usize = 256;
 /// room for two from everyone who is, because a new one can overlap with the last one.
 const SPARE_TCP_CONNECTIONS: usize = 100;
 
-/// The port for voice and video, and everything that goes through it.
+/// The port for voice, video and shares, and everything that goes through it.
 pub struct Voice {
-    /// Where the apps send both.
+    /// Where the apps send all of them.
     address: SocketAddr,
     /// Whether the config file has an address for voice.
     is_address_set: bool,
@@ -117,7 +118,7 @@ impl Voice {
         self.commands.0.clone()
     }
 
-    /// Passes on voices and video for as long as the service runs.
+    /// Passes on voices, video and shares for as long as the service runs.
     pub async fn run(mut self) -> ! {
         let mut relay = Relay::new(self.address);
         let mut buffer = [0; MAX_PACKET_BYTES];

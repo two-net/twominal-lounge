@@ -1,6 +1,7 @@
 import { SvelteMap } from 'svelte/reactivity'
 import { devices, type Opened } from './devices.svelte'
 import { meetingRoom, type Tile } from './map'
+import { explainShare } from './permissions'
 import { MicrophoneLevel, Speaking, VoiceLevel } from './speaking'
 
 /** What the service says about voice. See `src/live.rs`. */
@@ -8,15 +9,19 @@ export interface VoiceSettings {
   full_volume_tiles: number
   range_tiles: number
   max_people: number
-  /** How many voices this app can receive at once, and how many videos. */
+  /** How many voices this app can receive at once, how many videos and how many shares. */
   slots: number
 }
 
-/** Someone who the user is connected to, and which of the voices and videos is theirs (VOC-2). */
+/**
+ * Someone who the user is connected to, and which of the voices, videos and shares is theirs
+ * (VOC-2).
+ */
 export interface Connection {
   username: string
   slot: number
   has_camera: boolean
+  has_share: boolean
 }
 
 /** How loud the user wants to hear someone (VOC-8). */
@@ -42,6 +47,10 @@ interface Surroundings {
   offer: (offer: string) => void
   /** Tells the service whether the camera is on. */
   setCamera: (isOn: boolean) => void
+  /** Tells the service whether the user shares something. */
+  setShare: (isOn: boolean) => void
+  /** Tells the service whose share the user sees large, because only that one comes sharp. */
+  enlarge: (username: string) => void
   /** The name of the user. */
   username: () => string
   /** Where the user is on the screen, and the tile they are on. */
@@ -67,11 +76,35 @@ const SPEAKING_MS = 50
  */
 const CAMERA_LIMITS: RTCRtpEncodingParameters = { maxBitrate: 200_000, maxFramerate: 15 }
 
+/**
+ * What the user shares (SHR-5). Browsers only make it smaller, and never cut anything off. They
+ * do not send more pictures than there are changes.
+ */
+const SHARE_WISHES: MediaTrackConstraints = {
+  width: { max: 1920 },
+  height: { max: 1080 },
+  frameRate: { max: 15 },
+}
+
+/** For the one share that a viewer sees large. `src/relay.rs` counts on this too. */
+const SHARE_LIMITS: RTCRtpEncodingParameters = { maxBitrate: 3_000_000, maxFramerate: 15 }
+
+/**
+ * For all others, which are only thumbnails (SHR-2). They have as many pictures as the large one,
+ * because Chrome sometimes uses the lower of both limits for the screen itself. The factor is the
+ * same for all shares, because Safari does not know their size at first.
+ */
+const SMALL_SHARE_LIMITS: RTCRtpEncodingParameters = {
+  maxBitrate: 150_000,
+  maxFramerate: 15,
+  scaleResolutionDownBy: 5,
+}
+
 const NORMAL: PersonalVolume = { level: 1, isMuted: false }
 
 /**
- * The voices and videos of those who the user is connected to, the microphone and the
- * camera.
+ * The voices, videos and shares of those who the user is connected to, the microphone, the
+ * camera and what the user shares.
  *
  * There is one WebRTC connection to the service for the whole visit. The service decides
  * who is connected, and what is in each slot. This only sets how loud it is.
@@ -99,6 +132,16 @@ export class Voice {
   cameraNotice = $state('')
   /** The video in each slot. */
   pictures = $state.raw<MediaStream[]>([])
+  /** What the user shares now (SHR-1). Nothing is shared on arrival. */
+  share = $state.raw<MediaStreamTrack>()
+  /** Whether the browser is asking the user what to share. */
+  isAskingForShare = $state(false)
+  /** What the user should know about sharing. */
+  shareNotice = $state('')
+  /** The share in each slot. */
+  sharePictures = $state.raw<MediaStream[]>([])
+  /** Whose share the user sees large. The others are thumbnails (SHR-2). */
+  largeShare = $state<string>()
   /** Kept until the page is closed, also for those who leave and come back. */
   #volumes = new SvelteMap<string, PersonalVolume>()
   #surroundings: Surroundings
@@ -106,6 +149,15 @@ export class Voice {
   #link: RTCPeerConnection | undefined
   #microphoneSender: RTCRtpSender | undefined
   #cameraSender: RTCRtpSender | undefined
+  /** The sharp one and the small one. */
+  #shareSenders: RTCRtpSender[] = []
+  /**
+   * The same as {@link share}, for the small one. If both had the same track, Chrome would need up
+   * to a second longer to show a share large in which nothing moves.
+   */
+  #smallShare: MediaStreamTrack | undefined
+  /** Changes when the user is not wanted to share any more, whatever they answer. */
+  #shareRequest = 0
   /**
    * One for each slot. The browser can only take a voice out of what the microphone picks
    * up if a plain element plays it (VOC-11).
@@ -138,7 +190,7 @@ export class Voice {
     this.#connect()
   }
 
-  /** Ends everything at the end of a visit, and lets go of the microphone and the camera. */
+  /** Ends everything at the end of a visit, and lets go of the devices and the screen. */
   close() {
     this.#reset()
     this.#releaseMicrophone?.()
@@ -151,9 +203,11 @@ export class Voice {
     this.#disconnect()
     this.mute()
     this.turnOffCamera()
+    this.stopShare()
     this.connections = []
+    this.largeShare = undefined
     this.isInterrupted = this.isBlocked = false
-    this.notice = this.cameraNotice = ''
+    this.notice = this.cameraNotice = this.shareNotice = ''
   }
 
   /** Takes the answer of the service to the last offer. */
@@ -170,6 +224,18 @@ export class Voice {
   setConnections(connections: Connection[]) {
     this.connections = connections
     this.updateVolumes()
+    // Whoever begins to share later does not take the place of what the user looks at.
+    const sharers = connections.filter((other) => other.has_share)
+    if (!sharers.some(({ username }) => username === this.largeShare)) {
+      this.enlarge(sharers[0]?.username)
+    }
+  }
+
+  /** Shows the share of someone large, and the last one as a thumbnail. */
+  enlarge(username: string | undefined) {
+    if (username === this.largeShare) return
+    this.largeShare = username
+    if (username) this.#surroundings.enlarge(username)
   }
 
   /** Mutes or unmutes the microphone. The browser asks the user the first time. */
@@ -307,6 +373,64 @@ export class Voice {
     this.#surroundings.setCamera(false)
   }
 
+  /**
+   * Lets the user choose a screen or a window, and shows it to everyone they are connected to.
+   * Browsers only allow this right after a click, and ask each time.
+   */
+  async startShare() {
+    if (this.share || this.isAskingForShare) return
+    this.shareNotice = ''
+    this.isAskingForShare = true
+    const request = ++this.#shareRequest
+    let track: MediaStreamTrack | undefined
+    let notice = ''
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: SHARE_WISHES,
+        audio: false,
+      })
+      track = stream.getVideoTracks()[0]
+    } catch (error) {
+      notice = explainShare(error as DOMException)
+    }
+    // The visit has ended before the user has answered.
+    if (request !== this.#shareRequest) return track?.stop()
+    this.isAskingForShare = false
+    this.shareNotice = notice
+    if (!track) return
+    // Without this, browsers would blur the text to keep up with what moves (SHR-5).
+    track.contentHint = 'text'
+    // Browsers have a button of their own that ends it, and windows can be closed.
+    track.addEventListener('ended', () => {
+      if (track === this.share) this.stopShare()
+    })
+    this.share = track
+    this.#smallShare = track.clone()
+    this.#sendShare()
+    this.#surroundings.setShare(true)
+  }
+
+  stopShare() {
+    this.#shareRequest++
+    this.isAskingForShare = false
+    if (!this.share) return
+    this.share.stop()
+    this.#smallShare?.stop()
+    this.share = this.#smallShare = undefined
+    this.#sendShare()
+    this.#surroundings.setShare(false)
+  }
+
+  #sendShare() {
+    const [sharp, small] = this.#shareSenders
+    if (this.share && sharp && small) {
+      keepSharp(sharp)
+      keepSharp(small)
+    }
+    this.#send(sharp, this.share ?? null)
+    this.#send(small, this.#smallShare ?? null)
+  }
+
   /** Everyone who the user hears speaking now, and the user, by username (VOC-7). */
   get speaking(): ReadonlySet<string> {
     return this.#speaking.usernames
@@ -401,13 +525,20 @@ export class Voice {
       direction: 'sendonly',
       sendEncodings: [CAMERA_LIMITS],
     }).sender
-    this.pictures = Array.from({ length: slots }, () => {
-      return new MediaStream([addVideo(link, { direction: 'recvonly' }).receiver.track])
+    const addPictures = () =>
+      Array.from({ length: slots }, () => {
+        return new MediaStream([addVideo(link, { direction: 'recvonly' }).receiver.track])
+      })
+    this.pictures = addPictures()
+    this.#shareSenders = [SHARE_LIMITS, SMALL_SHARE_LIMITS].map((limits) => {
+      return addVideo(link, { direction: 'sendonly', sendEncodings: [limits] }).sender
     })
+    this.sharePictures = addPictures()
     this.updateVolumes()
     this.#play()
     if (!this.isMuted) this.#send(this.#microphoneSender, this.#microphone!)
     if (this.camera) this.#send(this.#cameraSender, this.camera.getVideoTracks()[0]!)
+    if (this.share) this.#sendShare()
 
     link.addEventListener('connectionstatechange', () => {
       if (link !== this.#link) return
@@ -441,7 +572,8 @@ export class Voice {
     }
     this.#speakers = []
     this.#levels = []
-    this.pictures = []
+    this.#shareSenders = []
+    this.pictures = this.sharePictures = []
   }
 
   /** Makes a new connection after a while, unless this one works again by then. */
@@ -466,6 +598,17 @@ export class Voice {
       })
     }
   }
+}
+
+/**
+ * Never makes pictures smaller than they should be, whatever the network does. Text would be hard
+ * to read otherwise, so there are fewer pictures instead (SHR-5).
+ */
+function keepSharp(sender: RTCRtpSender) {
+  const parameters = sender.getParameters()
+  parameters.degradationPreference = 'maintain-resolution'
+  // It only fails if the connection is closed, and the next one starts with this.
+  sender.setParameters(parameters).catch(() => {})
 }
 
 /** Adds a line for video to a connection. */

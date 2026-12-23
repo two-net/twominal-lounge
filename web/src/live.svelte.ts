@@ -117,10 +117,12 @@ class Live {
   walker: Me | undefined
   /** Where everyone else is, by username. */
   others = new Map<string, Other>()
-  /** The voices and videos of those who are near, the microphone and the camera. */
+  /** The voices, videos and shares of those who are near, and what this user sends to them. */
   voice = new Voice({
     offer: (offer) => this.#send({ type: 'open_voice', offer }),
     setCamera: (isOn) => this.#send({ type: 'camera', is_on: isOn }),
+    setShare: (isOn) => this.#send({ type: 'share', is_on: isOn }),
+    enlarge: (username) => this.#send({ type: 'enlarge', username }),
     username: () => this.username,
     me: () => this.walker,
     other: (username) => this.others.get(username),
@@ -365,7 +367,17 @@ class Live {
   }
 
   #send(message: {
-    type: 'move' | 'emote' | 'lock' | 'knock' | 'let_in' | 'active' | 'open_voice' | 'camera'
+    type:
+      | 'move'
+      | 'emote'
+      | 'lock'
+      | 'knock'
+      | 'let_in'
+      | 'active'
+      | 'open_voice'
+      | 'camera'
+      | 'share'
+      | 'enlarge'
     [key: string]: unknown
   }) {
     // While the connection is closing, there is nobody to tell.

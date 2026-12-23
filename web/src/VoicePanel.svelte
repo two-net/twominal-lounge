@@ -4,7 +4,7 @@
   import { isTextField, keyLabel, keyName } from './keys'
   import { live } from './live.svelte'
 
-  /** The microphone, the camera, and who can hear and see the user. */
+  /** The microphone, the camera, sharing, and who can hear and see the user. */
 
   const names = new Intl.ListFormat('en')
 
@@ -103,11 +103,22 @@
     </svg>
     Turn {voice.camera ? 'off' : 'on'} camera
   </button>
+  <button
+    disabled={voice.isAskingForShare}
+    onclick={() => (voice.share ? voice.stopShare() : voice.startShare())}
+  >
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <path class="lens" d="M1.5 3H14.5V11H1.5Z" />
+      <path d="M5 14H11" />
+    </svg>
+    {voice.share ? 'Stop sharing' : 'Share screen or window'}
+  </button>
   <p role="status">
     {#if voice.isInterrupted}Voice and video are interrupted. Connecting again…{/if}
     {#if voice.isBlocked}Click anywhere or press a key to hear others.{/if}
     {voice.notice}
     {voice.cameraNotice}
+    {voice.shareNotice}
   </p>
 </div>
 

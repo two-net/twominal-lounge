@@ -43,12 +43,13 @@ const RENEW_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// How long an app has to confirm that it got the last message.
 const GOODBYE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Far above what an app has to say, and too little to use up the memory.
-const MAX_MESSAGE_BYTES: usize = 4 * 1024;
+/// Far above what an app has to say, and too little to use up the memory. The longest message is
+/// the offer of a connection for voice, video and shares. Browsers need about 6,000 bytes for
+/// what the app itself sends there.
+const MAX_MESSAGE_BYTES: usize = 8 * 1024;
 
-/// The offer of a connection for voice and video has two parts for each slot, so it can be
-/// longer. Browsers need about 2,300 bytes for both.
-const MAX_SLOT_BYTES: usize = 4 * 1024;
+/// The offer also has three parts for each slot. Browsers need up to about 4,000 bytes for them.
+const MAX_SLOT_BYTES: usize = 6 * 1024;
 
 /// How long news can wait for more, so that they travel together. Sending each
 /// step of 200 people to 200 people by itself would keep the server busy. This is
@@ -86,13 +87,22 @@ enum AppMessage {
     Active,
     /// The app wants a connection for voice and video, or a new one because the last one
     /// has failed. The offer is what WebRTC calls by this name. It has a line for the
-    /// microphone and one for the camera, and one of each kind to receive for each slot.
+    /// microphone, and one for each slot to receive the voice there. The same follows for the
+    /// camera, and then for shares, with a line for the sharp share and one for the small one.
     OpenVoice {
         offer: String,
     },
     /// The user has turned the camera on or off.
     Camera {
         is_on: bool,
+    },
+    /// The user has begun to share a screen or a window, or has stopped (SHR-1).
+    Share {
+        is_on: bool,
+    },
+    /// The user sees this share large from now on (SHR-2).
+    Enlarge {
+        username: String,
     },
 }
 
@@ -153,9 +163,10 @@ enum ServiceMessage<'a> {
     VoiceAnswer {
         answer: String,
     },
-    /// Everyone who the user is connected to (VOC-2), and whether their camera is on. They
-    /// hear and see the user, and the user hears and sees them. Replaces the last message of
-    /// this kind. The app forgets it with every [`ServiceMessage::Welcome`].
+    /// Everyone who the user is connected to (VOC-2), whether their camera is on, and whether
+    /// they share something. They hear and see the user, and the user hears and sees them.
+    /// Replaces the last message of this kind. The app forgets it with every
+    /// [`ServiceMessage::Welcome`].
     Connected {
         people: Vec<Connection>,
     },
@@ -194,7 +205,7 @@ struct VoiceSettings {
     range_tiles: f64,
     /// Most people in a meeting room.
     max_people: u32,
-    /// How many voices an app can receive at once, and how many videos.
+    /// How many voices an app can receive at once, how many videos and how many shares.
     slots: usize,
 }
 
@@ -438,6 +449,8 @@ async fn run(
                             visit.open_voice(offer, voice.clone(), now);
                         }
                         Some(AppMessage::Camera { is_on }) => visit.set_camera(is_on, now),
+                        Some(AppMessage::Share { is_on }) => visit.set_share(is_on, now),
+                        Some(AppMessage::Enlarge { username }) => visit.enlarge(&username),
                         Some(AppMessage::Move { .. }) | None => {}
                     }
                     false

@@ -1,4 +1,4 @@
-//! Passes voices and video on from each app to those of the people who the user is
+//! Passes voices, video and shares on from each app to those of the people who the user is
 //! connected to. Nothing else ever gets them (SEC-3), and they are never recorded (DAT-2).
 //!
 //! [`crate::visits`] decides who is connected, and [`crate::voice`] sends and receives. In
@@ -6,11 +6,16 @@
 //! itself.
 //!
 //! An app has one connection for as long as its user is in the lounge. It has a line for
-//! the microphone and one for the camera, and a slot for everyone who the user can be
-//! connected to at the same time, with a line for their voice and one for their video. So
-//! nothing has to be negotiated again while people walk around.
+//! the microphone, one for the camera and two for a share, and a slot for everyone who the
+//! user can be connected to at the same time, with a line for their voice, one for their
+//! video and one for their share. So nothing has to be negotiated again while people walk
+//! around.
+//!
+//! An app sends its share twice, sharp and small. Each viewer gets the sharp one of the share
+//! that they see large, and the small one of all others (SHR-2). All of them sharp would be
+//! too much for many networks.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
@@ -18,7 +23,7 @@ use std::time::{Duration, Instant};
 use str0m::change::SdpOffer;
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid, Pt};
 use str0m::net::{Protocol, Receive, TcpType, Transmit};
-use str0m::rtp::{ExtensionValues, RtpPacket, RtpWrite, Ssrc, Vp8Descriptor};
+use str0m::rtp::{ExtensionValues, RtpPacket, RtpWrite, Vp8Descriptor};
 use str0m::{Candidate, IceConnectionState, Input, Output, Rtc, RtcConfig, RtcError, crypto};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -43,6 +48,12 @@ const MAX_VOICE_PACKETS_PER_SECOND: u32 = 200;
 /// The same for video, at the rate that `web/src/voice.svelte.ts` allows.
 const MAX_VIDEO_PACKETS_PER_SECOND: u32 = 120;
 
+/// The same for a sharp share, which has up to about 330 packets in a second.
+const MAX_SHARE_PACKETS_PER_SECOND: u32 = 1300;
+
+/// The same for a small one.
+const MAX_SMALL_SHARE_PACKETS_PER_SECOND: u32 = 120;
+
 /// How far a voice can fall behind the clock. The network holds packets back for less time
 /// than this, and nobody is faster at muting and unmuting the microphone.
 const MAX_VOICE_LAG: Duration = Duration::from_millis(200);
@@ -50,6 +61,10 @@ const MAX_VOICE_LAG: Duration = Duration::from_millis(200);
 /// How long an app has at least until it is asked for another keyframe. Each one takes as
 /// much as many other pictures, and everyone who sees the user gets it.
 const KEYFRAME_GAP: Duration = Duration::from_millis(500);
+
+/// The same for a sharp share. Its keyframes are so large that sending one can take most of
+/// this time.
+const SHARE_KEYFRAME_GAP: Duration = Duration::from_secs(1);
 
 /// Far more than there are at any time. Only an app that keeps changing its address
 /// gets there.
@@ -65,14 +80,52 @@ pub enum Command {
         offer: String,
         events: UnboundedSender<Event>,
     },
-    /// Who is in each slot of a user from now on, with their voice and their video. These
-    /// are only passed on if both sides hear each other.
+    /// Who is in each slot of a user from now on, with their voice, their video and their
+    /// share. These are only passed on if both sides hear each other.
     Hear {
         user_id: u64,
         voices: Vec<Option<u64>>,
     },
+    /// Whose share a user sees large from now on, and so gets sharp. They get all others small.
+    Enlarge { user_id: u64, sharer: u64 },
     /// The visit of a user has ended.
     Leave { user_id: u64 },
+}
+
+/// What a packet from an app is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Voice,
+    Camera,
+    /// The sharp picture of a share.
+    Share,
+    /// The same share as a thumbnail.
+    SmallShare,
+}
+
+impl Kind {
+    /// The lines for video in the offer of an app, in their order.
+    const VIDEO: [Self; 3] = [Self::Camera, Self::Share, Self::SmallShare];
+
+    fn is_video(self) -> bool {
+        self != Self::Voice
+    }
+
+    fn max_packets_per_second(self) -> u32 {
+        match self {
+            Self::Voice => MAX_VOICE_PACKETS_PER_SECOND,
+            Self::Camera => MAX_VIDEO_PACKETS_PER_SECOND,
+            Self::Share => MAX_SHARE_PACKETS_PER_SECOND,
+            Self::SmallShare => MAX_SMALL_SHARE_PACKETS_PER_SECOND,
+        }
+    }
+
+    fn keyframe_gap(self) -> Duration {
+        match self {
+            Self::Share => SHARE_KEYFRAME_GAP,
+            _ => KEYFRAME_GAP,
+        }
+    }
 }
 
 /// What the relay tells about the connection of a user.
@@ -92,10 +145,14 @@ pub struct Relay {
     peers: HashMap<u64, Peer>,
     /// Whose voice is in each slot, by the ID of the user who hears them.
     voices: HashMap<u64, Vec<Option<u64>>>,
+    /// Whose share is large, by the ID of the user who sees it.
+    enlarged: HashMap<u64, u64>,
     /// Whose packets come from which address, so that not every packet needs a search.
     sources: HashMap<(Protocol, SocketAddr), u64>,
     /// Sound and video that have arrived and are not passed on yet, with who they are from.
-    arrived: VecDeque<(u64, MediaKind, RtpPacket)>,
+    arrived: VecDeque<(u64, Kind, RtpPacket)>,
+    /// Those who may not have a picture yet that they should see now.
+    waiting: HashSet<u64>,
     outgoing: Vec<Transmit>,
 }
 
@@ -121,8 +178,10 @@ impl Relay {
             config,
             peers: HashMap::new(),
             voices: HashMap::new(),
+            enlarged: HashMap::new(),
             sources: HashMap::new(),
             arrived: VecDeque::new(),
+            waiting: HashSet::new(),
             outgoing: Vec::new(),
         }
     }
@@ -153,11 +212,29 @@ impl Relay {
                         }
                     }
                 }
+                self.waiting.insert(user_id);
+                self.waiting.extend(voices.iter().flatten());
                 self.voices.insert(user_id, voices);
+            }
+            Command::Enlarge { user_id, sharer } => {
+                let last = self.enlarged.insert(user_id, sharer);
+                if last == Some(sharer) {
+                    return;
+                }
+                for sharer in last.into_iter().chain([sharer]) {
+                    if let Some(slot) = self.slot(user_id, sharer)
+                        && let Some(peer) = self.peers.get_mut(&user_id)
+                        && let Some(line) = peer.line(slot, Kind::Share)
+                    {
+                        line.stream.source = None;
+                    }
+                }
+                self.waiting.insert(user_id);
             }
             Command::Leave { user_id } => {
                 self.peers.remove(&user_id);
                 self.voices.remove(&user_id);
+                self.enlarged.remove(&user_id);
             }
         }
         self.pass_on(now);
@@ -214,7 +291,10 @@ impl Relay {
         let is_due = |(&user_id, peer): (&u64, &Peer)| (peer.next_tick <= now).then_some(user_id);
         let due: Vec<_> = self.peers.iter().filter_map(is_due).collect();
         for user_id in due {
-            self.change(user_id, |peer| peer.rtc.handle_input(Input::Timeout(now)));
+            self.change(user_id, |peer| {
+                peer.ask_again(now);
+                peer.rtc.handle_input(Input::Timeout(now))
+            });
         }
         self.pass_on(now);
     }
@@ -241,11 +321,11 @@ impl Relay {
     fn drain(&mut self, user_id: u64) {
         while let Some(peer) = self.peers.get_mut(&user_id) {
             use str0m::Event::{
-                Closed, IceConnectionStateChange, KeyframeRequest, MediaAdded, RtpPacket,
+                Closed, Connected, IceConnectionStateChange, KeyframeRequest, MediaAdded, RtpPacket,
             };
             match guard(|| peer.rtc.poll_output()) {
                 Some(Output::Timeout(next)) if peer.rtc.is_alive() => {
-                    peer.next_tick = next;
+                    peer.next_tick = peer.asks_again_at().map_or(next, |at| at.min(next));
                     return;
                 }
                 Some(Output::Transmit(packet)) => self.outgoing.push(packet),
@@ -255,7 +335,13 @@ impl Relay {
                         self.arrived.push_back((user_id, kind, packet));
                     }
                 }
-                Some(Output::Event(KeyframeRequest(request))) => peer.lose_picture(request.mid),
+                Some(Output::Event(KeyframeRequest(request))) => {
+                    peer.lose_picture(request.mid);
+                    self.waiting.insert(user_id);
+                }
+                Some(Output::Event(Connected)) => {
+                    self.waiting.insert(user_id);
+                }
                 // The app is gone, or has lost its way to the service. It opens a new
                 // connection if its user is still here.
                 None
@@ -270,7 +356,7 @@ impl Relay {
         }
     }
 
-    /// Passes on the sound and the video that have arrived.
+    /// Passes on the sound, the video and the shares that have arrived.
     fn pass_on(&mut self, now: Instant) {
         while let Some((sender, kind, packet)) = self.arrived.pop_front() {
             let packet = Arrived {
@@ -279,15 +365,21 @@ impl Relay {
                 starts_keyframe: kind.is_video() && starts_keyframe(&packet.payload),
                 packet,
             };
+            if packet.starts_keyframe
+                && let Some(peer) = self.peers.get_mut(&sender)
+            {
+                peer.forget_to_ask(kind);
+            }
             let mut needs_keyframe = false;
             let receivers = self.voices.get(&sender).cloned().unwrap_or_default();
             for receiver in receivers.into_iter().flatten() {
                 // Only if this person hears the sender too (VOC-2)
-                let voices = self.voices.get(&receiver).into_iter().flatten();
-                let mut voices = voices.zip(0..);
-                let Some((_, slot)) = voices.find(|&(&voice, _)| voice == Some(sender)) else {
+                let Some(slot) = self.slot(receiver, sender) else {
                     continue;
                 };
+                if !self.wants(receiver, sender, kind) {
+                    continue;
+                }
                 self.change(receiver, |peer| {
                     needs_keyframe |= peer.play(slot, &packet, now);
                     Ok(())
@@ -295,10 +387,52 @@ impl Relay {
             }
             if needs_keyframe {
                 self.change(sender, |peer| {
-                    peer.ask_for_keyframe(packet.packet.header.ssrc, now);
+                    peer.ask_for_keyframe(kind, now);
                     Ok(())
                 });
             }
+        }
+        for user_id in std::mem::take(&mut self.waiting) {
+            self.ask_for_pictures(user_id, now);
+        }
+    }
+
+    /// Asks for every picture that a user should see now, but cannot show yet. The next packet
+    /// of a share can be seconds away while nothing moves in it, and it would be dark until
+    /// then.
+    fn ask_for_pictures(&mut self, user_id: u64, now: Instant) {
+        let voices = self.voices.get(&user_id).cloned().unwrap_or_default();
+        for (slot, sender) in voices.into_iter().enumerate() {
+            let Some(sender) = sender.filter(|&sender| self.slot(sender, user_id).is_some()) else {
+                continue;
+            };
+            for kind in Kind::VIDEO {
+                let peer = self.peers.get_mut(&user_id);
+                let lacks_it = peer.is_some_and(|peer| peer.lacks_picture(slot, kind));
+                if lacks_it && self.wants(user_id, sender, kind) {
+                    self.change(sender, |peer| {
+                        peer.ask_for_keyframe(kind, now);
+                        Ok(())
+                    });
+                }
+            }
+        }
+    }
+
+    /// The slot in which a user has someone.
+    fn slot(&self, user_id: u64, other: u64) -> Option<usize> {
+        let mut voices = self.voices.get(&user_id)?.iter();
+        voices.position(|&voice| voice == Some(other))
+    }
+
+    /// Whether a user should get this from someone who they are connected to. A share comes
+    /// either sharp or small.
+    fn wants(&self, user_id: u64, sender: u64, kind: Kind) -> bool {
+        let is_large = self.enlarged.get(&user_id) == Some(&sender);
+        match kind {
+            Kind::Voice | Kind::Camera => true,
+            Kind::Share => is_large,
+            Kind::SmallShare => !is_large,
         }
     }
 }
@@ -306,7 +440,7 @@ impl Relay {
 /// A packet that somebody has sent.
 struct Arrived {
     sender: u64,
-    kind: MediaKind,
+    kind: Kind,
     /// Whether this is the first packet of a picture that needs no other one before it.
     starts_keyframe: bool,
     packet: RtpPacket,
@@ -328,21 +462,38 @@ struct Peer {
     rtc: Rtc,
     next_tick: Instant,
     events: UnboundedSender<Event>,
-    /// How the app calls the format of its sound, once the line for it is there.
-    microphone: Option<Pt>,
-    /// The same for its video. Apps from before there was any do not have this line.
-    camera: Option<Pt>,
+    /// What the app sends, once the lines for it are there. Apps from before there were shares
+    /// do not have all of them.
+    sources: Vec<Source>,
     /// Where the voice of the person in each slot goes.
     voices: Vec<Line>,
-    /// Where their video goes.
+    /// Where their video goes, and after all of those, where their share goes.
     videos: Vec<Line>,
     /// What has arrived since the last full second.
     recent: Recent,
-    /// When the app was last asked for a keyframe.
-    keyframe_asked_at: Option<Instant>,
 }
 
-/// The place for the voice or the video of one person who the user is connected to.
+/// A line on which an app sends something.
+struct Source {
+    mid: Mid,
+    kind: Kind,
+    /// How many packets there were since the last full second.
+    packets: u32,
+    /// Whether there has ever been one.
+    has_begun: bool,
+    /// When the app can be asked for a keyframe again.
+    can_ask_at: Instant,
+    /// Whether to do so then.
+    needs_keyframe: bool,
+}
+
+impl Source {
+    fn asks_again_at(&self) -> Option<Instant> {
+        self.needs_keyframe.then_some(self.can_ask_at)
+    }
+}
+
+/// The place for the voice, the video or the share of one person who the user is connected to.
 struct Line {
     mid: Mid,
     /// How the app calls the format of this.
@@ -365,20 +516,8 @@ impl Line {
 
 struct Recent {
     since: Instant,
-    voice_packets: u32,
+    /// How many packets with speech there were.
     speech: u32,
-    video_packets: u32,
-}
-
-impl Recent {
-    fn new(since: Instant) -> Self {
-        Self {
-            since,
-            voice_packets: 0,
-            speech: 0,
-            video_packets: 0,
-        }
-    }
 }
 
 impl Peer {
@@ -405,12 +544,13 @@ impl Peer {
             rtc,
             next_tick: now,
             events,
-            microphone: None,
-            camera: None,
+            sources: Vec::new(),
             voices: Vec::new(),
             videos: Vec::new(),
-            recent: Recent::new(now),
-            keyframe_asked_at: None,
+            recent: Recent {
+                since: now,
+                speech: 0,
+            },
         })
     }
 
@@ -424,8 +564,13 @@ impl Peer {
             return;
         };
         match (direction, media.kind()) {
-            (Direction::RecvOnly, MediaKind::Audio) => self.microphone = Some(format),
-            (Direction::RecvOnly, MediaKind::Video) => self.camera = Some(format),
+            (Direction::RecvOnly, MediaKind::Audio) => self.add_source(mid, Kind::Voice),
+            (Direction::RecvOnly, MediaKind::Video) => {
+                let count = self.sources.iter().filter(|s| s.kind.is_video()).count();
+                if let Some(&kind) = Kind::VIDEO.get(count) {
+                    self.add_source(mid, kind);
+                }
+            }
             (Direction::SendOnly, MediaKind::Audio) => {
                 self.voices.push(Line::new(mid, format, VOICE_TICKS_PER_MS));
             }
@@ -436,38 +581,65 @@ impl Peer {
         }
     }
 
+    fn add_source(&mut self, mid: Mid, kind: Kind) {
+        self.sources.push(Source {
+            mid,
+            kind,
+            packets: 0,
+            has_begun: false,
+            can_ask_at: self.recent.since,
+            needs_keyframe: false,
+        });
+    }
+
+    /// Where something from the person in a slot goes.
+    fn line(&mut self, slot: usize, kind: Kind) -> Option<&mut Line> {
+        let slots = self.voices.len();
+        if slot >= slots {
+            return None;
+        }
+        match kind {
+            Kind::Voice => self.voices.get_mut(slot),
+            Kind::Camera => self.videos.get_mut(slot),
+            Kind::Share | Kind::SmallShare => self.videos.get_mut(slots + slot),
+        }
+    }
+
     /// Gets a slot ready for someone else.
     fn empty(&mut self, slot: usize) {
-        let lines = [&mut self.voices, &mut self.videos];
-        for line in lines.into_iter().filter_map(|lines| lines.get_mut(slot)) {
-            line.stream.source = None;
+        for kind in [Kind::Voice, Kind::Camera, Kind::Share] {
+            if let Some(line) = self.line(slot, kind) {
+                line.stream.source = None;
+            }
         }
     }
 
     /// What a packet of the user is, if it is one to pass on. They may be talking.
-    fn takes(&mut self, packet: &RtpPacket) -> Option<MediaKind> {
+    fn takes(&mut self, packet: &RtpPacket) -> Option<Kind> {
         let now = packet.timestamp;
         if now.duration_since(self.recent.since) >= Duration::from_secs(1) {
-            self.recent = Recent::new(now);
-        }
-        let recent = &mut self.recent;
-        let format = Some(packet.header.payload_type);
-        if format == self.microphone {
-            recent.voice_packets += 1;
-            let level = packet.header.ext_vals.audio_level;
-            if level.is_some_and(|level| level > SPEECH_LEVEL) {
-                recent.speech += 1;
-                if recent.speech == SPEECH_PACKETS {
-                    let _ = self.events.send(Event::Speech);
-                }
+            self.recent = Recent {
+                since: now,
+                speech: 0,
+            };
+            for source in &mut self.sources {
+                source.packets = 0;
             }
-            (recent.voice_packets <= MAX_VOICE_PACKETS_PER_SECOND).then_some(MediaKind::Audio)
-        } else if format == self.camera {
-            recent.video_packets += 1;
-            (recent.video_packets <= MAX_VIDEO_PACKETS_PER_SECOND).then_some(MediaKind::Video)
-        } else {
-            None
         }
+        // Everything with video has the same format, so only the line tells what it is.
+        let mid = self.rtc.direct_api().stream_rx(&packet.header.ssrc)?.mid();
+        let source = self.sources.iter_mut().find(|source| source.mid == mid)?;
+        source.packets += 1;
+        source.has_begun = true;
+        let kind = source.kind;
+        let level = packet.header.ext_vals.audio_level;
+        if kind == Kind::Voice && level.is_some_and(|level| level > SPEECH_LEVEL) {
+            self.recent.speech += 1;
+            if self.recent.speech == SPEECH_PACKETS {
+                let _ = self.events.send(Event::Speech);
+            }
+        }
+        (source.packets <= kind.max_packets_per_second()).then_some(kind)
     }
 
     /// Lets the user hear or see a packet of someone, and returns whether that needs a
@@ -477,11 +649,7 @@ impl Peer {
             return false;
         }
         let is_video = arrived.kind.is_video();
-        let lines = match arrived.kind {
-            MediaKind::Audio => &mut self.voices,
-            MediaKind::Video => &mut self.videos,
-        };
-        let Some(line) = lines.get_mut(slot) else {
+        let Some(line) = self.line(slot, arrived.kind) else {
             return false;
         };
         let packet = &arrived.packet;
@@ -500,8 +668,9 @@ impl Peer {
         let Some(next) = line.stream.next(source, number, time, now) else {
             return needs_keyframe;
         };
+        let (mid, format) = (line.mid, line.format);
         let mut api = self.rtc.direct_api();
-        if let Some(stream) = api.stream_tx_by_mid(line.mid, None) {
+        if let Some(stream) = api.stream_tx_by_mid(mid, None) {
             let level = ExtensionValues {
                 audio_level: packet.header.ext_vals.audio_level,
                 voice_activity: packet.header.ext_vals.voice_activity,
@@ -510,7 +679,7 @@ impl Peer {
             let payload = packet.payload.clone();
             // It means that sound begins here, but that a picture ends here.
             let marker = packet.header.marker || (next.is_first && !is_video);
-            let write = RtpWrite::new(line.format, next.number.into(), next.time, now, payload)
+            let write = RtpWrite::new(format, next.number.into(), next.time, now, payload)
                 .marker(marker)
                 // A lost packet of video would spoil all pictures until the next keyframe.
                 .nackable(is_video)
@@ -527,16 +696,50 @@ impl Peer {
         }
     }
 
-    /// Asks the app for a keyframe, unless that has just happened. Whoever still needs one
-    /// then says so again with the next packet.
-    fn ask_for_keyframe(&mut self, ssrc: Ssrc, now: Instant) {
-        let last = self.keyframe_asked_at;
-        if last.is_some_and(|at| now.duration_since(at) < KEYFRAME_GAP) {
+    /// Whether the app has nothing to show in a slot, and could show it.
+    fn lacks_picture(&mut self, slot: usize, kind: Kind) -> bool {
+        let line = self.line(slot, kind);
+        line.is_some_and(|line| line.stream.source.is_none() || line.has_lost_picture)
+            && self.rtc.is_connected()
+    }
+
+    /// Asks the app for a keyframe. If that has just happened, this waits for a while.
+    fn ask_for_keyframe(&mut self, kind: Kind, now: Instant) {
+        let Some(source) = self.sources.iter_mut().find(|source| source.kind == kind) else {
+            return;
+        };
+        // The first picture is one anyway.
+        if !source.has_begun {
             return;
         }
-        if let Some(stream) = self.rtc.direct_api().stream_rx(&ssrc) {
-            stream.request_keyframe(KeyframeRequestKind::Pli);
-            self.keyframe_asked_at = Some(now);
+        source.needs_keyframe = true;
+        self.ask_again(now);
+    }
+
+    /// Asks for all keyframes that are still needed, and that the app can be asked for by now.
+    fn ask_again(&mut self, now: Instant) {
+        for source in &mut self.sources {
+            if source.asks_again_at().is_none_or(|at| at > now) {
+                continue;
+            }
+            source.needs_keyframe = false;
+            let mut api = self.rtc.direct_api();
+            if let Some(stream) = api.stream_rx_by_mid(source.mid, None) {
+                stream.request_keyframe(KeyframeRequestKind::Pli);
+                source.can_ask_at = now + source.kind.keyframe_gap();
+            }
+        }
+    }
+
+    /// When the app can be asked for the next keyframe that somebody needs.
+    fn asks_again_at(&self) -> Option<Instant> {
+        self.sources.iter().filter_map(Source::asks_again_at).min()
+    }
+
+    /// Takes note that a keyframe has come, so nobody has to ask for it any more.
+    fn forget_to_ask(&mut self, kind: Kind) {
+        for source in self.sources.iter_mut().filter(|source| source.kind == kind) {
+            source.needs_keyframe = false;
         }
     }
 }

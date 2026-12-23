@@ -101,11 +101,20 @@ struct Heard {
     video_starts: Vec<(usize, u8, bool)>,
     /// The numbers of all packets with video in each slot.
     video_numbers: HashMap<usize, BTreeSet<u64>>,
-    /// How many times this app was asked for a keyframe.
+    /// How many packets there were from each share, by slot, by who it is from and by whether it
+    /// was the sharp one.
+    shares: HashMap<(usize, u8, bool), usize>,
+    /// Which share has begun in which slot, and whether that was with a keyframe.
+    share_starts: Vec<((usize, u8, bool), bool)>,
+    /// The numbers of all packets with a share in each slot.
+    share_numbers: HashMap<usize, BTreeSet<u64>>,
+    /// How many times this app was asked for a keyframe of its camera.
     keyframes_asked: usize,
+    /// The same for the sharp picture of its share.
+    share_keyframes_asked: usize,
     /// The largest gap between two numbers in a slot for voice.
     largest_gap: u64,
-    /// Every packet with voice or video, also if it could not be read.
+    /// Every packet with voice, video or a share, also if it could not be read.
     packets: usize,
     /// How long each packet with voice has been on its way.
     delays: Vec<Duration>,
@@ -120,6 +129,9 @@ struct Controls {
     /// Whether to send voice, and how loud.
     microphone: Option<i8>,
     has_camera: bool,
+    has_share: bool,
+    /// Whether nothing moves in the share. The app then only sends what it is asked for.
+    is_share_still: bool,
     /// How much a packet with video has apart from what the tests need.
     video_bytes: usize,
     /// Whether the network loses some of what the app should receive.
@@ -129,7 +141,8 @@ struct Controls {
 }
 
 /// The voice and video part of an app. What it says is one byte, so that others can tell who
-/// it was, and then when that was. Its video has the same byte after what belongs to VP8.
+/// it was, and then when that was. Its video has the same byte after what belongs to VP8, and
+/// its shares have another one that says whether this is the sharp one.
 struct Talker {
     state: tokio::sync::watch::Receiver<Heard>,
     controls: tokio::sync::watch::Sender<Controls>,
@@ -149,8 +162,8 @@ fn clock() -> Duration {
 }
 
 impl Talker {
-    /// Connects as an app does, with a line for the microphone and one for each slot, and
-    /// then the same for video.
+    /// Connects as an app does, with a line for the microphone and one for each slot, then the
+    /// same for video, and then for shares, of which it sends two.
     async fn open(app: &mut LiveConnection, name: u8, slots: usize, proto: Protocol) -> Self {
         let mut rtc = Rtc::builder()
             .set_rtp_mode(true)
@@ -159,14 +172,15 @@ impl Talker {
             .enable_vp8(true)
             .build(Instant::now());
         let mut change = rtc.sdp_api();
-        let mut add = |kind| {
+        let mut add = |kind, own| {
             let mut add = |direction| change.add_media(kind, direction, None, None, None);
-            let own = add(Direction::SendOnly);
+            let own: Vec<Mid> = (0..own).map(|_| add(Direction::SendOnly)).collect();
             let slots: Vec<Mid> = (0..slots).map(|_| add(Direction::RecvOnly)).collect();
             (own, slots)
         };
-        let (microphone, voices) = add(MediaKind::Audio);
-        let (camera, videos) = add(MediaKind::Video);
+        let (microphone, voices) = add(MediaKind::Audio, 1);
+        let (camera, videos) = add(MediaKind::Video, 1);
+        let (share, shares) = add(MediaKind::Video, 2);
         let (offer, pending) = change.apply().unwrap();
 
         let offer = json!({ "type": "open_voice", "offer": offer.to_sdp_string() });
@@ -181,10 +195,11 @@ impl Talker {
         let (sender, controls) = tokio::sync::watch::channel(Controls::default());
         let line = Line {
             name,
-            microphone,
+            microphone: microphone[0],
             voices,
-            camera,
+            pictures: [camera[0], share[0], share[1]].map(Picture::new),
             videos,
+            shares,
             controls,
             state,
         };
@@ -216,6 +231,10 @@ impl Talker {
         self.controls.send_modify(|c| c.has_camera = is_on);
     }
 
+    fn turn_share(&self, is_on: bool) {
+        self.controls.send_modify(|c| c.has_share = is_on);
+    }
+
     fn heard(&self) -> Heard {
         self.state.borrow().clone()
     }
@@ -227,7 +246,13 @@ impl Talker {
         let mut heard = self.heard();
         heard.packets -= before.packets;
         heard.keyframes_asked -= before.keyframes_asked;
+        heard.share_keyframes_asked -= before.share_keyframes_asked;
         heard.video_starts.drain(..before.video_starts.len());
+        heard.share_starts.drain(..before.share_starts.len());
+        for (from, count) in before.shares {
+            *heard.shares.get_mut(&from).unwrap() -= count;
+        }
+        heard.shares.retain(|_, count| *count > 0);
         for (counts, before) in [
             (&mut heard.voices, before.voices),
             (&mut heard.videos, before.videos),
@@ -246,10 +271,51 @@ struct Line {
     name: u8,
     microphone: Mid,
     voices: Vec<Mid>,
-    camera: Mid,
+    /// The camera, the sharp share and the small one.
+    pictures: [Picture; 3],
     videos: Vec<Mid>,
+    shares: Vec<Mid>,
     controls: tokio::sync::watch::Receiver<Controls>,
     state: tokio::sync::watch::Sender<Heard>,
+}
+
+/// A line on which an app sends pictures.
+struct Picture {
+    mid: Mid,
+    /// The number of the last packet, close to where it starts again from 0.
+    number: u32,
+    /// Only the first picture is a keyframe, until someone asks for another one.
+    is_keyframe: bool,
+}
+
+impl Picture {
+    fn new(mid: Mid) -> Self {
+        Self {
+            mid,
+            number: 65_500,
+            is_keyframe: true,
+        }
+    }
+
+    /// Sends the next picture in two packets.
+    fn send(&mut self, rtc: &mut Rtc, contents: &[u8]) {
+        let format = rtc.media(self.mid).unwrap().remote_pts()[0];
+        let time = (self.number / 2).wrapping_mul(6000);
+        // Whether a picture begins here (RFC 7741)
+        for descriptor in [0x10, 0] {
+            self.number += 1;
+            // The last bit says that this is not a keyframe.
+            let header = [descriptor, u8::from(!self.is_keyframe)];
+            let payload = [&header, contents].concat();
+            let number = u64::from(self.number).into();
+            let write = RtpWrite::new(format, number, time, Instant::now(), payload);
+            let write = write.marker(descriptor == 0).nackable(true);
+            let mut api = rtc.direct_api();
+            let stream = api.stream_tx_by_mid(self.mid, None).unwrap();
+            stream.write_rtp(write);
+        }
+        self.is_keyframe = false;
+    }
 }
 
 impl Line {
@@ -301,12 +367,10 @@ impl Line {
         // from the number, so it stands still while the user is muted, as in some browsers.
         let mut number = 65_500;
         let mut next_packet = tokio::time::Instant::now();
-        let mut video_number = 65_500;
         let mut next_picture = next_packet;
-        // Only the first picture is a keyframe, until someone asks for another one.
-        let mut is_keyframe = true;
-        // Who is in each slot for video.
+        // Who is in each slot for video, and which share is in each one for those.
         let mut seen = HashMap::new();
+        let mut seen_shares = HashMap::new();
         let mut arrived = 0;
         loop {
             let next = loop {
@@ -319,9 +383,17 @@ impl Line {
                         self.state.send_modify(|heard| heard.is_connected = true);
                     }
                     Output::Event(Event::KeyframeRequest(request)) => {
-                        assert_eq!(request.mid, self.camera);
-                        is_keyframe = true;
-                        self.state.send_modify(|heard| heard.keyframes_asked += 1);
+                        let mut pictures = self.pictures.iter_mut();
+                        let asked = pictures.position(|picture| {
+                            let is_asked = picture.mid == request.mid;
+                            picture.is_keyframe |= is_asked;
+                            is_asked
+                        });
+                        self.state.send_modify(|heard| match asked.unwrap() {
+                            0 => heard.keyframes_asked += 1,
+                            1 => heard.share_keyframes_asked += 1,
+                            _ => {}
+                        });
                     }
                     Output::Event(Event::RtpPacket(packet)) => {
                         let mut api = rtc.direct_api();
@@ -344,6 +416,27 @@ impl Line {
                                 if is_new {
                                     let is_keyframe = (descriptor, header) == (0x10, 0);
                                     heard.video_starts.push((slot, name, is_keyframe));
+                                }
+                            });
+                            continue;
+                        }
+                        if let Some(slot) = self.shares.iter().position(|slot| *slot == mid) {
+                            if self.controls.borrow().demands_keyframes {
+                                stream.request_keyframe(KeyframeRequestKind::Pli);
+                            }
+                            let [descriptor, header, name, is_sharp] = *packet.payload else {
+                                panic!("{packet:?}");
+                            };
+                            assert_eq!(packet.header.marker, descriptor == 0);
+                            let share = (slot, name, is_sharp == 1);
+                            let is_new = seen_shares.insert(slot, share) != Some(share);
+                            self.state.send_modify(|heard| {
+                                *heard.shares.entry(share).or_default() += 1;
+                                let numbers = heard.share_numbers.entry(slot).or_default();
+                                assert!(numbers.insert(*packet.seq_no), "{packet:?}");
+                                if is_new {
+                                    let is_keyframe = (descriptor, header) == (0x10, 0);
+                                    heard.share_starts.push((share, is_keyframe));
                                 }
                             });
                             continue;
@@ -391,25 +484,22 @@ impl Line {
                 () = sleep_until(next.into()) => {
                     rtc.handle_input(Input::Timeout(Instant::now())).unwrap();
                 }
-                () = sleep_until(next_picture), if controls.has_camera && is_connected => {
+                () = sleep_until(next_picture),
+                    if (controls.has_camera || controls.has_share) && is_connected =>
+                {
                     next_picture = next_picture.max(tokio::time::Instant::now() - PICTURE_TIME);
                     next_picture += PICTURE_TIME;
-                    let format = rtc.media(self.camera).unwrap().remote_pts()[0];
-                    let time = (video_number as u32 / 2).wrapping_mul(6000);
-                    // Whether a picture begins here (RFC 7741)
-                    for descriptor in [0x10, 0] {
-                        video_number += 1;
-                        // The last bit says that this is not a keyframe.
-                        let mut payload = vec![descriptor, u8::from(!is_keyframe), self.name];
-                        payload.resize(3 + controls.video_bytes, 0);
-                        let number = video_number.into();
-                        let write = RtpWrite::new(format, number, time, Instant::now(), payload);
-                        let write = write.marker(descriptor == 0).nackable(true);
-                        let mut api = rtc.direct_api();
-                        let stream = api.stream_tx_by_mid(self.camera, None).unwrap();
-                        stream.write_rtp(write);
+                    let [camera, share, small_share] = &mut self.pictures;
+                    if controls.has_camera {
+                        let mut contents = vec![self.name];
+                        contents.resize(1 + controls.video_bytes, 0);
+                        camera.send(&mut rtc, &contents);
                     }
-                    is_keyframe = false;
+                    for (picture, is_sharp) in [(share, 1), (small_share, 0)] {
+                        if controls.has_share && (picture.is_keyframe || !controls.is_share_still) {
+                            picture.send(&mut rtc, &[self.name, is_sharp]);
+                        }
+                    }
                 }
                 () = sleep_until(next_packet), if controls.microphone.is_some() && is_connected => {
                     next_packet = next_packet.max(tokio::time::Instant::now() - PACKET_TIME);
@@ -499,6 +589,29 @@ impl User {
     async fn turn_camera(&mut self, is_on: bool) {
         send(&mut self.app, json!({ "type": "camera", "is_on": is_on })).await;
         self.voice.turn_camera(is_on);
+    }
+
+    /// The names of those among them who share something, with their slots.
+    async fn sharers(&mut self) -> Vec<(u8, usize)> {
+        let latest = self.latest_connected().await;
+        let sharers = latest.iter().filter(|person| person["has_share"] == true);
+        sharers.map(name_and_slot).collect()
+    }
+
+    /// Begins or ends a share, and tells the service about it.
+    async fn turn_share(&mut self, is_on: bool) {
+        send(&mut self.app, json!({ "type": "share", "is_on": is_on })).await;
+        self.voice.turn_share(is_on);
+    }
+
+    /// Makes the share of someone the large one.
+    async fn enlarge(&mut self, name: u8) {
+        let username = format!("user_{}", char::from(name));
+        send(
+            &mut self.app,
+            json!({ "type": "enlarge", "username": username }),
+        )
+        .await;
     }
 
     async fn latest_connected(&mut self) -> Vec<Value> {
@@ -709,6 +822,114 @@ async fn people_see_each_other_from_a_network_that_only_lets_tcp_through() {
     see_each_other(&service, Protocol::Tcp).await;
 }
 
+/// The first one shares something at the entrance, where only the second one is near. Then the
+/// third one comes nearer and shares something too, and at last the first one walks away.
+async fn share_with_each_other(service: &Service, proto: Protocol) {
+    const SHARP: bool = true;
+    const SMALL: bool = false;
+    let mut one = User::enter(service, b'1', proto).await;
+    let mut two = User::enter(service, b'2', proto).await;
+    let mut three = User::enter(service, b'3', proto).await;
+    one.turn_share(true).await;
+    // This one is too far away, so it makes no difference what the app wants to see.
+    three.enlarge(b'1').await;
+    let (two_sharers, three_sharers) = tokio::join!(two.sharers(), three.sharers());
+    assert_eq!(two_sharers, [(b'1', 0)]);
+    assert_eq!(three_sharers, []);
+
+    // It is small until the app says that it is the large one.
+    let heard = two.voice.listen().await;
+    assert_eq!(heard.shares.keys().collect::<Vec<_>>(), [&(0, b'1', SMALL)]);
+    let before = two.voice.heard().share_starts.len();
+    two.enlarge(b'1').await;
+    sleep(SECOND + MOMENT).await;
+    let heard = two.voice.listen().await;
+    assert_eq!(heard.shares.keys().collect::<Vec<_>>(), [&(0, b'1', SHARP)]);
+    assert!(heard.shares[&(0, b'1', SHARP)] >= 10, "{heard:?}");
+    let starts = &two.voice.heard().share_starts[before..];
+    assert_eq!(starts, [((0, b'1', SHARP), true)]);
+    // Nothing at all is sent to someone who is not connected (SEC-3), or back to the user.
+    assert_eq!(three.voice.heard().packets, 0);
+    assert_eq!(one.voice.heard().packets, 0);
+    // The camera is something else, and works at the same time.
+    one.turn_camera(true).await;
+    let heard = two.voice.listen().await;
+    assert_eq!(heard.videos.keys().collect::<Vec<_>>(), [&(0, b'1')]);
+    assert!(heard.shares[&(0, b'1', SHARP)] >= 10, "{heard:?}");
+    one.turn_camera(false).await;
+
+    // With two shares, the other one is small, until the user swaps them.
+    let (x, y) = (one.x, one.y);
+    three.walk(x + 5, y).await;
+    three.turn_share(true).await;
+    let sharers = two.sharers().await;
+    assert_eq!(sharers.len(), 2);
+    let slot = sharers.iter().find(|sharer| sharer.0 == b'3').unwrap().1;
+    for (large, [first, third]) in [(None, [SHARP, SMALL]), (Some(b'3'), [SMALL, SHARP])] {
+        if let Some(name) = large {
+            two.enlarge(name).await;
+            sleep(SECOND + MOMENT).await;
+        }
+        let heard = two.voice.listen().await;
+        let mut shares: Vec<_> = heard.shares.keys().copied().collect();
+        shares.sort_unstable();
+        assert_eq!(shares, [(0, b'1', first), (slot, b'3', third)], "{heard:?}");
+    }
+    // It is different for everyone. This one has not said anything since they are connected.
+    let slot = three.sharers().await[0].1;
+    let heard = three.voice.listen().await;
+    let shares: Vec<_> = heard.shares.keys().collect();
+    assert_eq!(shares, [&(slot, b'1', SMALL)], "{heard:?}");
+    three.turn_share(false).await;
+
+    // The first one walks out of range, and nothing is sent any more (SHR-3).
+    two.enlarge(b'1').await;
+    one.walk(x, y - 6).await;
+    sleep(MOMENT).await;
+    for user in [&one, &two, &three] {
+        let heard = user.voice.listen().await;
+        assert_eq!(heard.packets, 0, "{heard:?}");
+    }
+    assert_eq!(two.sharers().await, []);
+
+    // The share goes on, so it is there again when they meet.
+    one.walk(x, y - 4).await;
+    sleep(SECOND + MOMENT).await;
+    let slot = two.sharers().await[0].1;
+    let heard = two.voice.listen().await;
+    assert!(heard.shares[&(slot, b'1', SHARP)] >= 10, "{heard:?}");
+    // Every picture can be shown, and it is one stream without gaps for the app.
+    for user in [&two, &three] {
+        let heard = user.voice.heard();
+        assert!(
+            heard
+                .share_starts
+                .iter()
+                .all(|&(_, is_keyframe)| is_keyframe)
+        );
+        for numbers in heard.share_numbers.values() {
+            let (first, last) = (numbers.first().unwrap(), numbers.last().unwrap());
+            assert_eq!(numbers.len() as u64, last - first + 1);
+        }
+    }
+
+    one.turn_share(false).await;
+    assert_eq!(two.sharers().await, []);
+    assert_eq!(two.voice.listen().await.packets, 0);
+}
+
+#[tokio::test]
+async fn people_share_with_those_who_are_near() {
+    let service = Service::start("share_udp", CONFIG).await;
+    share_with_each_other(&service, Protocol::Udp).await;
+}
+
+#[tokio::test]
+async fn people_share_from_a_network_that_only_lets_tcp_through() {
+    let service = Service::start("share_tcp", CONFIG).await;
+    share_with_each_other(&service, Protocol::Tcp).await;
+}
+
 #[tokio::test]
 async fn lost_packets_of_video_are_sent_again() {
     let service = Service::start("video_loss", CONFIG).await;
@@ -729,20 +950,66 @@ async fn lost_packets_of_video_are_sent_again() {
     assert_eq!(arrived, expected);
 }
 
+/// Without a picture that moves, there are no packets that could remind the service of those who
+/// wait for one.
+#[tokio::test]
+async fn a_share_in_which_nothing_moves_appears_at_once() {
+    let service = Service::start("share_still", CONFIG).await;
+    let mut one = User::enter(&service, b'1', Protocol::Udp).await;
+    let mut two = User::enter(&service, b'2', Protocol::Udp).await;
+    let mut three = User::enter(&service, b'3', Protocol::Udp).await;
+    one.voice.controls.send_modify(|c| c.is_share_still = true);
+    one.turn_share(true).await;
+    sleep(MOMENT).await;
+
+    // Someone who sees it small makes it large.
+    two.enlarge(b'1').await;
+    sleep(MOMENT).await;
+    let heard = two.voice.heard();
+    assert!(heard.shares.contains_key(&(0, b'1', true)), "{heard:?}");
+
+    // Someone comes into range, and makes it large before the app can be asked again.
+    let (x, y) = (one.x, one.y);
+    three.walk(x + 5, y).await;
+    let slot = three.sharers().await[0].1;
+    sleep(MOMENT).await;
+    let heard = three.voice.heard();
+    assert!(heard.shares.contains_key(&(slot, b'1', false)), "{heard:?}");
+    sleep(SECOND).await;
+    two.enlarge(b'3').await;
+    two.enlarge(b'1').await;
+    sleep(MOMENT).await;
+    three.enlarge(b'1').await;
+    sleep(SECOND + MOMENT).await;
+    let heard = three.voice.heard();
+    assert!(heard.shares.contains_key(&(slot, b'1', true)), "{heard:?}");
+    // Nobody asks for more once everyone has a picture.
+    let asked = one.voice.heard().share_keyframes_asked;
+    assert!((2..=3).contains(&asked), "{asked}");
+    let heard = one.voice.listen().await;
+    assert_eq!(heard.share_keyframes_asked, 0, "{heard:?}");
+}
+
 /// Each keyframe costs the one who sends it, and everyone who sees them.
 #[tokio::test]
 async fn nobody_can_force_others_to_send_many_keyframes() {
     let service = Service::start("video_keyframes", CONFIG).await;
     let one = User::enter(&service, b'1', Protocol::Udp).await;
-    let two = User::enter(&service, b'2', Protocol::Udp).await;
+    let mut two = User::enter(&service, b'2', Protocol::Udp).await;
     two.voice
         .controls
         .send_modify(|c| c.demands_keyframes = true);
+    two.enlarge(b'1').await;
     one.voice.turn_camera(true);
+    one.voice.turn_share(true);
     sleep(3 * SECOND).await;
-    let asked = one.voice.heard().keyframes_asked;
-    assert!((2..=7).contains(&asked), "{asked}");
-    assert!(two.voice.listen().await.videos[&(0, b'1')] >= 10);
+    let asked = one.voice.heard();
+    assert!((2..=7).contains(&asked.keyframes_asked), "{asked:?}");
+    // Those of a sharp share are larger, so there are fewer of them.
+    assert!((1..=4).contains(&asked.share_keyframes_asked), "{asked:?}");
+    let heard = two.voice.listen().await;
+    assert!(heard.videos[&(0, b'1')] >= 10, "{heard:?}");
+    assert!(heard.shares[&(0, b'1', true)] >= 10, "{heard:?}");
 }
 
 #[tokio::test]
