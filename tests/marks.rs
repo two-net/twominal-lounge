@@ -296,6 +296,27 @@ async fn the_sharer_decides_what_is_on_the_share() {
 }
 
 #[tokio::test]
+async fn viewers_learn_whether_the_picture_has_the_pointer_of_the_sharer() {
+    let service = Service::start("marks_pointer", "").await;
+    let mut first = User::enter(&service, "first").await;
+    let mut second = User::enter(&service, "second").await;
+    // The web app does not say anything about it.
+    first.share(true).await;
+    for user in [&mut first, &mut second] {
+        assert_eq!(user.next().await["has_pointer"], false);
+    }
+    let share = json!({ "type": "share", "is_on": true, "has_pointer": true });
+    send(&mut second.app, share).await;
+    for user in [&mut first, &mut second] {
+        let all = user.next().await;
+        assert_eq!(
+            (&all["sharer"], &all["has_pointer"]),
+            (&"second".into(), &true.into())
+        );
+    }
+}
+
+#[tokio::test]
 async fn someone_from_the_line_learns_after_the_welcome_what_is_shared() {
     // It has to come in this order each time, and the wrong one can happen by luck only.
     for round in 0..5 {

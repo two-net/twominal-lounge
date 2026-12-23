@@ -33,6 +33,7 @@ type Change =
   | {
       change: 'all'
       people: Member[]
+      has_pointer: boolean
       request: number
       allowed: Allowed
       cursors: { username: string; at: Point }[]
@@ -140,6 +141,8 @@ interface Surroundings {
 export class Board {
   readonly sharer: string
   people = $state.raw<Member[]>([])
+  /** Whether the shared picture has the pointer of the sharer on it already. */
+  hasPointer = false
   allowed = $state.raw<Allowed>({ cursors: true, drawing: true, keeps_lines: false })
   /** The oldest one first. */
   lines: Line[] = []
@@ -234,6 +237,7 @@ export class Board {
 
   #replace(all: Change & { change: 'all' }, now: number) {
     this.people = all.people
+    this.hasPointer = all.has_pointer
     if (this.#isLatest(all)) this.allowed = pick(all.allowed)
     this.cursors = new Map()
     this.#sentAt = null

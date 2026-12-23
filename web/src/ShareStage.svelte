@@ -4,8 +4,8 @@
   import SharePicture from './SharePicture.svelte'
 
   /**
-   * The shares of everyone who the user is connected to, and their own (CUR-9). One is large and
-   * the others are small (SHR-2).
+   * The shares of everyone who the user is connected to, and their own (CUR-9). On desktop, they
+   * see that on the real screen instead (CUR-8). One is large and the others are small (SHR-2).
    */
 
   const { marks, voice } = live
@@ -18,9 +18,9 @@
   }
 
   let own = $derived.by((): Share[] => {
-    const { share } = voice
-    if (!share) return []
-    return [{ username: live.username, isOwn: true, stream: new MediaStream([share]) }]
+    const { share, hasPreview } = voice
+    if (!share || !hasPreview) return []
+    return [{ username: live.username, isOwn: true, stream: new MediaStream([share.track]) }]
   })
   let sharers = $derived([
     ...own,

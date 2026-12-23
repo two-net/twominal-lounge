@@ -1,11 +1,8 @@
 //! What macOS tells about keys. The user has to allow this under Input Monitoring.
 
-use objc2::rc::Retained;
-use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2_core_graphics::{
     CGEventSource, CGEventSourceStateID, CGPreflightListenEventAccess, CGRequestListenEventAccess,
 };
-use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
 use tao::keyboard::KeyCode;
 
 /// The number of a key, which goes by its position.
@@ -39,21 +36,4 @@ pub fn is_allowed() -> bool {
 /// Asks the user, but only the first time. After that, they have to go to the settings.
 pub fn ask() -> bool {
     CGRequestListenEventAccess()
-}
-
-/// Keeps macOS from slowing down this app behind others, for as long as this is around.
-pub struct Awake(Retained<ProtocolObject<dyn NSObjectProtocol>>);
-
-pub fn stay_awake() -> Awake {
-    let options = NSActivityOptions::UserInitiatedAllowingIdleSystemSleep
-        | NSActivityOptions::LatencyCritical;
-    let reason = NSString::from_str("Push to talk works while another app is in front");
-    Awake(NSProcessInfo::processInfo().beginActivityWithOptions_reason(options, &reason))
-}
-
-impl Drop for Awake {
-    fn drop(&mut self) {
-        // SAFETY: This is what the activity began with, and it only ends once.
-        unsafe { NSProcessInfo::processInfo().endActivity(&self.0) };
-    }
 }

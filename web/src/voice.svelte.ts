@@ -1,7 +1,9 @@
 import { SvelteMap } from 'svelte/reactivity'
 import { devices, type Opened } from './devices.svelte'
 import { meetingRoom, type Tile } from './map'
+import type { ShareOverlay } from './overlay.svelte'
 import { explainShare } from './permissions'
+import { chooseScreen, type Screen } from './screen'
 import { MicrophoneLevel, Speaking, VoiceLevel } from './speaking'
 
 /** What the service says about voice. See `src/live.rs`. */
@@ -49,6 +51,8 @@ interface Surroundings {
   setCamera: (isOn: boolean) => void
   /** Tells the service whether the user shares something. */
   setShare: (isOn: boolean) => void
+  /** Shows the marks on the real screen, if this app can do that (CUR-8). */
+  overlay: ShareOverlay
   /** Tells the service whose share the user sees large, because only that one comes sharp. */
   enlarge: (username: string) => void
   /** The name of the user. */
@@ -133,7 +137,7 @@ export class Voice {
   /** The video in each slot. */
   pictures = $state.raw<MediaStream[]>([])
   /** What the user shares now (SHR-1). Nothing is shared on arrival. */
-  share = $state.raw<MediaStreamTrack>()
+  share = $state.raw<Screen>()
   /** Whether the browser is asking the user what to share. */
   isAskingForShare = $state(false)
   /** What the user should know about sharing. */
@@ -152,8 +156,8 @@ export class Voice {
   /** The sharp one and the small one. */
   #shareSenders: RTCRtpSender[] = []
   /**
-   * The same as {@link share}, for the small one. If both had the same track, Chrome would need up
-   * to a second longer to show a share large in which nothing moves.
+   * The same picture as in {@link share}, for the small one. If both had the same track, Chrome
+   * would need up to a second longer to show a share large in which nothing moves.
    */
   #smallShare: MediaStreamTrack | undefined
   /** Changes when the user is not wanted to share any more, whatever they answer. */
@@ -227,7 +231,7 @@ export class Voice {
     this.#replaceLarge()
   }
 
-  /** Everyone whose share is on the screen. The user sees their own too (CUR-9). */
+  /** Everyone whose share the user is on, and the user themselves if they share something. */
   get sharers(): string[] {
     const others = this.connections.filter((other) => other.has_share)
     const own = this.share ? [this.#surroundings.username()] : []
@@ -235,12 +239,22 @@ export class Voice {
   }
 
   /**
+   * Whether the user sees their own share in the app (CUR-9). They do not if the marks are on the
+   * real screen.
+   */
+  get hasPreview(): boolean {
+    return !!this.share && !this.#surroundings.overlay.isOpen
+  }
+
+  /**
    * Shows another share large if the last one is over. Whoever begins to share later does not
    * take the place of what the user looks at.
    */
   #replaceLarge() {
-    const { sharers, largeShare } = this
-    if (!largeShare || !sharers.includes(largeShare)) this.enlarge(sharers[0])
+    const { hasPreview, largeShare } = this
+    const username = this.#surroundings.username()
+    const visible = this.sharers.filter((sharer) => hasPreview || sharer !== username)
+    if (!largeShare || !visible.includes(largeShare)) this.enlarge(visible[0])
   }
 
   /** Shows the share of someone large, and the last one as a thumbnail. */
@@ -394,39 +408,41 @@ export class Voice {
     this.shareNotice = ''
     this.isAskingForShare = true
     const request = ++this.#shareRequest
-    let track: MediaStreamTrack | undefined
+    let screen: Screen | undefined
     let notice = ''
     try {
-      const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: SHARE_WISHES,
-        audio: false,
-      })
-      track = stream.getVideoTracks()[0]
+      screen = await chooseScreen(SHARE_WISHES)
     } catch (error) {
       notice = explainShare(error as DOMException)
     }
     // The visit has ended before the user has answered.
-    if (request !== this.#shareRequest) return track?.stop()
+    if (request !== this.#shareRequest) return screen?.stop()
+    // First, so that it does not miss any marks. If it cannot open, there is a preview.
+    if (screen) await this.#surroundings.overlay.open(screen.name)
+    if (request !== this.#shareRequest) return screen?.stop()
     this.isAskingForShare = false
     this.shareNotice = notice
-    if (!track) return
+    if (!screen) return
+    const { track } = screen
+    if (track.readyState === 'ended') return this.stopShare()
     // Without this, browsers would blur the text to keep up with what moves (SHR-5).
     track.contentHint = 'text'
     // Browsers have a button of their own that ends it, and windows can be closed.
     track.addEventListener('ended', () => {
-      if (track === this.share) this.stopShare()
+      if (screen === this.share) this.stopShare()
     })
-    this.share = track
+    this.share = screen
     this.#smallShare = track.clone()
     this.#sendShare()
     this.#surroundings.setShare(true)
     // This is where they see what others point at, and where they can draw (CUR-4, CUR-9).
-    this.enlarge(this.#surroundings.username())
+    if (this.hasPreview) this.enlarge(this.#surroundings.username())
   }
 
   stopShare() {
     this.#shareRequest++
     this.isAskingForShare = false
+    this.#surroundings.overlay.close()
     if (!this.share) return
     this.share.stop()
     this.#smallShare?.stop()
@@ -442,7 +458,7 @@ export class Voice {
       keepSharp(sharp)
       keepSharp(small)
     }
-    this.#send(sharp, this.share ?? null)
+    this.#send(sharp, this.share?.track ?? null)
     this.#send(small, this.#smallShare ?? null)
   }
 

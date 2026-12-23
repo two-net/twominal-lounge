@@ -6,8 +6,9 @@ use std::path::Path;
 use std::process::Command;
 
 /// Everything the web app is built from.
-const SOURCES: [&str; 6] = [
+const SOURCES: [&str; 7] = [
     "index.html",
+    "overlay.html",
     "package.json",
     "pnpm-lock.yaml",
     "src",

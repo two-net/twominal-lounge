@@ -100,6 +100,10 @@ enum AppMessage {
     /// The user has begun to share a screen or a window, or has stopped (SHR-1).
     Share {
         is_on: bool,
+        /// Whether the shared picture has the pointer of the user on it already. The desktop app
+        /// says so, because its cursor would only be a second one there.
+        #[serde(default)]
+        has_pointer: bool,
     },
     /// The user sees this share large from now on (SHR-2).
     Enlarge {
@@ -469,7 +473,9 @@ async fn run(
                             visit.open_voice(offer, voice.clone(), now);
                         }
                         Some(AppMessage::Camera { is_on }) => visit.set_camera(is_on, now),
-                        Some(AppMessage::Share { is_on }) => visit.set_share(is_on, now),
+                        Some(AppMessage::Share { is_on, has_pointer }) => {
+                            visit.set_share(is_on, has_pointer, now);
+                        }
                         Some(AppMessage::Enlarge { username }) => visit.enlarge(&username),
                         Some(AppMessage::Mark { sharer, action }) => {
                             visit.mark(&sharer, action, now);

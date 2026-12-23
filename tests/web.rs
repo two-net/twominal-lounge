@@ -31,25 +31,34 @@ fn header<'a>(response: &'a Response, name: &str) -> &'a str {
 async fn the_address_opens_the_web_app() {
     let service = Service::start("web_app", CONFIG).await;
 
-    let page = service.get("/").await;
-    assert_eq!(page.status(), StatusCode::OK);
-    assert_eq!(header(&page, "content-type"), "text/html");
-    // Or a reload could bring back an old version.
-    assert_eq!(header(&page, "cache-control"), "no-cache");
-    let page = page.text().await.unwrap();
-    assert!(page.contains("<title>Twominal Lounge</title>"), "{page}");
-
-    for (before, content_type) in [
-        ("src=\"/assets/", "text/javascript"),
-        ("href=\"/assets/", "text/css"),
+    // The second one is for the desktop app.
+    for (path, title) in [
+        ("/", "<title>Twominal Lounge</title>"),
+        (
+            "/overlay.html",
+            "<title>Twominal Lounge – cursors and lines</title>",
+        ),
     ] {
-        let (_, rest) = page.split_once(before).expect(before);
-        let (name, _) = rest.split_once('"').unwrap();
-        let file = service.get(&format!("/assets/{name}")).await;
-        assert_eq!(file.status(), StatusCode::OK, "{name}");
-        assert_eq!(header(&file, "content-type"), content_type);
-        assert!(header(&file, "cache-control").contains("immutable"));
-        assert!(!file.text().await.unwrap().is_empty());
+        let page = service.get(path).await;
+        assert_eq!(page.status(), StatusCode::OK);
+        assert_eq!(header(&page, "content-type"), "text/html");
+        // Or a reload could bring back an old version.
+        assert_eq!(header(&page, "cache-control"), "no-cache");
+        let page = page.text().await.unwrap();
+        assert!(page.contains(title), "{page}");
+
+        for (before, content_type) in [
+            ("src=\"/assets/", "text/javascript"),
+            ("rel=\"stylesheet\" crossorigin href=\"/assets/", "text/css"),
+        ] {
+            let (_, rest) = page.split_once(before).expect(before);
+            let (name, _) = rest.split_once('"').unwrap();
+            let file = service.get(&format!("/assets/{name}")).await;
+            assert_eq!(file.status(), StatusCode::OK, "{name}");
+            assert_eq!(header(&file, "content-type"), content_type);
+            assert!(header(&file, "cache-control").contains("immutable"));
+            assert!(!file.text().await.unwrap().is_empty());
+        }
     }
 }
 

@@ -4,7 +4,8 @@ import type { Appearance } from './appearance'
 import { Chat, type Deletion, type Delivery } from './chat.svelte'
 import type { Emote } from './emotes'
 import { areaName, doorwayAt, meetingRoom } from './map'
-import { Marks, type Marked } from './marks.svelte'
+import { Marks, type Action, type Marked } from './marks.svelte'
+import { ShareOverlay } from './overlay.svelte'
 import type { PersonStatus } from './status'
 import { recall, remember } from './storage'
 import { Voice, type Connection, type PushToTalk, type VoiceSettings } from './voice.svelte'
@@ -119,14 +120,22 @@ class Live {
   walker: Me | undefined
   /** Where everyone else is, by username. */
   others = new Map<string, Other>()
+  /** The marks on the real screen while the user shares it, only on desktop. */
+  overlay = new ShareOverlay({
+    send: (action) => this.#mark(this.username, action),
+    username: () => this.username,
+    fadeSeconds: () => this.#fadeSeconds,
+  })
   /** The voices, videos and shares of those who are near, and what this user sends to them. */
   voice = new Voice({
     offer: (offer) => this.#send({ type: 'open_voice', offer }),
     setCamera: (isOn) => this.#send({ type: 'camera', is_on: isOn }),
     setShare: (isOn) => {
-      this.#send({ type: 'share', is_on: isOn })
+      // The pointer is part of every picture. In the app, the user points at the preview.
+      this.#send({ type: 'share', is_on: isOn, has_pointer: this.overlay.isOpen })
       this.#keepMarks()
     },
+    overlay: this.overlay,
     enlarge: (username) => this.#send({ type: 'enlarge', username }),
     username: () => this.username,
     me: () => this.walker,
@@ -134,9 +143,9 @@ class Live {
   })
   /** Where people point on shares, and what they draw there. */
   marks = new Marks({
-    send: (sharer, action) => this.#send({ type: 'mark', sharer, ...action }),
+    send: (sharer, action) => this.#mark(sharer, action),
     username: () => this.username,
-    fadeSeconds: () => this.settings?.share.fade_seconds ?? 0,
+    fadeSeconds: () => this.#fadeSeconds,
   })
   /** What people write to each other. */
   chat = new Chat({
@@ -281,6 +290,7 @@ class Live {
         break
       case 'marks':
         this.marks.receive(message)
+        if (message.sharer === this.username) this.overlay.receive(message)
         break
       case 'message':
         this.chat.receive(message)
@@ -342,6 +352,15 @@ class Live {
   /** Everything on a share is gone as soon as it ends, or the user does not see it any more. */
   #keepMarks() {
     this.marks.keepOnly(this.voice.sharers)
+  }
+
+  /** How long a finished line stays on a share. */
+  get #fadeSeconds(): number {
+    return this.settings?.share.fade_seconds ?? 0
+  }
+
+  #mark(sharer: string, action: Action) {
+    this.#send({ type: 'mark', sharer, ...action })
   }
 
   #canEnter(room: string): boolean {

@@ -21,6 +21,7 @@ use tao::keyboard::KeyCode;
 use tauri::State;
 use tauri::ipc::Channel;
 
+use crate::awake::stay_awake;
 use system::Key;
 
 /// How often to look. Nobody notices that the microphone opens this much later.
@@ -81,7 +82,7 @@ pub fn watch_key(watcher: State<Watcher>, codes: Vec<String>, on_change: Channel
 }
 
 fn watch(keys: &[Key], stopped: &Receiver<()>, on_change: &Channel<bool>) {
-    let _awake = system::stay_awake();
+    let _awake = stay_awake("Push to talk works while another app is in front");
     let mut hold = Hold::new();
     while stopped.recv_timeout(LOOK_INTERVAL) == Err(RecvTimeoutError::Timeout) {
         let is_down = keys.iter().all(Key::is_down);

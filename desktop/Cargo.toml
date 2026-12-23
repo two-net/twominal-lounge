@@ -20,30 +20,93 @@ notify-rust = "4.19"
 serde = { version = "1", features = ["derive"] }
 # Only for its table of keys. Tauri uses it already.
 tao = { version = "0.38", default-features = false, features = ["rwh_06", "serde"] }
-tauri = { version = "2", features = [] }
+# A window can only be transparent on macOS with this feature.
+tauri = { version = "2", features = ["macos-private-api"] }
 # Only for its function that opens a link
 tauri-plugin-opener = "2"
 
 # Tauri uses all of these already.
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
 objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "bitflags",
+    "NSColor",
+    "NSEvent",
+    "NSGraphics",
+    "NSPanel",
+    "NSResponder",
+    "NSView",
+    "NSWindow",
+    "objc2-core-foundation",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFArray",
+    "CFCGTypes",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "std",
+    "bitflags",
+    "CGColorSpace",
+    "CGDirectDisplay",
+    "CGDisplayStream",
     "CGEvent",
     "CGEventSource",
     "CGEventTypes",
+    "CGGeometry",
     "CGRemoteOperation",
+    "CGWindow",
+] }
+objc2-core-media = { version = "0.3", default-features = false, features = [
+    "std",
+    "CMSampleBuffer",
+    "CMTime",
+    "objc2-core-video",
+] }
+objc2-core-video = { version = "0.3", default-features = false, features = [
+    "std",
+    "bitflags",
+    "CVBase",
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVPixelBuffer",
+    "CVReturn",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",
     "bitflags",
+    "NSArray",
+    "NSDictionary",
+    "NSError",
     "NSObject",
     "NSProcessInfo",
     "NSString",
+    "NSValue",
+] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "dispatch2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-core-media",
+    "SCContentSharingPicker",
+    "SCShareableContent",
+    "SCStream",
 ] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }

@@ -3,12 +3,18 @@
 
   /**
    * Reminds the user that others see their screen, for as long as they do (SHR-4). Here they also
-   * decide what others can do on it (CUR-5, CUR-7).
+   * decide what others can do on it (CUR-5, CUR-7). On desktop, they can draw on the real screen
+   * (CUR-4).
    */
 
-  const { marks, voice } = live
+  const { marks, overlay, voice } = live
 
   let board = $derived(voice.share && marks.on(live.username))
+
+  function allowDrawing(drawing: boolean) {
+    board?.allow({ drawing })
+    if (!drawing) overlay.setDrawing(false)
+  }
 
   /** Not every browser tells what the user has chosen. */
   const names: Record<string, string> = {
@@ -17,7 +23,7 @@
     browser: 'a browser tab',
   }
 
-  let what = $derived(names[voice.share?.getSettings().displaySurface ?? ''] ?? 'a screen or window')
+  let what = $derived(names[voice.share?.surface ?? ''] ?? 'a screen or window')
 </script>
 
 <div class={{ notice: voice.share }}>
@@ -37,7 +43,7 @@
       <label>
         <input
           type="checkbox"
-          bind:checked={() => board.allowed.drawing, (drawing) => board.allow({ drawing })}
+          bind:checked={() => board.allowed.drawing, allowDrawing}
         />
         Drawing
       </label>
@@ -50,6 +56,16 @@
         />
         Keep lines
       </label>
+      {#if overlay.isOpen}
+        <button
+          disabled={!board.allowed.drawing}
+          onclick={() => overlay.setDrawing(!overlay.isDrawing)}
+        >
+          {overlay.isDrawing ? 'Stop drawing' : 'Draw on your screen'}
+        </button>
+        <!-- Without the overlay, this is below the preview. -->
+        <button onclick={() => board.erase()}>Erase my lines</button>
+      {/if}
       <button onclick={() => board.clear()}>Clear all lines</button>
     {/if}
     <button onclick={() => voice.stopShare()}>Stop sharing</button>

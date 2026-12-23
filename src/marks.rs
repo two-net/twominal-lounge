@@ -95,6 +95,9 @@ pub enum Change {
     /// service has not heard of yet.
     All {
         people: Vec<Member>,
+        /// Whether the shared picture has the pointer of the sharer on it already. Then only their
+        /// name goes with it, and not a second cursor (CUR-1).
+        has_pointer: bool,
         /// As in [`Change::Allowed`].
         request: u64,
         allowed: Allowed,
@@ -185,6 +188,8 @@ pub struct Guest<'a> {
 pub struct Board {
     /// How long a finished line stays.
     fade: Duration,
+    /// Whether the shared picture has the pointer of the sharer on it already.
+    has_pointer: bool,
     allowed: Allowed,
     /// The number of the latest [`Action::Allow`].
     request: u64,
@@ -228,9 +233,10 @@ impl Line {
 
 impl Board {
     /// There have to be as many colors as people who can be on the share.
-    pub fn new(colors: usize, fade: Duration) -> Self {
+    pub fn new(colors: usize, fade: Duration, has_pointer: bool) -> Self {
         Self {
             fade,
+            has_pointer,
             allowed: Allowed {
                 cursors: true,
                 drawing: true,
@@ -323,6 +329,7 @@ impl Board {
         });
         let all = Change::All {
             people: self.members(user_id),
+            has_pointer: self.has_pointer,
             request: self.request,
             allowed: self.allowed,
             cursors: cursors.collect(),
@@ -637,7 +644,7 @@ mod tests {
 
     /// The share of the first one, with everyone else on it.
     fn board(user_ids: &[u64], now: Instant) -> Board {
-        let mut board = Board::new(5, FADE);
+        let mut board = Board::new(5, FADE, false);
         board.set_people(&guests(user_ids), now);
         board
     }
@@ -730,7 +737,7 @@ mod tests {
     #[test]
     fn nobody_has_the_color_of_someone_else() {
         let now = Instant::now();
-        let mut board = Board::new(3, FADE);
+        let mut board = Board::new(3, FADE, false);
         let everything = |people: &[(&str, usize)]| {
             let member = |&(name, color): &(&str, usize)| Member {
                 username: name.to_owned(),
@@ -742,6 +749,7 @@ mod tests {
         assert_eq!(who, [1, 2]);
         let all = Change::All {
             people: everything(&[("one", 0), ("two", 1)]),
+            has_pointer: false,
             request: 0,
             allowed: EVERYTHING,
             cursors: vec![],
@@ -819,6 +827,7 @@ mod tests {
                 { "username": "two", "color": 1 },
                 { "username": "three", "color": 2 },
             ],
+            "has_pointer": false,
             "request": 0,
             "allowed": { "cursors": true, "drawing": true, "keeps_lines": false },
             "cursors": [{ "username": "one", "at": [3, 7] }, { "username": "two", "at": [2, 7] }],
@@ -844,6 +853,24 @@ mod tests {
             (&json["lines"], &json["last_line"]),
             (&json!([]), &json!(7))
         );
+    }
+
+    #[test]
+    fn everyone_learns_that_the_picture_has_the_pointer_of_the_sharer() {
+        let now = Instant::now();
+        for has_pointer in [false, true] {
+            let mut board = Board::new(5, FADE, has_pointer);
+            let mut news = board.set_people(&guests(&[1, 2]), now);
+            news.extend(board.set_people(&guests(&[1, 2, 3]), now));
+            // Lines that are kept come with everything else.
+            news.extend(board.act(SHARER, allow(KEEPING), now));
+            let all = news.iter().filter_map(|(id, change)| match **change {
+                Change::All { has_pointer, .. } => Some((*id, has_pointer)),
+                _ => None,
+            });
+            let expected = [1, 2, 3, 1, 2, 3].map(|id| (id, has_pointer));
+            assert_eq!(all.collect::<Vec<_>>(), expected);
+        }
     }
 
     #[test]
@@ -1042,7 +1069,7 @@ mod tests {
         // Only one of them knows about it, because the other one was here before.
         for (blocker, blocked) in [(2, 3), (3, 2)] {
             let blocks = HashSet::from([blocked]);
-            let mut board = Board::new(5, FADE);
+            let mut board = Board::new(5, FADE, false);
             let mut everyone = guests(&[1, 2, 3]);
             let guest = everyone.iter_mut().find(|guest| guest.user_id == blocker);
             guest.unwrap().blocks = &blocks;

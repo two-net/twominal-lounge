@@ -64,10 +64,3 @@ pub fn is_allowed() -> bool {
 pub fn ask() -> bool {
     true
 }
-
-/// Windows does not slow down this app behind others, so there is nothing to do.
-pub struct Awake;
-
-pub fn stay_awake() -> Awake {
-    Awake
-}

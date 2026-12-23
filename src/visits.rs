@@ -754,8 +754,9 @@ impl Visit<'_> {
     }
 
     /// Notes whether the user shares a screen or a window, and tells those they are connected
-    /// to. Beginning too many times at once is ignored.
-    pub fn set_share(&self, is_on: bool, now: Instant) {
+    /// to. The picture can have their pointer on it already, see [`marks::Change::All`]. Beginning
+    /// too many times at once is ignored.
+    pub fn set_share(&self, is_on: bool, has_pointer: bool, now: Instant) {
         let mut current = self.visits.current.lock().unwrap();
         let people = &mut current.people;
         let Some(place) = self.place(people) else {
@@ -772,7 +773,7 @@ impl Visit<'_> {
         }
         // Every share begins without any marks, and takes them with it when it ends (CUR-11).
         let colors = self.visits.slots() + 1;
-        place.share = is_on.then(|| Board::new(colors, self.visits.fade));
+        place.share = is_on.then(|| Board::new(colors, self.visits.fade, has_pointer));
         let partners = place.slots.voices().to_vec();
         tell_partners(people, &partners);
         update_board(people, self.user_id, now);
@@ -2212,7 +2213,7 @@ mod tests {
         changes.mark_unchanged();
 
         let now = Instant::now();
-        first.set_share(true, now);
+        first.set_share(true, false, now);
         assert_eq!(everyone.map(sharers), [vec![], vec!["one"], vec![]]);
         assert_eq!(everyone.map(cameras), [[""; 0]; 3]);
         // Nobody else hears about it in any way.
@@ -2225,7 +2226,7 @@ mod tests {
         visits.set_do_not_disturb(1, false);
         first.set_away(true);
         assert_eq!(sharers(&second), ["one"]);
-        first.set_share(false, now);
+        first.set_share(false, false, now);
         assert_eq!(sharers(&second), [""; 0]);
     }
 
@@ -2234,12 +2235,12 @@ mod tests {
         let visits = visits();
         let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
         let now = Instant::now();
-        first.set_share(true, now);
+        first.set_share(true, false, now);
         assert_eq!(sharers(&second), ["one"]);
         let _other_device = enter(&visits, 1, "one");
         assert_eq!(sharers(&second), [""; 0]);
         // The first device has nothing to say any more.
-        first.set_share(true, now);
+        first.set_share(true, false, now);
         assert_eq!(sharers(&second), [""; 0]);
     }
 
@@ -2252,14 +2253,14 @@ mod tests {
         let now = Instant::now();
         let mut count = 0;
         for is_on in [true, false].into_iter().cycle().take(100) {
-            first.set_share(is_on, now);
+            first.set_share(is_on, false, now);
             count += usize::from(changes.has_changed().unwrap());
             changes.mark_unchanged();
         }
         // On and off, twice
         assert_eq!(count, 4);
         assert_eq!(sharers(&second), [""; 0]);
-        first.set_share(true, now + SHARE_GAP);
+        first.set_share(true, false, now + SHARE_GAP);
         assert_eq!(sharers(&second), ["one"]);
     }
 
@@ -2300,7 +2301,7 @@ mod tests {
         let now = Instant::now();
         // There is no share yet.
         second.mark("one", line(1), now);
-        first.set_share(true, now);
+        first.set_share(true, false, now);
         for marks in [&mut on_first, &mut on_second] {
             assert_eq!(marked(marks), ["one all one two"]);
         }
@@ -2319,7 +2320,7 @@ mod tests {
         assert!(news.try_recv().is_err());
 
         // Another share has marks of its own.
-        second.set_share(true, now);
+        second.set_share(true, false, now);
         first.mark("two", line(2), now);
         assert_eq!(marked(&mut on_second), ["two all two one", "two drawn"]);
         assert_eq!(marked(&mut on_first), ["two all two one"]);
@@ -2352,7 +2353,7 @@ mod tests {
 
         let everyone = [&sharer, &below, &above, &blocker];
         let mut marks = everyone.map(Visit::marks);
-        sharer.set_share(true, now);
+        sharer.set_share(true, false, now);
         for marks in &mut marks {
             assert_eq!(marked(marks).len(), 1);
         }
@@ -2369,7 +2370,7 @@ mod tests {
         let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
         let mut on_first = first.marks();
         let now = Instant::now();
-        first.set_share(true, now);
+        first.set_share(true, false, now);
         second.mark("one", line(1), now);
         assert_eq!(marked(&mut on_first), ["one all one two", "one drawn"]);
 
@@ -2415,15 +2416,15 @@ mod tests {
             assert_eq!(lines.is_empty(), cursors.is_empty());
             Some(!lines.is_empty())
         };
-        first.set_share(true, now);
+        first.set_share(true, false, now);
         second.mark("one", line(1), now);
         assert_eq!(has_marks(&first), Some(true));
 
         // Nobody can draw on it any more, and the next share is empty.
-        first.set_share(false, now);
+        first.set_share(false, false, now);
         second.mark("one", line(2), now);
         assert_eq!([&first, &second].map(has_marks), [None; 2]);
-        first.set_share(true, now);
+        first.set_share(true, false, now);
         assert_eq!([&first, &second].map(has_marks), [Some(false); 2]);
 
         // It also ends with the visit.
@@ -2437,7 +2438,7 @@ mod tests {
         let visits = visits();
         let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
         let now = Instant::now();
-        first.set_share(true, now);
+        first.set_share(true, false, now);
         let mut on_first = first.marks();
         marked(&mut on_first);
         let draw = |line: u64, is_finished: bool| {

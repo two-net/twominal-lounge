@@ -6,6 +6,10 @@ import { defineConfig } from 'vite'
 // else from a service running on this computer.
 export default defineConfig({
   plugins: [svelte()],
+  build: {
+    // The second page is only for the desktop app, see src/overlay.svelte.ts.
+    rolldownOptions: { input: ['index.html', 'overlay.html'] },
+  },
   server: {
     proxy: {
       '/live': { target: 'http://localhost:8080', ws: true },
