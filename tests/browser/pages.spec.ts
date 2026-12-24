@@ -127,6 +127,55 @@ test('the chat', async ({ enter }) => {
   await check(other.page, 'Direct chats')
 })
 
+test('blocking someone', async ({ enter }) => {
+  const other = await enter('other')
+  const user = await enter('someone')
+  const { page } = user
+  const write = async ({ page }: typeof user, text: string) => {
+    await page.getByLabel('Your message').fill(text)
+    await page.getByLabel('Your message').press('Enter')
+  }
+  await walkTo(user, other)
+  await other.page.getByRole('button', { name: /^Chat/ }).click()
+  await write(other, 'Before')
+
+  await page.getByRole('button', { name: /^People/ }).click()
+  await page.getByRole('button', { name: other.name }).first().click()
+  await page.getByRole('button', { name: `Block ${other.name}` }).click()
+  await expect(page.getByText(`You have blocked ${other.name}, who is not told.`)).toBeVisible()
+  await expect(page.getByRole('button', { name: `Unblock ${other.name}` })).toBeFocused()
+  for (const { page } of [user, other]) {
+    await expect(page.getByText('Connected to nobody', { exact: true })).toBeVisible()
+  }
+  await check(page, 'People list, with someone who is blocked')
+
+  // The one who is blocked goes on as before.
+  await write(other, 'After')
+  await expect(other.page.getByRole('log').getByText('After')).toBeVisible()
+  await other.page.getByRole('button', { name: /^Direct/ }).click()
+  await other.page.getByLabel(/^Write to someone/).fill(user.name)
+  await other.page.getByRole('button', { name: 'Open chat' }).click()
+  await write(other, 'Can you read this?')
+  await expect(other.page.getByRole('log').getByText('Can you read this?')).toBeVisible()
+  await expect(other.page.getByText(`${user.name} is in the lounge: Available.`).last()).toBeVisible()
+
+  await page.getByRole('button', { name: `Message ${other.name}` }).click()
+  await page.getByLabel('Your message').fill('Hello')
+  await expect(page.getByRole('button', { name: 'Send' })).toBeDisabled()
+  await expect(page.getByText('There are no messages yet.')).toBeVisible()
+  await check(page, 'Direct chat with someone who is blocked')
+  await page.getByRole('button', { name: 'Lounge', exact: true }).click()
+  await expect(page.getByText('There are no messages yet.')).toBeVisible()
+
+  await page.getByRole('button', { name: 'Settings' }).click()
+  await check(page, 'Settings, with someone who is blocked')
+  await page.getByRole('button', { name: `Unblock ${other.name}` }).click()
+  await expect(page.getByText('You have not blocked anyone.')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('log').getByText('After')).toBeVisible()
+  await expect(page.getByText(`Connected to ${other.name}`, { exact: true })).toBeVisible()
+})
+
 test('the dialogs', async ({ enter }) => {
   const { page } = await enter('someone')
   await page.getByRole('button', { name: 'Settings' }).click()

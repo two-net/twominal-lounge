@@ -19,3 +19,8 @@ snapshot_name = "0002_snapshot.toml"
 id = 7772971160612821987
 name = "0003_message_read_at.sql"
 snapshot_name = "0003_snapshot.toml"
+
+[[migrations]]
+id = 3114174899689124899
+name = "0004_message_withheld.sql"
+snapshot_name = "0004_snapshot.toml"

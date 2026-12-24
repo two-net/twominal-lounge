@@ -1,6 +1,6 @@
 //! Accounts, and the devices that are signed in to them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt::{self, Display};
 use std::net::IpAddr;
@@ -176,6 +176,8 @@ pub enum Refusal {
     UnknownUsername,
     /// They cannot write to themselves.
     OwnUsername,
+    /// Only ever for the one who has blocked the other. Nothing tells the other one (MOD-1).
+    Blocked,
     NobodyNearby,
     NotInLounge,
     /// Not their fault. The reason is only for the log.
@@ -218,7 +220,9 @@ impl Display for Refusal {
             Self::UnknownMessage => "This is not a message of yours, or it is gone already.",
             Self::UnknownUsername => "Nobody has this username.",
             Self::OwnUsername => "This is your own username. Choose someone else.",
-            Self::NobodyNearby => "Nobody is near you now, so nobody would get this.",
+            Self::Blocked => "You have blocked this person. Unblock them to write to them.",
+            // Someone can be near all the same, so this must not say anything else.
+            Self::NobodyNearby => "You are connected to nobody now, so nobody would get this.",
             Self::NotInLounge => "You are not in the lounge.",
             Self::Database(_) => "The lounge has a problem. Try again later.",
         })
@@ -655,17 +659,52 @@ impl Accounts {
         Ok(id)
     }
 
-    /// Those who a user has blocked, and those who have blocked them. Both are the same to
-    /// everything that keeps the two apart (MOD-1).
-    pub async fn blocks(&self, user_id: u64) -> toasty::Result<HashSet<u64>> {
+    /// Those who a user has blocked, by user ID, with their names. It does not have those who have
+    /// blocked the user, so whatever keeps two people apart has to look at both of them (MOD-1).
+    pub async fn blocks(&self, user_id: u64) -> toasty::Result<HashMap<u64, String>> {
+        let blocks = Block::filter(Block::fields().blocker_id().eq(user_id))
+            .include(Block::fields().blocked())
+            .exec(&mut self.db.clone())
+            .await?;
+        let blocked = blocks.into_iter().map(|block| {
+            let username = block.blocked.get().username.clone();
+            (block.blocked_id, username)
+        });
+        Ok(blocked.collect())
+    }
+
+    /// Blocks someone for the user of a device, or undoes that. Returns the IDs of both, with
+    /// the user first.
+    pub async fn set_block(
+        &self,
+        token: &Token,
+        username: &str,
+        is_blocked: bool,
+    ) -> Result<(u64, u64), Refusal> {
+        let Some(user) = self.resume(token).await? else {
+            return Err(Refusal::SignedOut);
+        };
+        let other = self.find_other(&user, username).await?;
+
         let mut db = self.db.clone();
-        let blocks = Block::filter(Block::fields().blocker_id().eq(user_id));
-        let blocks = blocks.exec(&mut db).await?;
-        let blocked_by = Block::filter(Block::fields().blocked_id().eq(user_id));
-        let blocked_by = blocked_by.exec(&mut db).await?;
-        let blocks = blocks.into_iter().map(|block| block.blocked_id);
-        let blocked_by = blocked_by.into_iter().map(|block| block.blocker_id);
-        Ok(blocks.chain(blocked_by).collect())
+        let mut transaction = db.transaction().await?;
+        lock_both(&mut transaction, user.id, other.id).await?;
+        let was_blocked = has_blocked(&mut transaction, user.id, other.id).await?;
+        if is_blocked && !was_blocked {
+            toasty::create!(Block {
+                blocker_id: user.id,
+                blocked_id: other.id,
+            })
+            .exec(&mut transaction)
+            .await?;
+        } else if !is_blocked && was_blocked {
+            Block::filter_by_blocker_id_and_blocked_id(user.id, other.id)
+                .delete()
+                .exec(&mut transaction)
+                .await?;
+        }
+        transaction.commit().await?;
+        Ok((user.id, other.id))
     }
 
     /// Tells whose device this is, if it is still signed in, and notes that it
@@ -726,6 +765,16 @@ impl Accounts {
             .first()
             .exec(&mut self.db.clone())
             .await
+    }
+
+    /// Finds someone who a user wants to write to or block, which cannot be the user.
+    pub async fn find_other(&self, user: &User, username: &str) -> Result<User, Refusal> {
+        let other = self.find(username).await?;
+        let other = other.ok_or(Refusal::UnknownUsername)?;
+        match other.id == user.id {
+            true => Err(Refusal::OwnUsername),
+            false => Ok(other),
+        }
     }
 
     /// What to store instead of a password or a recovery code (SEC-4).
@@ -795,6 +844,36 @@ pub async fn lock(transaction: &mut Transaction<'_>, user_id: u64) -> toasty::Re
         .await?;
     // A query of its own, because it has to start after the wait for the lock.
     User::filter_by_id(user_id).first().exec(transaction).await
+}
+
+/// Keeps others from changing the accounts of a user and someone else until the transaction ends.
+/// Both can have been deleted in the meantime.
+pub async fn lock_both(
+    transaction: &mut Transaction<'_>,
+    user_id: u64,
+    other_id: u64,
+) -> Result<(), Refusal> {
+    // Always in the same order, or two people who do something to each other could wait for each
+    // other forever.
+    for id in [user_id.min(other_id), user_id.max(other_id)] {
+        if lock(transaction, id).await?.is_none() {
+            return Err(match id == user_id {
+                true => Refusal::SignedOut,
+                false => Refusal::UnknownUsername,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Whether a user has blocked someone else. Lock both before this, so that it stays that way.
+pub async fn has_blocked(
+    transaction: &mut Transaction<'_>,
+    user_id: u64,
+    other_id: u64,
+) -> toasty::Result<bool> {
+    let block = Block::filter_by_blocker_id_and_blocked_id(user_id, other_id);
+    Ok(block.first().exec(transaction).await?.is_some())
 }
 
 async fn add_sign_in(

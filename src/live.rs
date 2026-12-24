@@ -5,7 +5,6 @@
 //! The messages are JSON. The web app has the same types in
 //! `web/src/live.svelte.ts`, so change both together.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +16,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::SinkExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{self, UnboundedSender};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{RwLock, broadcast, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, sleep_until, timeout};
 
 use crate::accounts::{Accounts, Choice, Refusal, Token, TokenHash};
@@ -134,6 +133,13 @@ pub struct Switch {
     is_on: bool,
 }
 
+/// What an app asks for to block someone, or to undo that.
+#[derive(Deserialize)]
+pub struct BlockChoice {
+    username: String,
+    is_blocked: bool,
+}
+
 /// What an app asks for to change the theme.
 #[derive(Deserialize)]
 pub struct ThemeChoice {
@@ -176,6 +182,9 @@ enum ServiceMessage<'a> {
         /// All pets that the user has ever had out, with their names. These are as they were when
         /// the device connected too.
         pets: &'a [NamedPet],
+        /// Everyone who the user has blocked, also those who are not here. These are as they were
+        /// when the device connected too. Nobody else is told (MOD-1).
+        blocked: Vec<&'a str>,
         /// Everyone in the lounge, with the user of this device.
         people: Vec<Person>,
         /// The meeting rooms that are locked. All others are open.
@@ -303,6 +312,10 @@ struct CombatSettings {
 pub struct Live {
     accounts: Arc<Accounts>,
     visits: Arc<Visits>,
+    /// Held while a block is saved and then applied to the visit of the user, and shared by those
+    /// who enter with what the database has. Otherwise, someone who does both at once could enter
+    /// without the block.
+    blocking: Arc<RwLock<()>>,
     settings: AppSettings,
     /// How long someone does nothing until they are away.
     away_after: Duration,
@@ -337,6 +350,7 @@ impl Live {
         Self {
             accounts,
             visits: Arc::new(visits),
+            blocking: Arc::default(),
             settings,
             away_after: Duration::from_secs(60 * u64::from(config.presence.away_minutes)),
         }
@@ -393,6 +407,31 @@ pub async fn set_do_not_disturb(
             live.visits.set_do_not_disturb(user_id, is_on);
             StatusCode::NO_CONTENT.into_response()
         }
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// Blocks someone, or undoes that, which ends or allows all contact between the two at once. The
+/// other one is not told (MOD-1).
+pub async fn set_block(
+    State(live): State<Live>,
+    headers: HeaderMap,
+    Json(BlockChoice {
+        username,
+        is_blocked,
+    }): Json<BlockChoice>,
+) -> Response {
+    let Some(token) = sign_in::token(&headers) else {
+        return Refusal::SignedOut.into_response();
+    };
+    // On its own, so that it does not end halfway if the app hangs up.
+    let change = tokio::spawn(async move {
+        let _guard = live.blocking.write().await;
+        let ids = live.accounts.set_block(&token, &username, is_blocked).await;
+        ids.map(|(user_id, other_id)| live.visits.set_block(user_id, other_id, is_blocked))
+    });
+    match change.await.expect("changing a block does not fail") {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(refusal) => refusal.into_response(),
     }
 }
@@ -506,15 +545,11 @@ pub async fn connect(
         Ok(appearance) => appearance,
         Err(error) => return Refusal::from(error).into_response(),
     };
-    let blocks = match live.accounts.blocks(user.id).await {
-        Ok(blocks) => blocks,
-        Err(error) => return Refusal::from(error).into_response(),
-    };
     let cookie = sign_in::keep(&token);
     let connection = upgrade.on_upgrade(move |mut socket| async move {
         let _ = match appearance {
             Some((appearance, pets)) => {
-                let arrival = (user, appearance, pets, blocks);
+                let arrival = (user, appearance, pets);
                 run(socket, live, token, arrival, sign_outs).await
             }
             None => say_goodbye(&mut socket, &ServiceMessage::FirstVisit).await,
@@ -528,15 +563,27 @@ async fn run(
     mut socket: WebSocket,
     live: Live,
     token: Token,
-    (user, appearance, pets, blocks): (User, Appearance, Vec<NamedPet>, HashSet<u64>),
+    (user, appearance, pets): (User, Appearance, Vec<NamedPet>),
     mut sign_outs: broadcast::Receiver<TokenHash>,
 ) -> Result<(), axum::Error> {
     let username = user.username.clone();
     let exp = user.total_exp;
     let do_not_disturb = user.settings.0.do_not_disturb;
+    // Only now, because the app decides how long it takes to get here.
+    let guard = live.blocking.read().await;
+    let blocks = match live.accounts.blocks(user.id).await {
+        Ok(blocks) => blocks,
+        Err(error) => {
+            tracing::error!("Cannot look up blocks: {}", reason(&error));
+            // The app says that the connection is lost, and offers to try again.
+            return Ok(());
+        }
+    };
+    let blocked = blocks.keys().copied().collect();
     let visit = live
         .visits
-        .enter(user.id, username, appearance, exp, do_not_disturb, blocks);
+        .enter(user.id, username, appearance, exp, do_not_disturb, blocked);
+    drop(guard);
     let mut place_in_line = visit.place_in_line();
     let mut progress = visit.progress();
     let mut connected = visit.connected();
@@ -564,6 +611,7 @@ async fn run(
             volumes: user.settings.0.volumes(),
             progress,
             pets: &pets,
+            blocked: blocks.values().map(String::as_str).collect(),
             people,
             doors,
             dummies: live.visits.dummies(),
@@ -666,7 +714,8 @@ async fn run(
                     }
                     Ok(News::Left { username }) => ServiceMessage::Left { username },
                     Ok(News::Door(door)) => ServiceMessage::Door(door),
-                    Ok(News::Said(said)) => ServiceMessage::Message(Delivery::Lounge(said)),
+                    Ok(News::Said { author, .. }) if visit.has_blocked(author) => continue,
+                    Ok(News::Said { said, .. }) => ServiceMessage::Message(Delivery::Lounge(said)),
                     Ok(News::Deleted { id }) => ServiceMessage::Deleted { id, is_direct: false },
                     // There were too many at once, so start over.
                     Err(_) => {

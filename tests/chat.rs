@@ -227,7 +227,7 @@ async fn nearby_messages_end_with_the_connection() {
 
     let nobody = (
         StatusCode::CONFLICT,
-        "Nobody is near you now, so nobody would get this.".to_owned(),
+        "You are connected to nobody now, so nobody would get this.".to_owned(),
     );
     // Near enough, but one of them has blocked the other.
     assert_eq!(blocked.try_send(&nearby("hello")).await, nobody);

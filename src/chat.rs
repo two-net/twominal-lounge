@@ -10,6 +10,10 @@
 //!
 //! The web app has the same types in `web/src/chat.svelte.ts`, so change both together.
 //!
+//! Two people cannot write to each other if one of them has blocked the other (MOD-1). The one who
+//! is blocked is not told: what they write is stored and looks sent, but only they ever get it. All
+//! that the other one gets has to go through [`is_for`].
+//!
 //! Message text must never get into the log (REL-6).
 
 use std::sync::Arc;
@@ -25,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use toasty::Db;
 use toasty::stmt::{Expr, Value};
 
-use crate::accounts::{Accounts, Refusal, lock};
+use crate::accounts::{Accounts, Refusal, has_blocked, lock, lock_both};
 use crate::cleanup::days_before;
 use crate::config::Config;
 use crate::limit::Limit;
@@ -169,16 +173,6 @@ impl Chat {
         user.ok_or(Refusal::SignedOut)
     }
 
-    /// Finds the other person in a direct chat.
-    async fn other(&self, user: &User, username: &str) -> Result<User, Refusal> {
-        let other = self.accounts.find(username).await?;
-        let other = other.ok_or(Refusal::UnknownUsername)?;
-        match other.id == user.id {
-            true => Err(Refusal::OwnUsername),
-            false => Ok(other),
-        }
-    }
-
     async fn send(&self, user: User, Draft { to, text }: Draft) -> Result<(), Refusal> {
         let text = clean(&text).ok_or(Refusal::InvalidMessage)?;
         if !self.visits.has(user.id) {
@@ -190,8 +184,8 @@ impl Chat {
 
         match to {
             To::Lounge => {
-                let said = self.store(&user, Recipient::Lounge, text).await?;
-                self.visits.say(said);
+                let (said, _) = self.store(&user, Recipient::Lounge, text).await?;
+                self.visits.say(user.id, said);
             }
             To::Nearby => match self.visits.say_nearby(user.id, text) {
                 None => return Err(Refusal::NotInLounge),
@@ -199,50 +193,54 @@ impl Chat {
                 Some(_) => {}
             },
             To::Direct { username } => {
-                let other = self.other(&user, &username).await?;
+                let other = self.accounts.find_other(&user, &username).await?;
                 let recipient = Recipient::User { id: other.id };
-                let said = self.store(&user, recipient, text).await?;
-                self.visits.tell(other.id, user.username, said.clone());
+                let (said, is_withheld) = self.store(&user, recipient, text).await?;
+                if !is_withheld {
+                    self.visits.tell(other.id, user.username, said.clone());
+                }
                 self.visits.tell(user.id, other.username, said);
             }
         }
         Ok(())
     }
 
-    /// Stores a message. Show it to others only after that (REL-3).
+    /// Stores a message. Show it to others only after that (REL-3), and not to the recipient if it
+    /// is withheld, which this returns too.
     async fn store(
         &self,
         sender: &User,
         recipient: Recipient,
         text: String,
-    ) -> Result<Said, Refusal> {
+    ) -> Result<(Said, bool), Refusal> {
         let mut db = self.db.clone();
         let mut transaction = db.transaction().await?;
-        // Both accounts can have been deleted in the meantime. Always in the same order, or
-        // two people who write to each other could wait for each other forever.
-        let mut people = vec![sender.id];
-        people.extend(match recipient {
-            Recipient::Lounge => None,
-            Recipient::User { id } => Some(id),
-        });
-        people.sort_unstable();
-        for id in people {
-            if lock(&mut transaction, id).await?.is_none() {
-                return Err(match id == sender.id {
-                    true => Refusal::SignedOut,
-                    false => Refusal::UnknownUsername,
-                });
+        let mut is_withheld = false;
+        match recipient {
+            // The account can have been deleted in the meantime.
+            Recipient::Lounge => {
+                let sender = lock(&mut transaction, sender.id).await?;
+                sender.ok_or(Refusal::SignedOut)?;
+            }
+            Recipient::User { id } => {
+                // Nobody can block the other one until this is over.
+                lock_both(&mut transaction, sender.id, id).await?;
+                if has_blocked(&mut transaction, sender.id, id).await? {
+                    return Err(Refusal::Blocked);
+                }
+                is_withheld = has_blocked(&mut transaction, id, sender.id).await?;
             }
         }
         let message = toasty::create!(Message {
             sender_id: sender.id,
             recipient: recipient,
             text: text,
+            is_withheld: is_withheld.then_some(true),
         })
         .exec(&mut transaction)
         .await?;
         transaction.commit().await?;
-        Ok(said(message, sender.username.clone()))
+        Ok((said(message, sender.username.clone()), is_withheld))
     }
 
     /// The oldest time that a message can be from. The clean-up only runs once a day, so
@@ -253,12 +251,22 @@ impl Chat {
 
     async fn history(&self, user: User, section: Section) -> Result<History, Refusal> {
         let other = match &section.with {
-            Some(username) => Some(self.other(&user, username).await?),
+            Some(username) => Some(self.accounts.find_other(&user, username).await?),
             None => None,
         };
         let is_wanted = match &other {
-            Some(other) => is_from_to(user.id, other.id).or(is_from_to(other.id, user.id)),
-            None => Message::fields().recipient().is_lounge(),
+            Some(other) => is_from_to(user.id, other.id).or(is_for(user.id, other.id)),
+            None => {
+                let is_lounge = Message::fields().recipient().is_lounge();
+                let blocked = self.accounts.blocks(user.id).await?;
+                match blocked.is_empty() {
+                    true => is_lounge,
+                    false => {
+                        let blocked: Vec<_> = blocked.into_keys().collect();
+                        is_lounge.and(Message::fields().sender_id().in_list(blocked).not())
+                    }
+                }
+            }
         };
         let mut query = Message::filter(is_wanted)
             .filter(Message::fields().sent_at().ge(self.oldest()))
@@ -294,7 +302,8 @@ impl Chat {
              FROM messages JOIN users ON users.id = CASE messages.sender_id \
                  WHEN $1 THEN messages.recipient_id ELSE messages.sender_id END \
              WHERE messages.recipient = 'user' AND messages.sent_at >= $2 \
-                 AND (messages.sender_id = $1 OR messages.recipient_id = $1) \
+                 AND (messages.sender_id = $1 \
+                     OR messages.recipient_id = $1 AND messages.is_withheld IS NOT TRUE) \
              GROUP BY users.id ORDER BY max(messages.id) DESC",
         )
         .bind(user.id)
@@ -323,8 +332,8 @@ impl Chat {
     }
 
     async fn mark_read(&self, user: User, progress: Progress) -> Result<(), Refusal> {
-        let other = self.other(&user, &progress.username).await?;
-        Message::filter(is_from_to(other.id, user.id))
+        let other = self.accounts.find_other(&user, &progress.username).await?;
+        Message::filter(is_for(user.id, other.id))
             .filter(Message::fields().id().le(progress.up_to))
             .filter(Message::fields().read_at().is_none())
             .update()
@@ -345,14 +354,16 @@ impl Chat {
             .await?
             .ok_or(Refusal::UnknownMessage)?;
         let recipient = message.recipient.clone();
+        let is_withheld = message.is_withheld == Some(true);
         message.delete().exec(&mut db).await?;
 
         match recipient {
             Recipient::Lounge => self.visits.take_back(id),
             Recipient::User { id: other_id } => {
-                for user_id in [other_id, user.id] {
-                    self.visits.take_back_from(user_id, id);
+                if !is_withheld {
+                    self.visits.take_back_from(other_id, id);
                 }
+                self.visits.take_back_from(user.id, id);
             }
         }
         Ok(())
@@ -369,6 +380,12 @@ fn is_from_to(sender_id: u64, recipient_id: u64) -> Expr<bool> {
         .sender_id()
         .eq(sender_id)
         .and(is_recipient)
+}
+
+/// Whether a message is a direct one to a user from someone else, and the user may know about it.
+fn is_for(user_id: u64, sender_id: u64) -> Expr<bool> {
+    let is_withheld = Message::fields().is_withheld();
+    is_from_to(sender_id, user_id).and(is_withheld.is_none())
 }
 
 fn said(message: Message, username: String) -> Said {

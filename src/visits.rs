@@ -215,7 +215,12 @@ pub enum News {
     Door(Door),
     /// Someone has written to everyone. All other messages only go to those they are for, see
     /// [`Visit::messages`].
-    Said(Said),
+    Said {
+        /// The user ID of the author. Do not pass this on to an app whose user has blocked them,
+        /// see [`Visit::has_blocked`].
+        author: u64,
+        said: Said,
+    },
     /// A message to everyone is gone (CHT-6).
     Deleted {
         id: u64,
@@ -287,6 +292,7 @@ struct Arrival {
     /// As it was in the database when the user connected.
     stored_exp: u64,
     presence: Presence,
+    /// Those who the user has blocked.
     blocks: HashSet<u64>,
     /// Tells the visit about its place in line.
     place_in_line: watch::Sender<Option<usize>>,
@@ -308,7 +314,8 @@ struct Place {
     person: Person,
     fighter: Fighter,
     presence: Presence,
-    /// Those who the user has blocked, and those who have blocked them.
+    /// Those who the user has blocked. Nobody is told, so whatever keeps two people apart has to
+    /// look at both of them (MOD-1).
     blocks: HashSet<u64>,
     /// Whose voice the user hears, which are all those they are connected to.
     slots: Slots,
@@ -425,7 +432,7 @@ impl Visits {
     /// notice, and the new one takes over its place in the lounge or in line.
     ///
     /// Whoever begins a visit is not away. `stored_exp` is what the database has for them, and
-    /// that can be a bit old.
+    /// that can be a bit old. `blocks` are those who they have blocked, and has to be up to date.
     pub fn enter(
         &self,
         user_id: u64,
@@ -579,8 +586,8 @@ impl Visits {
     }
 
     /// Works out again who is connected, and tells the relay and everyone for whom that has
-    /// changed. Call this after every change to who is in the lounge, where they are, or
-    /// whether they want to be disturbed.
+    /// changed. Call this after every change to who is in the lounge, where they are, whether
+    /// they want to be disturbed, or who they have blocked.
     fn reconnect(&self, current: &mut Current) {
         let Current {
             people,
@@ -678,6 +685,37 @@ impl Visits {
         }
     }
 
+    /// Keeps two people apart from now on, because a user has blocked someone else, or undoes
+    /// that (MOD-1). It works at once, also in the middle of a conversation. If the other one has
+    /// blocked the user too, they stay apart until both have undone it.
+    pub fn set_block(&self, user_id: u64, other_id: u64, is_blocked: bool) {
+        let mut current = self.current.lock().unwrap();
+        let Current { people, line, .. } = &mut *current;
+        let blocks = if let Some(place) = people.get_mut(&user_id) {
+            &mut place.blocks
+        } else if let Some(waiting) = line.iter_mut().find(|other| other.user_id == user_id) {
+            &mut waiting.blocks
+        } else {
+            return;
+        };
+        match is_blocked {
+            true => blocks.insert(other_id),
+            false => blocks.remove(&other_id),
+        };
+        self.reconnect(&mut current);
+
+        // Both can be on the share of someone else, and stay connected to them.
+        let people = &mut current.people;
+        let Some(place) = people.get(&user_id) else {
+            return;
+        };
+        let partners = place.slots.voices().to_vec();
+        let now = Instant::now();
+        for sharer in partners.into_iter().flatten().chain([user_id]) {
+            update_board(people, sharer, now);
+        }
+    }
+
     /// Works out the status of someone again, and tells everyone if it is a new one.
     /// Call this after every change to what it depends on.
     fn update_status(&self, place: &mut Place) {
@@ -723,7 +761,8 @@ impl Visits {
                 && !self.is_protected(place)
                 && !place.fighter.is_safe(now)
                 // The two cannot attack each other (MOD-1).
-                && !blocks.contains(&user_id);
+                && !blocks.contains(&user_id)
+                && !place.blocks.contains(&attacker);
             // If two are as near as each other, it is always the same one.
             can_be_hit.then_some((distance, user_id))
         });
@@ -794,9 +833,10 @@ impl Visits {
         self.current.lock().unwrap().people.contains_key(&user_id)
     }
 
-    /// Shows everyone in the lounge what someone has written to them.
-    pub fn say(&self, said: Said) {
-        self.announce(News::Said(said));
+    /// Shows everyone in the lounge what someone has written to them, but for those who have
+    /// blocked the author.
+    pub fn say(&self, author: u64, said: Said) {
+        self.announce(News::Said { author, said });
     }
 
     /// Tells everyone in the lounge that a message to all of them is gone. This goes the same
@@ -925,6 +965,14 @@ impl Visit<'_> {
             }
         }
         marks
+    }
+
+    /// Whether the user has blocked someone. Once the visit is over, this says so about everyone,
+    /// because it does not know any more.
+    pub fn has_blocked(&self, other_id: u64) -> bool {
+        let mut current = self.visits.current.lock().unwrap();
+        let place = self.place(&mut current.people);
+        place.is_none_or(|place| place.blocks.contains(&other_id))
     }
 
     /// Asks the relay for a connection for voice and video, which replaces the last one. The
@@ -1335,7 +1383,7 @@ fn change_board(
 }
 
 /// Notes who is on the share of someone, if they share anything: they and everyone they are
-/// connected to. Call this after every change to that.
+/// connected to. Call this after every change to that, and to who any of them has blocked.
 fn update_board(people: &mut HashMap<u64, Place>, sharer: u64, now: Instant) {
     let Some(place) = people.get_mut(&sharer) else {
         return;
@@ -1481,7 +1529,7 @@ mod tests {
         enter_with(visits, user_id, username, &[])
     }
 
-    /// Someone with blocks between them and others.
+    /// Someone who has blocked others.
     fn enter_with<'a>(
         visits: &'a Visits,
         user_id: u64,
@@ -2079,20 +2127,41 @@ mod tests {
 
     #[test]
     fn an_attack_passes_by_those_who_cannot_be_hit() {
+        // It does not matter who has blocked the other.
+        for [first_blocks, second_blocks] in [[&[2][..], &[]], [&[], &[1]]] {
+            let visits = visits();
+            let first = enter_with(&visits, 1, "one", first_blocks);
+            let _blocked = enter_with(&visits, 2, "two", second_blocks);
+            let _busy = enter(&visits, 3, "three");
+            let _next = enter(&visits, 4, "four");
+            let _last = enter(&visits, 5, "five");
+            visits.set_do_not_disturb(3, true);
+            let (_, _, mut news) = visits.watch();
+            let now = knock_out(&first, Instant::now()) + RULES.cooldown;
+            assert_eq!(hits(&mut news), vec![hit("four"); 10]);
+            // They are knocked out now.
+            first.attack(now);
+            assert_eq!(hits(&mut news), [hit("five")]);
+        }
+    }
+
+    #[test]
+    fn a_block_ends_a_fight_until_it_is_undone() {
         let visits = visits();
-        let first = enter_with(&visits, 1, "one", &[2]);
-        // Both sides of a block know about it.
-        let _blocked = enter_with(&visits, 2, "two", &[1]);
-        let _busy = enter(&visits, 3, "three");
-        let _next = enter(&visits, 4, "four");
-        let _last = enter(&visits, 5, "five");
-        visits.set_do_not_disturb(3, true);
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
         let (_, _, mut news) = visits.watch();
-        let now = knock_out(&first, Instant::now()) + RULES.cooldown;
-        assert_eq!(hits(&mut news), vec![hit("four"); 10]);
-        // They are knocked out now.
-        first.attack(now);
-        assert_eq!(hits(&mut news), [hit("five")]);
+        let mut now = Instant::now();
+        for (is_blocked, on_second, on_first) in [
+            (false, hit("two"), hit("one")),
+            (true, None, None),
+            (false, hit("two"), hit("one")),
+        ] {
+            visits.set_block(1, 2, is_blocked);
+            first.attack(now);
+            second.attack(now);
+            assert_eq!(hits(&mut news), [on_second, on_first]);
+            now += 2 * RULES.cooldown;
+        }
     }
 
     #[test]
@@ -3087,6 +3156,64 @@ mod tests {
     }
 
     #[test]
+    fn a_block_ends_a_connection_at_once_and_only_until_both_have_undone_it() {
+        // Everywhere on the map, also where distance does not matter
+        for is_in_meeting_room in [false, true] {
+            let visits = visits();
+            let everyone = [(1, "one"), (2, "two"), (3, "three")];
+            let everyone = everyone.map(|(user_id, name)| enter(&visits, user_id, name));
+            if is_in_meeting_room {
+                for visit in &everyone {
+                    walk_inside(visit);
+                }
+            }
+            let [first, second, third] = &everyone;
+            let names = |visit: &Visit| {
+                let mut names: Vec<_> =
+                    connected(visit).into_iter().map(|(name, _)| name).collect();
+                names.sort();
+                names
+            };
+            for (blocker, blocked, is_blocked, are_apart) in [
+                (1, 2, true, true),
+                // Again, which changes nothing
+                (1, 2, true, true),
+                (2, 1, true, true),
+                (1, 2, false, true),
+                (2, 1, false, false),
+                (2, 1, true, true),
+                (2, 1, false, false),
+            ] {
+                visits.set_block(blocker, blocked, is_blocked);
+                let [on_first, on_second] = match are_apart {
+                    true => [vec!["three"], vec!["three"]],
+                    false => [vec!["three", "two"], vec!["one", "three"]],
+                };
+                assert_eq!(names(first), on_first);
+                assert_eq!(names(second), on_second);
+                assert_eq!(names(third), ["one", "two"]);
+            }
+        }
+    }
+
+    #[test]
+    fn people_in_line_enter_with_their_latest_blocks() {
+        let visits = visits_for(2);
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let waiting = enter(&visits, 3, "three");
+        visits.set_block(3, 1, true);
+        // They are not here at all.
+        visits.set_block(4, 1, true);
+        drop(second);
+        assert_eq!(connected(&waiting), []);
+        assert_eq!(connected(&first), []);
+        assert!(waiting.has_blocked(1) && !waiting.has_blocked(2));
+        assert!(!first.has_blocked(3));
+        visits.set_block(3, 1, false);
+        assert_eq!(connected(&waiting), slots(&[("one", 0)]));
+    }
+
+    #[test]
     fn nobody_is_told_again_who_they_are_connected_to() {
         let visits = visits();
         let first = enter(&visits, 1, "one");
@@ -3366,6 +3493,41 @@ mod tests {
         let drawn = ["one drawn"];
         let expected = [&drawn[..], &drawn, &[], &[]];
         assert_eq!(marks.each_mut().map(marked), expected);
+    }
+
+    #[test]
+    fn a_block_hides_the_marks_of_two_viewers_from_each_other() {
+        let visits = visits();
+        let (sharer, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        let third = enter(&visits, 3, "three");
+        let everyone = [&sharer, &second, &third];
+        let mut marks = everyone.map(Visit::marks);
+        let now = Instant::now();
+        sharer.set_share(true, false, now);
+        second.mark("one", line(1), now);
+        marks.iter_mut().for_each(|marks| drop(marked(marks)));
+
+        // Both stay connected to the sharer, who has nothing to hear about.
+        visits.set_block(3, 2, true);
+        assert_eq!(connected(&sharer).len(), 2);
+        let [on_sharer, on_second, on_third] = marks.each_mut().map(marked);
+        assert!(on_sharer.is_empty());
+        for news in [on_second, on_third] {
+            assert!(
+                news.len() == 1 && news[0].starts_with("one all"),
+                "{news:?}"
+            );
+        }
+        second.mark("one", point(1), now);
+        third.mark("one", point(2), now);
+        let [on_sharer, on_second, on_third] = marks.each_mut().map(marked);
+        assert_eq!(on_sharer.len(), 2);
+        assert!(on_second.is_empty() && on_third.is_empty());
+
+        visits.set_block(3, 2, false);
+        marks.iter_mut().for_each(|marks| drop(marked(marks)));
+        second.mark("one", point(3), now);
+        assert_eq!(marked(&mut marks[2]), ["one pointed"]);
     }
 
     #[test]

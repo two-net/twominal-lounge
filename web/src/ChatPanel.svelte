@@ -38,6 +38,8 @@
       ? `${chat.partner} is in the lounge: ${statuses[partnerStatus].label}.`
       : `${chat.partner} is offline, and will find your messages later.`,
   )
+  /** Whether the user has blocked the other person in the direct chat in front. */
+  let hasBlocked = $derived(chat.name === 'direct' && live.blocked.has(chat.partner ?? ''))
   let isAlone = $derived(chat.name === 'nearby' && !voice.connections.length)
   let hint = $derived.by(() => {
     if (chat.name === 'lounge') return 'Everyone in the lounge can read this.'
@@ -46,12 +48,15 @@
         ? 'You are connected to nobody now. Walk up to someone to write to them here.'
         : 'Only the people you are connected to get this. It is not stored.'
     }
-    return partnerNews
+    return hasBlocked ? `You have blocked ${chat.partner}. Unblock them to write to them.` : partnerNews
   })
 
   let name = $state('')
   let nameProblem = $state('')
   let isFinding = $state(false)
+  /** Why someone was not blocked or unblocked, and who. */
+  let blockProblem = $state({ username: '', text: '' })
+  let isBlocking = false
 
   let section: HTMLElement
   let field: HTMLTextAreaElement | undefined
@@ -84,6 +89,13 @@
     if (!nameProblem) name = ''
   }
 
+  async function toggleBlock(username: string) {
+    if (isBlocking) return
+    isBlocking = true
+    blockProblem = { username, text: await live.setBlock(username, !live.blocked.has(username)) }
+    isBlocking = false
+  }
+
   function press(event: KeyboardEvent) {
     // Then the key belongs to whatever helps the user type, such as for Japanese.
     if (event.key !== 'Escape' || event.isComposing) return
@@ -96,7 +108,7 @@
     const isComposing = event.isComposing || event.keyCode === 229
     if (event.key !== 'Enter' || event.shiftKey || isComposing) return
     event.preventDefault()
-    if (!event.repeat) log?.send()
+    if (!event.repeat && !hasBlocked) log?.send()
   }
 </script>
 
@@ -141,7 +153,11 @@
       <div class="partner">
         <button onclick={() => chat.leaveDirect()}>All direct chats</button>
         <h3>{chat.partner}</h3>
+        <button onclick={() => toggleBlock(chat.partner!)}>
+          {hasBlocked ? 'Unblock' : 'Block'}<span class="for-screen-readers">{` ${chat.partner}`}</span>
+        </button>
       </div>
+      <p role="alert">{blockProblem.username === chat.partner ? blockProblem.text : ''}</p>
     {/if}
   {/if}
 
@@ -155,7 +171,7 @@
       <form
         onsubmit={(event) => {
           event.preventDefault()
-          log.send()
+          if (!hasBlocked) log.send()
           // The button is disabled as soon as there is nothing more to send.
           field?.focus()
         }}
@@ -176,10 +192,10 @@
             return () => (field = undefined)
           }}
         ></textarea>
-        <button disabled={isAlone || !length || length > MAX_LENGTH}>Send</button>
+        <button disabled={isAlone || hasBlocked || !length || length > MAX_LENGTH}>Send</button>
       </form>
       {#if chat.name === 'direct'}
-        <p class="for-screen-readers" role="status">{partnerNews}</p>
+        <p class="for-screen-readers" role="status">{hasBlocked ? hint : partnerNews}</p>
       {/if}
       <p id="chat-hint" class="hint">{hint} Enter sends, and Shift+Enter starts a new line.</p>
       <p role="status">

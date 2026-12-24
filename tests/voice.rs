@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
+use reqwest::StatusCode;
 use serde_json::{Value, json};
 use service::{LiveConnection, Service, next_of_any_kind, next_with_voice};
 use str0m::change::{SdpAnswer, SdpPendingOffer};
@@ -1054,6 +1055,68 @@ async fn a_wall_and_a_block_keep_voices_out() {
     assert_eq!(three.voice.listen().await.packets, 0);
     assert_eq!(two.connected().await, []);
     assert_eq!(three.connected().await, []);
+}
+
+/// Two people talk, and both have the camera on and share something. Then one of them blocks the
+/// other, and undoes it (MOD-1).
+async fn block_during_a_conversation(service: &Service, is_in_meeting_room: bool) {
+    let blocker = service.new_user("user_1").await;
+    let blocked = service.new_user("user_2").await;
+    let mut one = User::enter_from(service, &blocker, b'1', Protocol::Udp).await;
+    let mut two = User::enter_from(service, &blocked, b'2', Protocol::Udp).await;
+    if is_in_meeting_room {
+        let walk = async |user: &mut User, x, y| {
+            for (x, y) in [(29, 32), (29, 26), (41, 26), (41, 29), (x, y)] {
+                user.walk(x, y).await;
+            }
+        };
+        // Too far from each other for the floor, which makes no difference here
+        tokio::join!(walk(&mut one, 45, 29), walk(&mut two, 38, 29));
+    }
+    for user in [&mut one, &mut two] {
+        user.voice.talk();
+        user.turn_camera(true).await;
+        user.turn_share(true).await;
+    }
+    sleep(SECOND + MOMENT).await;
+    let assert_together = async |one: &User, two: &User| {
+        let (on_one, on_two) = tokio::join!(one.voice.listen(), two.voice.listen());
+        for (heard, other) in [(on_one, b'2'), (on_two, b'1')] {
+            assert!(heard.voices.keys().any(|key| key.1 == other), "{heard:?}");
+            assert!(heard.videos.keys().any(|key| key.1 == other), "{heard:?}");
+            assert!(heard.shares.keys().any(|key| key.1 == other), "{heard:?}");
+        }
+    };
+    assert_together(&one, &two).await;
+
+    for is_blocked in [true, false] {
+        let headers = [("content-type", "application/json"), ("cookie", &*blocker)];
+        let choice = json!({ "username": "user_2", "is_blocked": is_blocked });
+        let response = service.post("/block", &headers, choice.to_string()).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        if is_blocked {
+            // What was sent before that can still be on its way.
+            sleep(MOMENT / 4).await;
+            let (on_one, on_two) = tokio::join!(one.voice.listen(), two.voice.listen());
+            assert_eq!((on_one.packets, on_two.packets), (0, 0));
+            let (on_one, on_two) = tokio::join!(one.connected(), two.connected());
+            assert_eq!((on_one, on_two), (vec![], vec![]));
+        }
+    }
+    sleep(SECOND + MOMENT).await;
+    assert_together(&one, &two).await;
+}
+
+#[tokio::test]
+async fn a_block_ends_a_conversation_on_the_floor() {
+    let service = Service::start("voice_block_floor", CONFIG).await;
+    block_during_a_conversation(&service, false).await;
+}
+
+#[tokio::test]
+async fn a_block_ends_a_conversation_in_a_meeting_room() {
+    let service = Service::start("voice_block_room", CONFIG).await;
+    block_during_a_conversation(&service, true).await;
 }
 
 #[tokio::test]

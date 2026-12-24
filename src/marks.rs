@@ -90,9 +90,10 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "change", rename_all = "snake_case")]
 pub enum Change {
-    /// Everything on the share, for someone who has just come to it, or when lines are kept from
-    /// now on. Replaces all that their app knew about it, but for lines of the user that the
-    /// service has not heard of yet.
+    /// Everything on the share, for someone who has just come to it. Comes again when lines are
+    /// kept from now on, and when there is a new block between them and someone else, or one is
+    /// gone. Replaces all that their app knew about it, but for lines of the user that the service
+    /// has not heard of yet.
     All {
         people: Vec<Member>,
         /// Whether the shared picture has the pointer of the sharer on it already. Then only their
@@ -179,7 +180,7 @@ pub type News = Vec<(u64, Arc<Change>)>;
 pub struct Guest<'a> {
     pub user_id: u64,
     pub username: &'a str,
-    /// Those who they have blocked, and those who have blocked them.
+    /// Those who they have blocked.
     pub blocks: &'a HashSet<u64>,
 }
 
@@ -250,13 +251,18 @@ impl Board {
         }
     }
 
-    /// Notes who is on the share from now on, with the sharer first. Whoever comes back gets
-    /// their last color again, if it is still free.
+    /// Notes who is on the share from now on, with the sharer first, and who has blocked whom.
+    /// Whoever comes back gets their last color again, if it is still free.
     pub fn set_people(&mut self, guests: &[Guest], now: Instant) -> News {
-        let last: Vec<_> = self
+        let authors: Vec<_> = self.known.keys().copied().collect();
+        let seen = |board: &Self, id: u64| -> Vec<_> {
+            let authors = authors.iter();
+            authors.map(|&author| board.sees(id, author)).collect()
+        };
+        let last: HashMap<_, _> = self
             .people
             .iter()
-            .map(|&id| (id, self.members(id)))
+            .map(|&id| (id, (self.members(id), seen(self, id))))
             .collect();
         let is_here = |user_id: &u64| guests.iter().any(|guest| guest.user_id == *user_id);
         let (_, left): (Vec<_>, Vec<_>) = self.people.iter().copied().partition(is_here);
@@ -293,14 +299,18 @@ impl Board {
 
         let mut news = News::new();
         for user_id in self.people.clone() {
-            match last.iter().find(|(id, _)| *id == user_id) {
-                None => news.extend(self.all(user_id, now)),
-                Some((_, last)) => {
+            match last.get(&user_id) {
+                // After a block, or once it is undone, there are other lines to see too.
+                Some((_, last_seen)) if *last_seen != seen(self, user_id) => {
+                    news.extend(self.all(user_id, now));
+                }
+                Some((last, _)) => {
                     let people = self.members(user_id);
                     if people != *last {
                         news.push((user_id, Arc::new(Change::People { people })));
                     }
                 }
+                None => news.extend(self.all(user_id, now)),
             }
         }
         news
@@ -1066,7 +1076,7 @@ mod tests {
     #[test]
     fn a_block_hides_two_people_from_each_other() {
         let now = Instant::now();
-        // Only one of them knows about it, because the other one was here before.
+        // It does not matter which of them has blocked the other.
         for (blocker, blocked) in [(2, 3), (3, 2)] {
             let blocks = HashSet::from([blocked]);
             let mut board = Board::new(5, FADE, false);
@@ -1093,6 +1103,50 @@ mod tests {
             let news: Vec<_> = news.iter().map(|(id, change)| (*id, &**change)).collect();
             let [all, second, third] = [&[(2, 1), (3, 1)][..], &[(2, 1)], &[(3, 1)]].map(erased);
             assert_eq!(news, [(1, &all), (2, &second), (3, &third)]);
+        }
+    }
+
+    #[test]
+    fn a_new_block_takes_away_what_was_there_until_it_is_undone() {
+        let now = Instant::now();
+        for (blocker, blocked) in [(2, 3), (3, 2)] {
+            let mut board = board(&[1, 2, 3], now);
+            for author in [1, 2, 3] {
+                board.act(author, draw(1, &[1], true), now);
+            }
+            let blocks = HashSet::from([blocked]);
+            let mut everyone = guests(&[1, 2, 3]);
+            everyone[blocker as usize - 1].blocks = &blocks;
+            let seen = |change: &Change| match change {
+                Change::All {
+                    people,
+                    cursors,
+                    lines,
+                    ..
+                } => {
+                    let people = people.iter().map(|member| member.username.clone());
+                    let people: Vec<_> = people.collect();
+                    let mut pointing: Vec<_> = cursors.iter().map(|c| c.username.clone()).collect();
+                    pointing.sort_by_key(|name| people.iter().position(|other| other == name));
+                    assert_eq!(pointing, people);
+                    let authors = lines.iter().map(|line| line.name.username.clone());
+                    assert!(authors.eq(people.iter().cloned()));
+                    people
+                }
+                other => panic!("not everything: {other:?}"),
+            };
+            // The sharer still sees both, so there is nothing to tell them.
+            let news = board.set_people(&everyone, now);
+            let news: Vec<_> = news.iter().map(|(id, all)| (*id, seen(all))).collect();
+            let [one, two, three] = ["one", "two", "three"].map(str::to_owned);
+            let second = (2, vec![one.clone(), two.clone()]);
+            assert_eq!(news, [second, (3, vec![one.clone(), three.clone()])]);
+            assert!(board.set_people(&everyone, now).is_empty());
+
+            let news = board.set_people(&guests(&[1, 2, 3]), now);
+            let news: Vec<_> = news.iter().map(|(id, all)| (*id, seen(all))).collect();
+            let everyone = vec![one, two, three];
+            assert_eq!(news, [(2, everyone.clone()), (3, everyone)]);
         }
     }
 

@@ -262,6 +262,15 @@ export class Chat {
     this.#loadConversations()
   }
 
+  /**
+   * Shows what the service has for the lounge now that the user has blocked someone, or has undone
+   * that. It leaves out what those who are blocked have written (MOD-1).
+   */
+  followBlock(username: string) {
+    this.#bubbles.delete(username)
+    this.#lounge.load()
+  }
+
   /** Opens a kind of chat, or the last one. */
   open(name = this.name) {
     this.isOpen = true

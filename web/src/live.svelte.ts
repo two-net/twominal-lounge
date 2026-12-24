@@ -19,6 +19,7 @@ import { Marks, type Action, type Marked } from './marks.svelte'
 import { appMotion, type ReducedMotion } from './motion.svelte'
 import type { Spot } from './mover'
 import { ShareOverlay } from './overlay.svelte'
+import { post } from './post'
 import type { PersonStatus } from './status'
 import { recall, remember } from './storage'
 import { appTheme, type Theme } from './theme.svelte'
@@ -63,6 +64,7 @@ type ServiceMessage =
       volumes: Volumes
       progress: Progress
       pets: NamedPet[]
+      blocked: string[]
       people: (Person & Condition & Spot)[]
       doors: Door[]
       dummies: DummyState[]
@@ -151,6 +153,8 @@ class Live {
   progress = $state.raw<Progress>()
   /** The names of the user's own pets, also of those at home. */
   petNames = $state.raw<Partial<Record<PetKind, string | null>>>({})
+  /** Everyone who the user has blocked, also those who are not here. They do not know (MOD-1). */
+  blocked = $state.raw<ReadonlySet<string>>(new Set())
   /** The last level that the user has reached during this visit. */
   newLevel = $state<number>()
   /** Where the user of this app is. */
@@ -292,6 +296,7 @@ class Live {
           appMotion.use(message.reduced_motion)
           appVolumes.use(message.volumes)
           this.petNames = Object.fromEntries(message.pets.map(({ kind, name }) => [kind, name]))
+          this.blocked = new Set(message.blocked)
         }
         for (const person of message.people) this.#show(person)
         this.doors.clear()
@@ -431,6 +436,21 @@ class Live {
   /** Plays with the pet of someone. The service then shows it to everyone, and to this app too. */
   playWithPet(username: string) {
     this.#send({ type: 'play_with_pet', username })
+  }
+
+  /**
+   * Blocks someone, or undoes that. The service then ends or allows all contact between the two at
+   * once. If it did not work, this returns what to tell the user.
+   */
+  async setBlock(username: string, isBlocked: boolean): Promise<string> {
+    const user = this.username
+    const { problem } = await post('/block', { username, is_blocked: isBlocked })
+    // Someone else can have signed in since then.
+    if (problem || this.username !== user) return problem
+    const others = [...this.blocked].filter((other) => other !== username)
+    this.blocked = new Set(isBlocked ? [...others, username] : others)
+    this.chat.followBlock(username)
+    return ''
   }
 
   /** Keeps the user from being away. Call this whenever they do something (STA-1). */

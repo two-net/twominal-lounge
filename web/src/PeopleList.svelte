@@ -5,7 +5,7 @@
   import { statuses } from './status'
   import StatusIcon from './StatusIcon.svelte'
 
-  /** Everyone in the lounge, and what the user can do with each of them (MAP-6, VOC-8). */
+  /** Everyone in the lounge, and what the user can do with each of them (MAP-6, VOC-8, MOD-1). */
   let { id, onwalk, onmessage, onclose }: {
     id: string
     onwalk: (username: string) => void
@@ -22,6 +22,9 @@
   let opened = $state('')
   /** Whose entry had the focus last. */
   let latest = $state('')
+  /** What has become of blocking someone, and whether it did not work. */
+  let blockNews = $state({ text: '', isProblem: false })
+  let isBlocking = false
 
   /**
    * The user comes first, and then everyone by name. So nobody changes their place in the
@@ -80,6 +83,18 @@
     latest = username
   }
 
+  async function toggleBlock(username: string) {
+    if (isBlocking) return
+    isBlocking = true
+    const isBlocked = !live.blocked.has(username)
+    const problem = await live.setBlock(username, isBlocked)
+    isBlocking = false
+    const done = isBlocked
+      ? `You have blocked ${username}, who is not told.`
+      : `You have unblocked ${username}.`
+    blockNews = { text: problem || done, isProblem: !!problem }
+  }
+
   function press(event: KeyboardEvent) {
     if (event.ctrlKey || event.metaKey || event.altKey) return
     if (event.key === 'Escape') return onclose()
@@ -106,7 +121,8 @@
   <span class="details">
     <StatusIcon status={person.status} />
     {statuses[person.status].label} · {live.areas.get(person.username)}
-    {#if connected.has(person.username)}· <strong>Connected</strong>{/if}
+    {#if connected.has(person.username)}<span>· <strong>Connected</strong></span>{/if}
+    {#if live.blocked.has(person.username)}<span>· <strong>Blocked</strong></span>{/if}
   </span>
 {/snippet}
 
@@ -133,6 +149,8 @@
   />
   <p id="people-hint">The up and down arrow keys move through the list.</p>
   <p class="for-screen-readers" role="status">{found}</p>
+  <p class="news" role="status">{blockNews.isProblem ? '' : blockNews.text}</p>
+  <p class="news" role="alert">{blockNews.isProblem ? blockNews.text : ''}</p>
 
   <!-- Safari only calls it a list with this role, because it has no bullets. -->
   <ul
@@ -172,6 +190,9 @@
                 onclick={() => live.voice.setVolume(person.username, { isMuted: !volume.isMuted })}
               >
                 {volume.isMuted ? 'Unmute' : 'Mute'} {person.username} for me
+              </button>
+              <button onclick={() => toggleBlock(person.username)}>
+                {live.blocked.has(person.username) ? 'Unblock' : 'Block'} {person.username}
               </button>
               <label>
                 Volume for me
@@ -248,6 +269,16 @@
     font-size: 0.875rem;
   }
 
+  .news {
+    font-weight: bold;
+    overflow-wrap: anywhere;
+  }
+
+  /* Still there for screen readers, which only notice a change to what they know. */
+  .news:empty {
+    margin: 0;
+  }
+
   ul {
     flex: 1;
     min-height: 0;
@@ -295,6 +326,7 @@
 
   .details {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 0.375rem;
     font-size: 0.875rem;

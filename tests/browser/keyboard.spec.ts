@@ -157,6 +157,42 @@ test('the focus stays when its button goes away', async ({ enter }) => {
   await expect(page.getByRole('heading', { name: 'Set a new password' })).toBeFocused()
 })
 
+test('blocking and unblocking', async ({ enter }) => {
+  const others = [await enter('first'), await enter('second')]
+  const { page, heard } = await enter('someone')
+  await press(page, /^People/)
+  for (const { name } of others) {
+    await page.getByRole('button', { name }).first().focus()
+    await page.keyboard.press('Enter')
+    await press(page, `Block ${name}`)
+    await expect.poll(heard).toContain(`You have blocked ${name}, who is not told.`)
+    await expect(page.getByRole('button', { name: `Unblock ${name}` })).toBeFocused()
+  }
+  await page.keyboard.press('Escape')
+
+  await press(page, 'Settings')
+  const [first, second] = others.map(({ name }) => name)
+  await press(page, `Unblock ${first}`)
+  await expect.poll(heard).toContain(`You have unblocked ${first}.`)
+  await expect(page.getByRole('button', { name: `Unblock ${second}` })).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect.poll(heard).toContain(`You have unblocked ${second}.`)
+  await expect(page.getByText('Blocked people')).toBeFocused()
+
+  // It is still there after a reload, also when it was done from the chat.
+  await page.keyboard.press('Escape')
+  await press(page, /^People/)
+  await page.getByRole('button', { name: second }).first().focus()
+  await page.keyboard.press('Enter')
+  await press(page, `Message ${second}`)
+  await press(page, `Block ${second}`)
+  await expect(page.getByRole('button', { name: `Unblock ${second}` })).toBeFocused()
+  await expect.poll(heard).toContain(`You have blocked ${second}. Unblock them to write to them.`)
+  await page.reload()
+  await press(page, 'Settings')
+  await expect(page.getByRole('button', { name: `Unblock ${second}` })).toBeVisible()
+})
+
 test('pointing and drawing on a share', async ({ enter }) => {
   const other = await enter('other')
   const user = await enter('someone')

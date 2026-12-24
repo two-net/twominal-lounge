@@ -1,5 +1,6 @@
 <script lang="ts">
   import AccountChoice from './AccountChoice.svelte'
+  import BlockedPeople from './BlockedPeople.svelte'
   import DeviceTests from './DeviceTests.svelte'
   import KeyChoices from './KeyChoices.svelte'
   import { appear, appMotion } from './motion.svelte'
@@ -54,6 +55,7 @@
   <PushToTalk />
   <KeyChoices />
   <NotificationSwitch />
+  <BlockedPeople />
   <div class="buttons">
     <button onclick={() => dialog.close()}>Close</button>
   </div>

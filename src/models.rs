@@ -399,6 +399,9 @@ pub struct Message {
     pub sent_at: Timestamp,
     /// When the recipient of a direct message has read it. Always empty for the lounge.
     pub read_at: Option<Timestamp>,
+    /// Set if the recipient of a direct message had blocked the sender (MOD-1). The recipient
+    /// never gets it, also when they undo that. The sender still has it, or it would tell them.
+    pub is_withheld: Option<bool>,
 }
 
 /// Who a message is for.

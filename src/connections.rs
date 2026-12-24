@@ -19,7 +19,7 @@ pub struct Someone<'a> {
     pub area: Option<usize>,
     pub is_in_meeting_room: bool,
     pub do_not_disturb: bool,
-    /// Those who this user has blocked, and those who have blocked this user.
+    /// Those who this user has blocked. It is enough if one of the two has blocked the other.
     pub blocks: &'a HashSet<u64>,
 }
 
