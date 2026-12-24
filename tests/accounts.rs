@@ -870,7 +870,7 @@ async fn a_pet_that_is_chosen_during_a_deletion_leaves_nothing_behind() {
     let service = Service::start("delete_pet", "").await;
     let device = service.new_user("someone").await;
     let mut with_pet = appearance();
-    with_pet["pet"] = json!("cat");
+    with_pet["pet"] = json!({ "kind": "cat" });
 
     let lock = Lock::new(&service).await;
     let choice = async {

@@ -1,5 +1,5 @@
-import { flushSync, mount, unmount } from 'svelte'
-import type { Look } from './appearance'
+import { flushSync, mount, unmount, type Component } from 'svelte'
+import type { Look, PetKind } from './appearance'
 import AvatarPicture from './AvatarPicture.svelte'
 import { animate, gestures, type Emote, type Gesture } from './emotes'
 import { fightGestures, type Animation, type FightPose } from './fighting'
@@ -12,16 +12,23 @@ import {
   margin,
 } from './furniture'
 import { character, directions, type Facing } from './map'
+import PetPicture from './PetPicture.svelte'
+import type { PetMood, PetPose } from './pets'
 import { statuses, type PersonStatus } from './status'
 import type { DummyPose } from './training'
 
-/** The size of `AvatarPicture`, and how far down the feet are. */
-const AVATAR_WIDTH = 64
-const AVATAR_HEIGHT = 88
-const AVATAR_FEET = 83
+/** The size of a picture that the rest of the app uses too. */
+interface Size {
+  width: number
+  height: number
+  /** How far down the feet are. */
+  feet: number
+  /** How wide the picture is on the map, in tiles. Nobody fills all of it. */
+  tiles: number
+}
 
-/** How wide this picture is on the map, in tiles. The avatar does not fill all of it. */
-const AVATAR_TILES = 1.25
+const avatarSize: Size = { width: 64, height: 88, feet: 83, tiles: 1.25 }
+const petSize: Size = { width: 64, height: 64, feet: 59, tiles: 0.85 }
 
 const views = ['front', 'back', 'side'] as const
 type View = (typeof views)[number]
@@ -54,6 +61,12 @@ const usualPoses: Pose[][] = views.map((view) => [
   { view, isSitting: true },
 ])
 
+/** The poses of a pet, which are the same in every row. It always sleeps the same way. */
+const petPoses: { stride?: Stride; mood: PetMood }[] = [
+  ...(['awake', 'happy'] as const).flatMap((mood) => strides.map((stride) => ({ stride, mood }))),
+  { mood: 'asleep' },
+]
+
 /** More than there are people in the lounge, so that nobody on the screen is drawn twice. */
 const MOST_PICTURES = 400
 
@@ -71,6 +84,9 @@ const bubble = { font: 0.28, lineHeight: 0.36, width: 4.5, lines: 4 }
 
 const FONT = 'system-ui, sans-serif'
 
+/** What is behind a label. White text is easy to read on it, whatever it is in front of. */
+const LABEL = 'rgb(33 28 43 / 0.82)'
+
 /**
  * Pictures that are drawn once and then copied to the map in every frame, which is
  * much faster than drawing them again.
@@ -80,12 +96,15 @@ export class Sprites {
   readonly tile: number
   #furniture = new Map<string, HTMLCanvasElement>()
   #labels = new Map<string, HTMLCanvasElement>()
+  #petLabels = new Map<string, HTMLCanvasElement>()
   #bubbles = new Map<string, HTMLCanvasElement>()
   #cheers = new Map<string, HTMLCanvasElement>()
   /** The usual poses of a look. */
   #avatars = new Map<string, Sheet>()
   /** The gestures of a look for one emote or one pose in a fight, seen from one side. */
   #gestures = new Map<string, Sheet>()
+  /** All poses of each kind of pet. */
+  #pets = new Map<string, Sheet>()
 
   constructor(tile: number) {
     this.tile = tile
@@ -150,9 +169,14 @@ export class Sprites {
     y: number,
     breath: number,
   ) {
-    const view = facing === 'up' ? 'back' : facing === 'down' ? 'front' : 'side'
+    const view = viewOf(facing)
+    const scale = this.#scale(avatarSize)
     const key = [look.skin, look.hair, look.hair_color, look.outfit, look.outfit_color].join()
-    let { sheet } = remember(this.#avatars, key, () => this.#drawSheet(look, usualPoses))
+    const drawSheet = (poses: Pose[][]) => {
+      const all = poses.map((row) => row.map((pose) => ({ look, ...pose })))
+      return this.#drawSheet(AvatarPicture, avatarSize, all)
+    }
+    let { sheet } = remember(this.#avatars, key, () => drawSheet(usualPoses))
     let row = views.indexOf(view)
     let column = isSitting ? strides.length : strides.indexOf(stride)
     let [hop, lean, stretch] = [0, 0, breath]
@@ -160,7 +184,7 @@ export class Sprites {
     const gestureSheet = (name: Emote | FightPose, all: readonly Gesture[]) => {
       const draw = () => {
         const poses = all.map((gesture): Pose => ({ view, isSitting, gesture }))
-        return this.#drawSheet(look, [poses])
+        return drawSheet([poses])
       }
       return remember(this.#gestures, [key, name, view, isSitting].join(), draw, MOST_GESTURES).sheet
     }
@@ -170,7 +194,7 @@ export class Sprites {
       const drawn = gestureSheet(pose, fightGestures(pose))
       if (drawn) {
         ;[sheet, row, column] = [drawn, 0, gesture]
-        if (!isSitting) drawShadow(context, x, y, this.#avatarScale, 1 + down)
+        if (!isSitting) drawShadow(context, x, y, scale, 1 + down)
       }
       // All of this also moves the usual picture, or nobody would see the first attack.
       const { x: aheadX, y: aheadY } = directions[facing]
@@ -193,17 +217,54 @@ export class Sprites {
         ;[hop, lean, stretch] = [now.hop * this.tile, now.lean, now.stretch]
         // Nobody jumps off a chair.
         if (isSitting) hop /= 3
-        else drawShadow(context, x, y, this.#avatarScale)
+        else drawShadow(context, x, y, scale)
       }
     }
     if (!sheet) return
 
-    const width = Math.round(this.#avatarScale * AVATAR_WIDTH)
-    const height = Math.round(this.#avatarScale * AVATAR_HEIGHT)
-    const drawnHeight = height * stretch
     context.save()
     context.translate(x, y - hop)
     context.rotate(lean)
+    this.#drawPose(context, sheet, avatarSize, [row, column], facing, stretch)
+    context.restore()
+  }
+
+  /** Draws a pet whose feet are at `x`, `y`. The first time, it takes a moment too. */
+  drawPet(context: CanvasRenderingContext2D, kind: PetKind, pose: PetPose, x: number, y: number) {
+    const { facing, stride, mood, hop, lean, stretch, size } = pose
+    const draw = () => {
+      const row = (view: View) =>
+        petPoses.map((pose) => ({ kind, view, hasShadow: false, ...pose }))
+      return this.#drawSheet(PetPicture, petSize, views.map(row))
+    }
+    const { sheet } = remember(this.#pets, kind, draw)
+    if (!sheet || !size) return
+
+    const isAsleep = mood === 'asleep'
+    drawShadow(context, x, y, this.#scale(petSize) * size, isAsleep ? 1.4 : 1)
+    const column = petPoses.findIndex((one) => {
+      return one.mood === mood && (isAsleep || one.stride === stride)
+    })
+    context.save()
+    context.translate(x, y - hop * this.tile)
+    context.rotate(lean)
+    context.scale(size, size)
+    const row = views.indexOf(viewOf(facing))
+    this.#drawPose(context, sheet, petSize, [row, column], facing, stretch)
+    context.restore()
+  }
+
+  /** Draws one picture of a sheet with the feet at 0, 0. */
+  #drawPose(
+    context: CanvasRenderingContext2D,
+    sheet: HTMLCanvasElement,
+    size: Size,
+    [row, column]: readonly [number, number],
+    facing: Facing,
+    stretch: number,
+  ) {
+    const [width, height] = this.#pixels(size)
+    const drawnHeight = height * stretch
     if (facing === 'left') context.scale(-1, 1)
     context.drawImage(
       sheet,
@@ -212,49 +273,56 @@ export class Sprites {
       width,
       height,
       -width / 2,
-      -drawnHeight * (AVATAR_FEET / AVATAR_HEIGHT),
+      -drawnHeight * (size.feet / size.height),
       width,
       drawnHeight,
     )
-    context.restore()
   }
 
-  /** The pixels for each unit of `AvatarPicture`. */
-  get #avatarScale() {
-    return (this.tile * AVATAR_TILES) / AVATAR_WIDTH
+  /** The pixels for each unit of a picture. */
+  #scale({ tiles, width }: Size) {
+    return (this.tile * tiles) / width
   }
 
-  /** Begins to turn the pictures that the rest of the app uses into one bitmap. */
-  #drawSheet(look: Look, poses: Pose[][]): Sheet {
-    const columns = poses[0]!.length
-    const width = Math.round(this.#avatarScale * AVATAR_WIDTH) * columns
-    const height = Math.round(this.#avatarScale * AVATAR_HEIGHT) * poses.length
-    const all = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+  /** The width and the height of a picture on the map. */
+  #pixels(size: Size) {
+    const scale = this.#scale(size)
+    return [Math.round(scale * size.width), Math.round(scale * size.height)] as const
+  }
+
+  /** Begins to turn pictures that the rest of the app uses into one bitmap. */
+  #drawSheet<Props extends Record<string, any>>(
+    Picture: Component<Props>,
+    size: Size,
+    all: Props[][],
+  ): Sheet {
+    const columns = all[0]!.length
+    const [oneWidth, oneHeight] = this.#pixels(size)
+    const [width, height] = [oneWidth * columns, oneHeight * all.length]
+    const together = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
     // Firefox draws nothing without a size.
-    setAttributes(all, { width, height })
-    all.setAttribute(
-      'viewBox',
-      `0 0 ${AVATAR_WIDTH * columns} ${AVATAR_HEIGHT * poses.length}`,
-    )
-    for (const [row, inRow] of poses.entries()) {
-      for (const [column, pose] of inRow.entries()) {
+    setAttributes(together, { width, height })
+    together.setAttribute('viewBox', `0 0 ${size.width * columns} ${size.height * all.length}`)
+    for (const [row, inRow] of all.entries()) {
+      for (const [column, props] of inRow.entries()) {
         const target = document.createElement('div')
-        const component = mount(AvatarPicture, { target, props: { look, ...pose } })
+        const component = mount(Picture, { target, props })
         flushSync()
         const svg = target.querySelector('svg')!.cloneNode(true) as SVGElement
         unmount(component)
         setAttributes(svg, {
-          x: column * AVATAR_WIDTH,
-          y: row * AVATAR_HEIGHT,
-          width: AVATAR_WIDTH,
-          height: AVATAR_HEIGHT,
+          x: column * size.width,
+          y: row * size.height,
+          width: size.width,
+          height: size.height,
         })
-        all.append(svg)
+        together.append(svg)
       }
     }
 
     const image = new Image()
-    image.src = `data:image/svg+xml,${encodeURIComponent(new XMLSerializer().serializeToString(all))}`
+    const text = new XMLSerializer().serializeToString(together)
+    image.src = `data:image/svg+xml,${encodeURIComponent(text)}`
     const drawn: Sheet = {}
     image.decode().then(() => {
       const [canvas, context] = picture(width, height)
@@ -287,7 +355,7 @@ export class Sprites {
       const height = size * 2.75
 
       const [canvas, context] = picture(width, height)
-      context.fillStyle = 'rgb(33 28 43 / 0.82)'
+      context.fillStyle = LABEL
       context.beginPath()
       context.roundRect(0, 0, width, height, size * 0.6)
       context.fill()
@@ -307,6 +375,29 @@ export class Sprites {
       context.fillText(small, start + size * 1.05, size * 1.95)
       return canvas
     })
+  }
+
+  /** What shows above a pet that someone points at (PET-3). */
+  petLabel(name: string): HTMLCanvasElement {
+    return remember(this.#petLabels, name, () => {
+      const size = this.tile * 0.26
+      const font = `600 ${size}px ${FONT}`
+      const [, measure] = picture(1, 1)
+      measure.font = font
+      const [width, height] = [measure.measureText(name).width + size * 1.2, size * 1.7]
+      const [canvas, context] = picture(width, height)
+      // The name of the owner can be behind it.
+      context.fillStyle = 'rgb(33 28 43)'
+      context.beginPath()
+      context.roundRect(0, 0, width, height, size * 0.6)
+      context.fill()
+      context.fillStyle = '#fff'
+      context.font = font
+      context.textAlign = 'center'
+      context.textBaseline = 'middle'
+      context.fillText(name, width / 2, height * 0.53)
+      return canvas
+    }, MOST_BUBBLES)
   }
 
   /** A few words that show above an avatar for a moment, such as `+10 EXP`. */
@@ -405,14 +496,18 @@ function letters(text: string): string[] {
   return [...segmenter.segment(text)].map(({ segment }) => segment)
 }
 
-/** Many pictures of an avatar in one, or nothing while they are still being drawn. */
+function viewOf(facing: Facing): View {
+  return facing === 'up' ? 'back' : facing === 'down' ? 'front' : 'side'
+}
+
+/** Many pictures of an avatar or a pet in one, or nothing while they are still being drawn. */
 interface Sheet {
   sheet?: HTMLCanvasElement
 }
 
 /**
- * Stays on the floor while the avatar jumps, and gets wider while it falls over.
- * `AvatarPicture` has the same one.
+ * Stays on the floor while an avatar or a pet jumps, and gets wider while an avatar falls over.
+ * `AvatarPicture` and `PetPicture` have about the same one.
  */
 function drawShadow(
   context: CanvasRenderingContext2D,
@@ -436,7 +531,7 @@ export function drawHealth(
   health: number,
 ) {
   const border = height / 5
-  context.fillStyle = 'rgb(33 28 43 / 0.82)'
+  context.fillStyle = LABEL
   context.beginPath()
   context.roundRect(x - width / 2, y, width, height, height / 2)
   context.fill()

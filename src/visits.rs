@@ -56,6 +56,10 @@ const TURN_TIME: Duration = Duration::from_millis(100);
 /// The apps know this too, see `web/src/walking.ts`.
 const EMOTE_GAP: Duration = Duration::from_millis(500);
 
+/// How long it takes until someone can play with a pet again, for the same reason. It does not
+/// matter whose pet it is.
+const PLAY_GAP: Duration = Duration::from_millis(500);
+
 /// How long it takes until someone can lock or unlock a door again, for the same
 /// reason.
 const LOCK_GAP: Duration = Duration::from_millis(500);
@@ -185,6 +189,11 @@ pub enum News {
     Emoted {
         username: String,
         emote: Emote,
+    },
+    /// Someone plays with a pet (PET-5). Nobody has to know who.
+    PetHappy {
+        /// Whose pet it is.
+        username: String,
     },
     /// Someone attacks (PVP-1, TRN-2).
     Attacked {
@@ -321,6 +330,8 @@ struct Place {
     /// When the next emote may begin. This is separate, so that nobody has to wait
     /// for an emote before they can walk.
     emote_ready_at: Instant,
+    /// When they may play with a pet again.
+    play_ready_at: Instant,
     /// When the next attack may begin. This is separate too, so that people can fight while
     /// they walk.
     attack_ready_at: Instant,
@@ -532,6 +543,7 @@ impl Visits {
             marks: arrival.marks,
             ready_at: now,
             emote_ready_at: now,
+            play_ready_at: now,
             attack_ready_at: now,
             lock_ready_at: now,
             camera_ready_at: now,
@@ -1226,6 +1238,24 @@ impl Visit<'_> {
         self.visits.announce(News::Emoted { username, emote });
     }
 
+    /// Shows everyone that a pet is happy, because the user plays with it. That can be any pet that
+    /// is out. Too many times at once are ignored.
+    pub fn play_with_pet(&self, owner: &str, now: Instant) {
+        let mut current = self.visits.current.lock().unwrap();
+        let people = &mut current.people;
+        let mut everyone = people.values().map(|place| &place.person);
+        let is_out = everyone.any(|one| one.username == owner && one.appearance.pet.is_some());
+        let Some(place) = self.place(people).filter(|_| is_out) else {
+            return;
+        };
+        let Some(ready_at) = after(place.play_ready_at, PLAY_GAP, now) else {
+            return;
+        };
+        place.play_ready_at = ready_at;
+        let username = owner.to_owned();
+        self.visits.announce(News::PetHappy { username });
+    }
+
     /// Notes whether the user is away, also while they are in line.
     pub fn set_away(&self, is_away: bool) {
         let mut current = self.visits.current.lock().unwrap();
@@ -1378,7 +1408,7 @@ mod tests {
     use crate::combat::tests::RULES;
     use crate::doors::Knock;
     use crate::map;
-    use crate::models::{Hair, HairColor, Look, Outfit, OutfitColor, PetKind, Skin};
+    use crate::models::{Hair, HairColor, Look, NamedPet, Outfit, OutfitColor, PetKind, Skin};
     use crate::training::tests::RULES as TRAINING;
 
     const APPEARANCE: Appearance = Appearance {
@@ -1391,6 +1421,17 @@ mod tests {
         },
         pet: None,
     };
+
+    fn with_pet(name: Option<&str>) -> Appearance {
+        let pet = NamedPet {
+            kind: PetKind::Fox,
+            name: name.map(str::to_owned),
+        };
+        Appearance {
+            pet: Some(pet),
+            ..APPEARANCE
+        }
+    }
 
     const MILLISECOND: Duration = Duration::from_millis(1);
 
@@ -1544,18 +1585,16 @@ mod tests {
         let second = enter(&visits, 2, "two");
         assert_eq!(news.try_recv().unwrap(), News::Person(person("two")));
 
-        let appearance = Appearance {
-            pet: Some(PetKind::Fox),
-            ..APPEARANCE
-        };
-        let changed = Person {
-            appearance,
-            ..person("two")
-        };
-        visits.change(2, appearance);
-        assert_eq!(news.try_recv().unwrap(), News::Person(changed.clone()));
-        // Those who come later see it too.
-        assert!(visits.watch().0.contains(&changed));
+        for name in [None, Some("Miso")] {
+            let changed = Person {
+                appearance: with_pet(name),
+                ..person("two")
+            };
+            visits.change(2, with_pet(name));
+            assert_eq!(news.try_recv().unwrap(), News::Person(changed.clone()));
+            // Those who come later see it too.
+            assert!(visits.watch().0.contains(&changed));
+        }
 
         drop(second);
         let username = "two".to_owned();
@@ -1563,7 +1602,7 @@ mod tests {
         assert_eq!(visits.watch().0, [person("one")]);
 
         // Someone who is not in the lounge does not appear there by changing.
-        visits.change(2, appearance);
+        visits.change(2, with_pet(None));
         assert!(news.try_recv().is_err());
         assert_eq!(visits.watch().0, [person("one")]);
     }
@@ -1680,22 +1719,20 @@ mod tests {
     fn someone_in_line_can_only_wait() {
         let visits = visits_for(1);
         let inside = enter(&visits, 1, "one");
+        visits.change(1, with_pet(None));
         let (_, _, mut news) = visits.watch();
         let waiting = enter(&visits, 2, "two");
         let now = Instant::now();
         assert_eq!(waiting.walk(spot(2, 1, Facing::Right), now), Ok(()));
         waiting.emote(Emote::Wave, now);
-        let appearance = Appearance {
-            pet: Some(PetKind::Fox),
-            ..APPEARANCE
-        };
-        visits.change(2, appearance);
+        waiting.play_with_pet("one", now);
+        visits.change(2, with_pet(None));
         assert!(news.try_recv().is_err());
 
         // They enter as they chose to appear in the meantime.
         drop(inside);
         let changed = Person {
-            appearance,
+            appearance: with_pet(None),
             ..person("two")
         };
         assert_eq!(visits.watch().0, [changed]);
@@ -1869,6 +1906,75 @@ mod tests {
 
         // Nobody has to wait for an emote before they can walk.
         assert_eq!(steps_at_once(&visit, now), 3);
+    }
+
+    /// Whose pets have been happy since the last time.
+    fn happy_pets(news: &mut broadcast::Receiver<News>) -> Vec<String> {
+        let news = std::iter::from_fn(|| news.try_recv().ok());
+        let owners = news.filter_map(|news| match news {
+            News::PetHappy { username } => Some(username),
+            _ => None,
+        });
+        owners.collect()
+    }
+
+    #[test]
+    fn everyone_learns_who_has_a_happy_pet() {
+        let visits = visits();
+        let first = enter(&visits, 1, "one");
+        let second = enter(&visits, 1, "one");
+        let other = enter(&visits, 2, "two");
+        visits.change(2, with_pet(None));
+        let (_, _, mut news) = visits.watch();
+        let mut now = Instant::now();
+        // The visit on this device is over.
+        first.play_with_pet("two", now);
+        // Someone without a pet, and nobody at all
+        for owner in ["one", "Two", "three", ""] {
+            second.play_with_pet(owner, now);
+        }
+        assert!(happy_pets(&mut news).is_empty());
+
+        // It can be the pet of someone else, and the user's own.
+        for visit in [&second, &other] {
+            visit.play_with_pet("two", now);
+            assert_eq!(happy_pets(&mut news), ["two"]);
+        }
+
+        now += PLAY_GAP;
+        visits.change(2, APPEARANCE);
+        second.play_with_pet("two", now);
+        assert!(happy_pets(&mut news).is_empty(), "it is at home");
+    }
+
+    #[test]
+    fn nobody_floods_others_with_happy_pets() {
+        let visits = visits();
+        let visit = enter(&visits, 1, "one");
+        let other = enter(&visits, 2, "two");
+        for user_id in [1, 2] {
+            visits.change(user_id, with_pet(None));
+        }
+        let (_, _, mut news) = visits.watch();
+        let mut times_at_once = |now| {
+            // More pets do not mean more news.
+            for _ in 0..50 {
+                visit.play_with_pet("one", now);
+                visit.play_with_pet("two", now);
+            }
+            happy_pets(&mut news).len()
+        };
+        let now = Instant::now();
+        assert_eq!(times_at_once(now), 2);
+        assert_eq!(times_at_once(now + PLAY_GAP - MILLISECOND), 0);
+        assert_eq!(times_at_once(now + PLAY_GAP), 1);
+
+        // Nobody has to wait for a pet before they can walk or play an emote.
+        drop(other);
+        assert_eq!(steps_at_once(&visit, now), 3);
+        visit.emote(Emote::Wave, now);
+        let is_emote = |news: News| matches!(news, News::Emoted { .. });
+        assert!(std::iter::from_fn(|| news.try_recv().ok()).any(is_emote));
     }
 
     /// Who was hit since the last time, or nobody for each attack that has missed.

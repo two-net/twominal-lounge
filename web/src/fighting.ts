@@ -79,6 +79,11 @@ export class Moves {
     this.#since.delete(move)
   }
 
+  /** Whether there is nothing that the avatar does in a fight. */
+  get isOver(): boolean {
+    return !this.#since.size
+  }
+
   /** Lets time pass. */
   proceed(ms: number) {
     for (const [move, since] of this.#since) {
@@ -89,7 +94,7 @@ export class Moves {
 
   /** What the avatar looks like, and how it moves as a whole, unless it does nothing. */
   animate(): Animation | undefined {
-    if (!this.#since.size) return
+    if (this.isOver) return
     const [fall, getUp] = [this.#since.get('fall'), this.#part('get_up')]
     if (fall !== undefined || getUp !== undefined) {
       const down = fall === undefined ? 1 - getUp! : Math.min(fall / durations.fall, 1)

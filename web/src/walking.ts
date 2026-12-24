@@ -1,3 +1,4 @@
+import type { NamedPet } from './appearance'
 import { EMOTE_MS, type Emote } from './emotes'
 import { Fighter, Moves, type Condition } from './fighting'
 import {
@@ -9,20 +10,9 @@ import {
   type Facing,
   type Tile,
 } from './map'
+import { Mover, type Spot } from './mover'
+import { Pet } from './pets'
 import { GAIN_MS, LEVEL_UP_MS, Moment } from './training'
-
-/**
- * Where someone is, or will be at the end of the step that they are taking. Whoever is
- * on a seat is sitting (MAP-7).
- */
-export interface Spot extends Tile {
-  facing: Facing
-}
-
-// The service has the same times in `src/map.rs` and `src/visits.rs`, and refuses
-// anyone who is faster.
-const STEP_MS = 200
-const TURN_MS = 100
 
 /** How long it takes until the next emote can begin. The service has this too. */
 const EMOTE_GAP_MS = 500
@@ -36,18 +26,8 @@ const MAX_FRAME_MS = 100
 /** Someone further behind than this jumps to where they are. */
 const MAX_STEPS_BEHIND = 10
 
-/** How long the legs keep moving while the next step is on its way. */
-const PAUSE_MS = 80
-
-/** An avatar on the map. This changes with every frame, so Svelte does not watch it. */
-abstract class Walker {
-  /** Where the avatar is on the screen, in tiles. */
-  x: number
-  y: number
-  facing: Facing
-  /** How far the avatar has walked, in tiles. */
-  distance = 0
-  isWalking = false
+/** An avatar on the map. */
+export abstract class Walker extends Mover {
   /** What the avatar plays at the moment. */
   emote: Emote | undefined
   /** How long it has been playing that. */
@@ -58,51 +38,32 @@ abstract class Walker {
   readonly moves = new Moves()
   /** The new level that this person celebrates. Nothing else that they do ends this. */
   readonly newLevel = new Moment<number>(LEVEL_UP_MS)
-  /** The step in progress, or the last one. */
-  #from: Tile
-  #to: Tile
-  /** How long this step takes, and how much of that is left. */
-  #duration = 1
-  #left = 0
-
-  constructor({ x, y, facing }: Spot) {
-    this.x = x
-    this.y = y
-    this.facing = facing
-    this.#from = this.#to = { x, y }
-  }
+  /** The pet that follows this person, if one is out (PET-4). */
+  pet: Pet | undefined
 
   /** Lets time pass. */
   abstract advance(ms: number): void
 
   /** Whether the avatar has arrived on a seat. */
   get isSitting() {
-    return !this.isMoving && seatFacing(this.#to) !== undefined
+    return !this.isMoving && seatFacing(this.at) !== undefined
   }
 
-  protected get isBusy() {
-    return this.#left > 0
+  /** Whether the avatar only stands or sits there. */
+  get isStill() {
+    return !this.isBusy && !this.emote && this.moves.isOver
   }
 
-  /** Begins a step, or a turn if the spot is on the same tile. This ends an emote. */
-  protected begin(spot: Spot) {
+  /** Brings a pet, or sends it home (PET-1). One that is out already stays where it is. */
+  bring(pet: NamedPet | null) {
+    if (pet && this.pet?.kind === pet.kind) this.pet.name = pet.name
+    else this.pet = pet ? new Pet(pet, this) : undefined
+  }
+
+  /** This also ends an emote. */
+  protected override begin(spot: Spot) {
     this.emote = undefined
-    this.facing = spot.facing
-    this.#from = this.#to
-    this.#to = { x: spot.x, y: spot.y }
-    const length = this.#length()
-    this.#duration = this.#left = length ? length * STEP_MS : TURN_MS
-  }
-
-  /** Goes on with the step in progress, and returns the time that is left after it. */
-  protected proceed(ms: number): number {
-    const used = Math.min(ms, this.#left)
-    this.#left -= used
-    this.distance += (used / this.#duration) * this.#length()
-    const part = 1 - this.#left / this.#duration
-    this.x = this.#from.x + (this.#to.x - this.#from.x) * part
-    this.y = this.#from.y + (this.#to.y - this.#from.y) * part
-    return ms - used
+    super.begin(spot)
   }
 
   /** Plays an emote from the start. */
@@ -134,6 +95,7 @@ abstract class Walker {
   levelUp(level: number, condition: Condition) {
     this.fighter.receive(condition)
     this.newLevel.begin(level)
+    this.pet?.celebrate()
     if (!this.isBusy && !this.fighter.isKnockedOut) this.play('cheer')
   }
 
@@ -152,22 +114,9 @@ abstract class Walker {
     }
   }
 
-  protected jump({ x, y, facing }: Spot) {
+  protected override jump(spot: Spot) {
     this.emote = undefined
-    this.x = x
-    this.y = y
-    this.facing = facing
-    this.#from = this.#to = { x, y }
-    this.#left = 0
-  }
-
-  /** Whether the step in progress leads somewhere, unlike a turn. */
-  protected get isMoving() {
-    return this.isBusy && this.#length() > 0
-  }
-
-  #length() {
-    return Math.hypot(this.#to.x - this.#from.x, this.#to.y - this.#from.y)
+    super.jump(spot)
   }
 }
 
@@ -179,6 +128,8 @@ export interface Surroundings {
   emote(emote: Emote): void
   /** Tells the service about an attack. */
   attack(): void
+  /** Plays with a pet near the user, if there is one. */
+  playWithPet(): void
   /** Whether the user can attack anything where they are, unless they are knocked out. */
   canFight(): boolean
   /** The shortest time between two attacks. */
@@ -217,8 +168,8 @@ export class Me extends Walker {
   /** The way to the spot that the user has clicked, or to `#target`. */
   #path: Tile[] = []
   #target: Target | undefined
-  /** Whether the user wants to sit down after this step. */
-  #wantsSeat = false
+  /** Whether the user wants to sit down or play with a pet after this step. */
+  #wantsToInteract = false
   /** Where the avatar has sat down from. */
   #besideSeat: Tile
   /** What the user wants to play as soon as the avatar stands still or sits. */
@@ -288,9 +239,12 @@ export class Me extends Walker {
     this.#target = { find, onend }
   }
 
-  /** Sits down, if there is a free seat beside the avatar (MAP-7). */
+  /**
+   * Sits down, if there is a free seat beside the avatar (MAP-7). Otherwise, this plays with a
+   * pet that is near (PET-5).
+   */
   interact() {
-    this.#wantsSeat = true
+    this.#wantsToInteract = true
   }
 
   /** Plays an emote (ANI-2). Whoever keeps walking does not get to it. */
@@ -335,6 +289,7 @@ export class Me extends Walker {
     this.proceedFight(ms)
     this.gained.advance(ms)
     this.#fight(ms)
+    this.pet?.advance(ms, this)
   }
 
   /** Attacks if the user wants to, also on the way to somewhere. */
@@ -358,11 +313,12 @@ export class Me extends Walker {
       // Keys that are still down work again after getting up.
       this.#stop()
       this.#pressed = this.#nextEmote = undefined
-      this.#wantsSeat = false
+      this.#wantsToInteract = false
       return
     }
-    const seat = this.#wantsSeat ? this.#seat() : undefined
-    this.#wantsSeat = false
+    const seat = this.#wantsToInteract ? this.#seat() : undefined
+    if (this.#wantsToInteract && !seat) this.#surroundings.playWithPet()
+    this.#wantsToInteract = false
     if (seat) {
       this.#besideSeat = this.#spot
       // Keys that are still down would make the avatar stand up again.
@@ -458,7 +414,6 @@ export class Other extends Walker {
   #last: Spot
   /** The steps that the avatar still has to take, and what it plays in between. */
   #waiting: (Spot | Emote | 'attack')[] = []
-  #stoodFor = PAUSE_MS
 
   constructor(spot: Spot) {
     super(spot)
@@ -517,7 +472,7 @@ export class Other extends Walker {
       this.begin(next)
       left = this.proceed(left)
     }
-    this.#stoodFor = this.isMoving ? 0 : this.#stoodFor + ms
-    this.isWalking = this.#stoodFor < PAUSE_MS
+    this.settle(ms)
+    this.pet?.advance(ms, this)
   }
 }

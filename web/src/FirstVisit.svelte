@@ -12,6 +12,7 @@
   const given = randomLook()
   let look = $state({ ...given })
   let pet = $state<PetKind>()
+  let petNames = $state<Partial<Record<PetKind, string | null>>>({})
   let step = $state<'avatar' | 'pet'>('avatar')
   let isBusy = $state(false)
   /** Why it did not work. */
@@ -26,7 +27,8 @@
     if (isBusy) return
     isBusy = true
     problem = ''
-    const result = await post('/appearance', { look, pet })
+    const chosen = pet && { kind: pet, name: petNames[pet] ?? '' }
+    const result = await post('/appearance', { look, pet: chosen })
     problem = result.problem
     isBusy = false
     if (!problem) live.arrive()
@@ -59,10 +61,10 @@
   {:else}
     <h2 tabindex="-1" {@attach focus}>Choose a pet</h2>
     <p>
-      It keeps you company in the lounge. You can change it later. Skip this step to come without a
-      pet.
+      It follows you around the lounge. You can change it and its name later. Skip this step to come
+      without a pet.
     </p>
-    <PetPicker bind:pet />
+    <PetPicker bind:pet bind:petNames />
     <p role="alert">{problem}</p>
     <div class="buttons">
       <button disabled={isBusy}>{live.needsDeviceCheck ? 'Next' : 'Enter the lounge'}</button>

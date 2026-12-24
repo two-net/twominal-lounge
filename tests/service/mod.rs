@@ -345,12 +345,13 @@ pub async fn next(connection: &mut LiveConnection) -> Value {
 }
 
 /// Whether a message is only about someone who enters, changes, moves, plays an emote,
-/// attacks, gets EXP or leaves, about a door, or about who can hear each other.
+/// attacks, gets EXP or leaves, about a pet, about a door, or about who can hear each other.
 pub fn is_news(message: &Value) -> bool {
     let news = [
         "person",
         "moved",
         "emoted",
+        "pet_happy",
         "attacked",
         "leveled_up",
         "progress",

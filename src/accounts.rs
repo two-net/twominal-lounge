@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 use jiff::Timestamp;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use toasty::{Db, Json, Transaction};
 use tokio::sync::{Semaphore, broadcast};
@@ -20,7 +21,9 @@ use crate::cleanup::days_before;
 use crate::config::{Config, is_username};
 use crate::database::has_code;
 use crate::limit::Limit;
-use crate::models::{Appearance, Block, Message, Pet, PushToTalk, Settings, SignIn, User};
+use crate::models::{
+    Appearance, Block, Look, Message, NamedPet, Pet, PetKind, PushToTalk, Settings, SignIn, User,
+};
 
 /// Characters, not bytes (ACC-3).
 const MIN_PASSWORD_CHARS: usize = 12;
@@ -38,6 +41,9 @@ const MAX_SIGN_UPS: usize = 20;
 
 /// More than the longest name that browsers have for a key.
 const MAX_KEY_LENGTH: usize = 32;
+
+/// Characters, not bytes (PET-3).
+const MAX_PET_NAME_CHARS: usize = 20;
 
 /// Sign-outs that a busy connection can catch up on. One that misses more looks
 /// in the database instead.
@@ -128,12 +134,28 @@ pub struct SignedIn {
     pub recovery_code: Option<RecoveryCode>,
 }
 
+/// How a user wants to appear to others.
+#[derive(Deserialize)]
+pub struct Choice {
+    look: Look,
+    /// The pet to bring. All others go home, or stay there.
+    pet: Option<PetChoice>,
+}
+
+#[derive(Deserialize)]
+struct PetChoice {
+    kind: PetKind,
+    /// Without this, the pet keeps the name that it has. An empty one takes the name away.
+    name: Option<String>,
+}
+
 /// Why someone cannot do something with an account or in the chat, ready to show to them.
 #[derive(Debug)]
 pub enum Refusal {
     InvalidUsername,
     InvalidPassword,
     InvalidKey,
+    InvalidPetName,
     UsernameTaken,
     WrongPassword,
     /// From someone who is signed in already.
@@ -163,6 +185,7 @@ impl Display for Refusal {
             }
             Self::InvalidPassword => "A password has at least 12 characters.",
             Self::InvalidKey => "This key does not work here. Choose another one.",
+            Self::InvalidPetName => "The name of a pet has at most 20 characters.",
             Self::UsernameTaken => "This username is taken. Choose another one.",
             // The same for a name that nobody has.
             Self::WrongPassword => "The username or the password is wrong.",
@@ -454,32 +477,38 @@ impl Accounts {
         Ok(())
     }
 
-    /// How a user appears to others. Empty until they have been through the steps
-    /// before the first visit (ACC-5).
-    pub async fn appearance(&self, user: &User) -> toasty::Result<Option<Appearance>> {
+    /// How a user appears to others, and all pets that they have ever had out. Empty until they
+    /// have been through the steps before the first visit (ACC-5).
+    pub async fn appearance(
+        &self,
+        user: &User,
+    ) -> toasty::Result<Option<(Appearance, Vec<NamedPet>)>> {
         let Some(Json(look)) = user.look else {
             return Ok(None);
         };
-        let pet = Pet::filter_by_owner_id(user.id)
-            .filter(Pet::fields().is_out().eq(true))
-            .first()
+        let pets = Pet::filter_by_owner_id(user.id)
             .exec(&mut self.db.clone())
             .await?;
-        let pet = pet.map(|pet| pet.kind);
-        Ok(Some(Appearance { look, pet }))
+        let out = pets.iter().position(|pet| pet.is_out);
+        let pets: Vec<_> = pets.into_iter().map(NamedPet::from).collect();
+        let pet = out.map(|index| pets[index].clone());
+        Ok(Some((Appearance { look, pet }, pets)))
     }
 
-    /// Changes how the user of a device appears to others, and returns who that
-    /// is. The first time, this lets them into the lounge.
+    /// Changes how the user of a device appears to others. Returns who that is, and how they
+    /// appear now. The first time, this lets them into the lounge.
     pub async fn set_appearance(
         &self,
         token: &Token,
-        appearance: Appearance,
-    ) -> Result<u64, Refusal> {
+        Choice { look, pet }: Choice,
+    ) -> Result<(u64, Appearance), Refusal> {
+        let pet = match pet {
+            Some(PetChoice { kind, name }) => Some((kind, name.map(pet_name).transpose()?)),
+            None => None,
+        };
         let Some(User { id, .. }) = self.resume(token).await? else {
             return Err(Refusal::SignedOut);
         };
-        let Appearance { look, pet } = appearance;
 
         let mut db = self.db.clone();
         let mut transaction = db.transaction().await?;
@@ -498,26 +527,33 @@ impl Accounts {
             .is_out(false)
             .exec(&mut transaction)
             .await?;
-        if let Some(kind) = pet {
+        let mut out = None;
+        if let Some((kind, new_name)) = pet {
             let same_kind = || Pet::filter_by_owner_id_and_kind(id, kind);
-            match same_kind().first().exec(&mut transaction).await? {
-                Some(_) => {
-                    let update = same_kind().update().is_out(true);
+            let name = match same_kind().first().exec(&mut transaction).await? {
+                Some(pet) => {
+                    let name = new_name.unwrap_or(pet.name);
+                    let update = same_kind().update().is_out(true).name(name.clone());
                     update.exec(&mut transaction).await?;
+                    name
                 }
                 None => {
+                    let name = new_name.flatten();
                     toasty::create!(Pet {
                         owner_id: id,
                         kind: kind,
+                        name: name.clone(),
                         is_out: true,
                     })
                     .exec(&mut transaction)
                     .await?;
+                    name
                 }
-            }
+            };
+            out = Some(NamedPet { kind, name });
         }
         transaction.commit().await?;
-        Ok(id)
+        Ok((id, Appearance { look, pet: out }))
     }
 
     /// Turns Do not disturb on or off for the user of a device, and returns who that is.
@@ -689,6 +725,18 @@ fn check_password(password: &str) -> Result<(), Refusal> {
     }
 }
 
+/// The name of a pet as others see it, if there is anything left of it (PET-3).
+fn pet_name(text: String) -> Result<Option<String>, Refusal> {
+    // Nobody can see these, and PostgreSQL cannot store all of them.
+    let text: String = text.chars().filter(|c| !c.is_control()).collect();
+    let name = text.trim();
+    match name.chars().count() {
+        0 => Ok(None),
+        1..=MAX_PET_NAME_CHARS => Ok(Some(name.to_owned())),
+        _ => Err(Refusal::InvalidPetName),
+    }
+}
+
 /// Reads an account as it is now, and keeps others from changing it until the
 /// transaction ends.
 pub async fn lock(transaction: &mut Transaction<'_>, user_id: u64) -> toasty::Result<Option<User>> {
@@ -720,6 +768,24 @@ async fn add_sign_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pet_name_has_up_to_20_characters() {
+        for text in ["", " ", "\t\r\n", "\0"] {
+            assert!(matches!(pet_name(text.to_owned()), Ok(None)), "{text:?}");
+        }
+        for letter in ["x", "é", "🦉"] {
+            assert_eq!(pet_name(letter.to_owned()).unwrap().unwrap(), letter);
+            let longest = letter.repeat(MAX_PET_NAME_CHARS);
+            // What is around it does not count, and neither does what nobody can see.
+            let name = pet_name(format!(" \u{7}{longest}\n")).unwrap();
+            assert_eq!(name, Some(longest.clone()));
+            let refusal = pet_name(format!("{longest}{letter}")).unwrap_err();
+            assert!(matches!(refusal, Refusal::InvalidPetName), "{refusal:?}");
+        }
+        let name = pet_name("<b>Sir Fox</b>".to_owned()).unwrap();
+        assert_eq!(name.as_deref(), Some("<b>Sir Fox</b>"));
+    }
 
     #[test]
     fn a_recovery_code_is_easy_to_write_down() {

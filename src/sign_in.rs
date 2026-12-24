@@ -146,6 +146,7 @@ impl IntoResponse for Refusal {
             Self::InvalidUsername
             | Self::InvalidPassword
             | Self::InvalidKey
+            | Self::InvalidPetName
             | Self::InvalidMessage
             | Self::OwnUsername => StatusCode::UNPROCESSABLE_ENTITY,
             Self::UsernameTaken | Self::NobodyNearby | Self::NotInLounge => StatusCode::CONFLICT,

@@ -1,7 +1,14 @@
 /** How a user appears to everyone in the lounge. See `src/models.rs`. */
 export interface Appearance {
   look: Look
-  pet: PetKind | null
+  /** The pet that is out, if there is one. */
+  pet: NamedPet | null
+}
+
+export interface NamedPet {
+  kind: PetKind
+  /** Empty until the owner gives it one. */
+  name: string | null
 }
 
 export interface Look {
@@ -74,6 +81,9 @@ export const pets = {
   hedgehog: { label: 'Hedgehog' },
   duck: { label: 'Duck' },
 }
+
+/** The most characters in the name of a pet. The service checks this too. */
+export const MAX_PET_NAME = 20
 
 export type Skin = keyof typeof skins
 export type Hair = keyof typeof hairs

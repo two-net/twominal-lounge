@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { pets } from './appearance'
   import CameraTiles from './CameraTiles.svelte'
   import ChangeAppearance from './ChangeAppearance.svelte'
   import ChatPanel from './ChatPanel.svelte'
@@ -7,9 +8,10 @@
   import { drawLock, margin } from './furniture'
   import { ATTACK_KEY, CHAT_KEY, emoteKeys, INTERACT_KEY, walkKeys } from './keys'
   import { live, type Person } from './live.svelte'
-  import { character, doorways, height, isDummy, isFree, map, width } from './map'
+  import { character, doorways, height, isDummy, isFree, map, width, type Tile } from './map'
   import MeetingRoom from './MeetingRoom.svelte'
   import PeopleList from './PeopleList.svelte'
+  import type { Pet } from './pets'
   import { post } from './post'
   import Settings from './Settings.svelte'
   import ShareNotice from './ShareNotice.svelte'
@@ -38,6 +40,9 @@
     training_room: ['#d3e3cc', '#cadcc2'],
   } as const
 
+  /** How far down on their tile the feet of everyone are. */
+  const FEET = 0.8
+
   /** One step with each leg, and a moment with both feet on the ground in between. */
   const gait: Stride[] = [1, 0, -1, 0]
 
@@ -63,6 +68,10 @@
   let camera = { x: 0, y: 0 }
   /** The exact size of a tile on the page. */
   let tileSize = TILE
+  /** The pets on the screen and their owners. The last one is in front of the others. */
+  let visiblePets: { owner: string; pet: Pet }[] = []
+  /** Where the pointer is on the map, if it is there. */
+  let pointer: { x: number; y: number } | undefined
 
   /** The live connection notices when it worked. */
   async function signOut() {
@@ -172,11 +181,30 @@
   }
 
   function click(event: PointerEvent) {
+    // A finger does not move there first.
+    point(event)
     if (event.button !== 0) return
+    const { x, y } = onMap(event.offsetX, event.offsetY)
+    const pointed = petAt(x, y)
+    if (pointed) return live.playWithPet(pointed.owner)
     walkNews = ''
-    live.walker?.walkTo({
-      x: Math.floor(camera.x + event.offsetX / tileSize),
-      y: Math.floor(camera.y + event.offsetY / tileSize),
+    live.walker?.walkTo({ x: Math.floor(x), y: Math.floor(y) })
+  }
+
+  function point(event: PointerEvent) {
+    pointer = { x: event.offsetX, y: event.offsetY }
+  }
+
+  /** The place on the map that is somewhere on the page, in tiles. */
+  function onMap(x: number, y: number) {
+    return { x: camera.x + x / tileSize, y: camera.y + y / tileSize }
+  }
+
+  /** The pet at a place on the map, in tiles. If there is more than one, it is the one in front. */
+  function petAt(x: number, y: number) {
+    return visiblePets.findLast(({ pet }) => {
+      const [across, up] = [x - pet.x - 0.5, pet.y + FEET - y]
+      return Math.abs(across) < 0.4 && up > -0.06 && up < 0.76
     })
   }
 
@@ -235,19 +263,33 @@
       context.stroke()
     }
 
+    /** Whether any of what is around a place on the map is on the screen, in tiles. */
+    const isVisible = ({ x, y }: Tile, aside: number, above: number) =>
+      x >= left - aside && x <= right + aside && y >= top - 1 && y <= bottom + above
     const visible: { person: Person; walker: Me | Other }[] = []
+    /** Everyone who can be behind furniture or in front of it. */
+    const standing: { owner: string; pet?: Pet; y: number; draw: () => void }[] = []
     for (const person of live.people) {
-      const walker = person.username === live.username ? me : live.others.get(person.username)
+      const { username: owner } = person
+      const walker = owner === live.username ? me : live.others.get(owner)
       if (!walker) continue
-      const { x, y } = walker
+      const { pet } = walker
+      // Its name can be wider than the pet, but only shows while someone points at it.
+      if (pet && isVisible(pet, 1, 2)) {
+        standing.push({ owner, pet, y: pet.y, draw: () => drawPet(pet) })
+      }
       // The label is wider than the avatar and stands above it, and a bubble above that.
-      if (x < left - 3 || x > right + 3 || y < top - 1 || y > bottom + 4) continue
+      if (!isVisible(walker, 3, 4)) continue
       visible.push({ person, walker })
+      standing.push({ owner, y: walker.y, draw: () => drawPerson(person, walker) })
     }
     // Whoever is further down is in front. Names keep the order from changing.
+    const inOrder = (a: string, b: string) => (a === b ? 0 : a < b ? -1 : 1)
+    standing.sort((a, b) => a.y - b.y || inOrder(a.owner, b.owner))
     visible.sort(
-      (a, b) => a.walker.y - b.walker.y || (a.person.username < b.person.username ? -1 : 1),
+      (a, b) => a.walker.y - b.walker.y || inOrder(a.person.username, b.person.username),
     )
+    visiblePets = standing.flatMap(({ owner, pet }) => (pet ? [{ owner, pet }] : []))
 
     let next = 0
     for (let y = top; y <= bottom + 1; y++) {
@@ -264,23 +306,7 @@
         if (Math.max(outside, inside.y) !== y || !live.doors.has(room)) continue
         context.drawImage(sprites.door(), ...place(x - margin.side, y - margin.top))
       }
-      for (; next < visible.length && visible[next]!.walker.y < y + 0.5; next++) {
-        const { person, walker } = visible[next]!
-        const { facing, isSitting, emote, emoteMs } = walker
-        const isWalking = walker.isWalking && !isSitting
-        const stride = isWalking ? gait[Math.floor(walker.distance * 2.5) % gait.length]! : 0
-        // Everyone breathes at a moment of their own.
-        const breath = isWalking ? 1 : 1 + 0.015 * Math.sin(now / 450 + phase(person.username))
-        const [avatarX, avatarY] = place(walker.x + 0.5, walker.y + 0.8)
-        const fight = walker.moves.animate()
-        const action = { facing, stride, isSitting, emote, emoteMs, fight }
-        const newLevel = walker.newLevel.now
-        if (newLevel) drawLevelUp(context, avatarX, avatarY, tile, newLevel.part)
-        sprites.drawAvatar(context, person.look, action, avatarX, avatarY, breath)
-        if (!isSitting) continue
-        const front = sprites.furniture(walker.x, walker.y, true)
-        context.drawImage(front, ...place(walker.x - margin.side, walker.y - margin.top))
-      }
+      for (; next < standing.length && standing[next]!.y < y + 0.5; next++) standing[next]!.draw()
     }
 
     /** What is above the labels, or the label of someone else could hide it. */
@@ -322,7 +348,42 @@
       const newLevel = walker.newLevel.now
       if (newLevel) cheer(`Level ${newLevel.value}!`, 1.4, newLevel.part, x, y)
     }
+    for (const { pet } of visiblePets) {
+      above.push(() => pet.drawMood(context, ...place(pet.x + 0.5, pet.y + FEET), tile, now))
+    }
+    const spot = pointer && onMap(pointer.x, pointer.y)
+    const pointed = spot && petAt(spot.x, spot.y)
+    mapElement.style.cursor = pointed ? 'pointer' : ''
+    if (pointed) {
+      const { pet } = pointed
+      const label = sprites.petLabel(pet.name ?? pets[pet.kind].label)
+      const [x, y] = place(pet.x + 0.5, pet.y + FEET - 0.85)
+      above.push(() => {
+        context.drawImage(label, Math.round(x - label.width / 2), y - label.height)
+      })
+    }
     for (const drawAbove of above) drawAbove()
+
+    function drawPet(pet: Pet) {
+      sprites.drawPet(context, pet.kind, pet.pose(now), ...place(pet.x + 0.5, pet.y + FEET))
+    }
+
+    function drawPerson(person: Person, walker: Me | Other) {
+      const { facing, isSitting, emote, emoteMs } = walker
+      const isWalking = walker.isWalking && !isSitting
+      const stride = isWalking ? gait[Math.floor(walker.distance * 2.5) % gait.length]! : 0
+      // Everyone breathes at a moment of their own.
+      const breath = isWalking ? 1 : 1 + 0.015 * Math.sin(now / 450 + phase(person.username))
+      const [avatarX, avatarY] = place(walker.x + 0.5, walker.y + FEET)
+      const fight = walker.moves.animate()
+      const action = { facing, stride, isSitting, emote, emoteMs, fight }
+      const newLevel = walker.newLevel.now
+      if (newLevel) drawLevelUp(context, avatarX, avatarY, tile, newLevel.part)
+      sprites.drawAvatar(context, person.look, action, avatarX, avatarY, breath)
+      if (!isSitting) return
+      const front = sprites.furniture(walker.x, walker.y, true)
+      context.drawImage(front, ...place(walker.x - margin.side, walker.y - margin.top))
+    }
 
     /** Lets a few words rise from `y`, and returns where there is room above them. */
     function cheer(text: string, scale: number, part: number, x: number, y: number): number {
@@ -407,11 +468,13 @@
           class="map"
           tabindex="0"
           role="application"
-          aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D. Press E beside a chair or sofa to sit, and at a locked door to knock. Press T to chat. Press F to attack someone in front of you, just for fun, or a dummy in the training room to earn EXP. Emotes: {emoteHint}."
+          aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D. Press E beside a chair or sofa to sit, at a locked door to knock, and beside a pet to play with it. Press T to chat. Press F to attack someone in front of you, just for fun, or a dummy in the training room to earn EXP. Emotes: {emoteHint}."
           onkeydown={press}
           onkeyup={release}
           onblur={() => live.walker?.releaseAll()}
           onpointerdown={click}
+          onpointermove={point}
+          onpointerleave={() => (pointer = undefined)}
           {@attach (element) => {
             mapElement = element
             mapElement.focus()
@@ -459,7 +522,8 @@
     {/if}
     <p>
       Walk with the arrow keys or W, A, S and D, or click a spot on the map. Press E beside a chair
-      or sofa to sit, and at a locked door to knock. Press T to chat.
+      or sofa to sit, at a locked door to knock, and beside a pet to play with it. You can also
+      click any pet, or point at it to see its name. Press T to chat.
     </p>
     <p>
       Press F to attack someone in front of you, just for fun. A shield marks those who are out of

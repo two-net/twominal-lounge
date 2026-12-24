@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Appearance } from './appearance'
   import AvatarPicker from './AvatarPicker.svelte'
+  import { live } from './live.svelte'
   import PetPicker from './PetPicker.svelte'
   import { post } from './post'
 
@@ -13,7 +14,8 @@
 
   // Only the start: what is chosen here must not change while the dialog is open.
   // svelte-ignore state_referenced_locally
-  let { look, pet } = $state({ look: { ...current.look }, pet: current.pet })
+  let { look, pet } = $state({ look: { ...current.look }, pet: current.pet?.kind ?? null })
+  let petNames = $state({ ...live.petNames })
   let isBusy = $state(false)
   /** Why it did not work. */
   let problem = $state('')
@@ -25,7 +27,9 @@
     if (isBusy) return
     isBusy = true
     problem = ''
-    const result = await post('/appearance', { look, pet })
+    // Without a name, the pet keeps the one that it has.
+    const name = part === 'pet' && pet ? (petNames[pet] ?? '') : undefined
+    const result = await post('/appearance', { look, pet: pet && { kind: pet, name } })
     problem = result.problem
     isBusy = false
     if (!problem) dialog.close()
@@ -46,7 +50,7 @@
     {#if part === 'avatar'}
       <AvatarPicker bind:look />
     {:else}
-      <PetPicker bind:pet canHaveNone />
+      <PetPicker bind:pet bind:petNames canHaveNone />
     {/if}
     <p role="alert">{problem}</p>
     <div class="buttons">

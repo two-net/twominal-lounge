@@ -1,6 +1,6 @@
 import { SvelteMap } from 'svelte/reactivity'
 import { Activity } from './activity'
-import type { Appearance } from './appearance'
+import type { Appearance, NamedPet, PetKind } from './appearance'
 import { Chat, type Deletion, type Delivery } from './chat.svelte'
 import type { Emote } from './emotes'
 import type { Condition, Hit } from './fighting'
@@ -14,12 +14,13 @@ import {
   type Tile,
 } from './map'
 import { Marks, type Action, type Marked } from './marks.svelte'
+import type { Spot } from './mover'
 import { ShareOverlay } from './overlay.svelte'
 import type { PersonStatus } from './status'
 import { recall, remember } from './storage'
 import { Dummy, type DummyState, type Progress } from './training'
 import { Voice, type Connection, type PushToTalk, type VoiceSettings } from './voice.svelte'
-import { Me, Other, type Spot, type WalkEnd } from './walking'
+import { Me, Other, type WalkEnd } from './walking'
 
 /** The settings that the service sends to its apps. See `src/live.rs`. */
 export interface AppSettings {
@@ -52,6 +53,7 @@ type ServiceMessage =
       settings: AppSettings
       push_to_talk: PushToTalk
       progress: Progress
+      pets: NamedPet[]
       people: (Person & Condition & Spot)[]
       doors: Door[]
       dummies: DummyState[]
@@ -59,6 +61,7 @@ type ServiceMessage =
   | ({ type: 'person' } & Person & Condition & Spot)
   | ({ type: 'moved'; username: string } & Spot)
   | { type: 'emoted'; username: string; emote: Emote }
+  | { type: 'pet_happy'; username: string }
   | { type: 'attacked'; username: string; hit: Hit | DummyState | null }
   | ({ type: 'leveled_up'; username: string; level: number } & Condition)
   | ({ type: 'progress' } & Progress)
@@ -94,6 +97,9 @@ type Status =
    * (ACC-7).
    */
   | 'entered_elsewhere'
+
+/** How near a pet has to be to play with it with a key, in tiles. This has all tiles around. */
+const PLAY_REACH = 1.5
 
 /** Whether the test of the devices is `'due'` or `'done'` on this device. */
 const DEVICE_CHECK = 'device_check'
@@ -134,6 +140,8 @@ class Live {
   isLetIn = $derived(this.#knock?.is_let_in ?? false)
   /** The level and the EXP of the user. Set from the first time that they are in the lounge. */
   progress = $state.raw<Progress>()
+  /** The names of the user's own pets, also of those at home. */
+  petNames = $state.raw<Partial<Record<PetKind, string | null>>>({})
   /** The last level that the user has reached during this visit. */
   newLevel = $state<number>()
   /** Where the user of this app is. */
@@ -267,16 +275,16 @@ class Live {
             this.areas.delete(username)
           }
         }
-        for (const person of message.people) {
-          this.#place(person.username, person)
-          this.#walkerOf(person.username)?.fighter.receive(person)
+        // If this comes again during a visit, the service does not know the latest.
+        if (this.status !== 'connected') {
+          this.voice.setPushToTalk(message.push_to_talk)
+          this.petNames = Object.fromEntries(message.pets.map(({ kind, name }) => [kind, name]))
         }
+        for (const person of message.people) this.#show(person)
         this.doors.clear()
         for (const door of message.doors) this.doors.set(door.room, door)
         for (const dummy of this.dummies) dummy.receive({ health: 1, returns_in_ms: 0 })
         for (const state of message.dummies) this.dummyAt(state)?.receive(state)
-        // If this comes again during a visit, the service does not know the latest.
-        if (this.status !== 'connected') this.voice.setPushToTalk(message.push_to_talk)
         this.status = 'connected'
         this.marks.forget()
         this.voice.open(message.settings.voice)
@@ -284,8 +292,7 @@ class Live {
         break
       case 'person':
         this.people = [...this.#without(message.username), message]
-        this.#place(message.username, message)
-        this.#walkerOf(message.username)?.fighter.receive(message)
+        this.#show(message)
         // Nobody should be heard or seen who may have left their desk (STA-1).
         if (message.username === this.username && message.status === 'away') {
           this.voice.mute('Your microphone was muted because you were away.')
@@ -299,8 +306,11 @@ class Live {
         // The avatar of the user plays it already.
         this.others.get(message.username)?.react(message.emote)
         break
+      case 'pet_happy':
+        this.#walkerOf(message.username)?.pet?.play()
+        break
       case 'attacked':
-        // As above
+        // The avatar of the user shows it already.
         this.others.get(message.username)?.attack()
         this.#walkerOf(message.username)?.fighter.expose()
         if (message.hit) this.#showHit(message.hit, message.username)
@@ -396,6 +406,11 @@ class Live {
     this.#send({ type: 'let_in', username })
   }
 
+  /** Plays with the pet of someone. The service then shows it to everyone, and to this app too. */
+  playWithPet(username: string) {
+    this.#send({ type: 'play_with_pet', username })
+  }
+
   /** Keeps the user from being away. Call this whenever they do something (STA-1). */
   noteActivity() {
     this.#activity.note()
@@ -452,6 +467,32 @@ class Live {
     return this.people.filter((person) => person.username !== username)
   }
 
+  /** Shows someone who has entered, or who appears in a new way. */
+  #show(person: Person & Condition & Spot) {
+    const { username, pet } = person
+    this.#place(username, person)
+    const walker = this.#walkerOf(username)
+    walker?.fighter.receive(person)
+    walker?.bring(pet)
+    if (pet && username === this.username) {
+      this.petNames = { ...this.petNames, [pet.kind]: pet.name }
+    }
+  }
+
+  /** Plays with the pet that is nearest to the user, if one is near enough. */
+  #playWithNearestPet() {
+    const { x, y } = this.walker!
+    let nearest: string | undefined
+    let least = PLAY_REACH
+    for (const { username } of this.people) {
+      const pet = this.#walkerOf(username)?.pet
+      if (!pet) continue
+      const distance = Math.hypot(pet.x - x, pet.y - y)
+      if (distance <= least) [nearest, least] = [username, distance]
+    }
+    if (nearest) this.playWithPet(nearest)
+  }
+
   #place(username: string, spot: Spot) {
     this.areas.set(username, areaName(spot))
     if (username === this.username) {
@@ -465,6 +506,7 @@ class Live {
         },
         emote: (emote) => this.#send({ type: 'emote', emote }),
         attack: () => this.#send({ type: 'attack' }),
+        playWithPet: () => this.#playWithNearestPet(),
         canFight: () => {
           const { tile } = this.walker!
           // Whoever presses the key is not away any more, even if the service has not said so yet.
@@ -492,6 +534,7 @@ class Live {
       | 'move'
       | 'emote'
       | 'attack'
+      | 'play_with_pet'
       | 'lock'
       | 'knock'
       | 'let_in'

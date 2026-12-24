@@ -72,11 +72,27 @@ pub struct User {
 }
 
 /// How a user appears to everyone in the lounge.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Appearance {
     pub look: Look,
     /// The pet that is out, if there is one.
-    pub pet: Option<PetKind>,
+    pub pet: Option<NamedPet>,
+}
+
+/// A pet as everyone sees it. Where it is follows from the steps of its owner, so only the apps
+/// know that, see `web/src/pets.ts`. Nothing here ever has to ask, because pets block nobody and
+/// have no part in fights (PET-6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NamedPet {
+    pub kind: PetKind,
+    /// See [`Pet::name`].
+    pub name: Option<String>,
+}
+
+impl From<Pet> for NamedPet {
+    fn from(Pet { kind, name, .. }: Pet) -> Self {
+        Self { kind, name }
+    }
 }
 
 /// How an avatar looks: one ready-made part of each kind, and its colors (MAP-8).

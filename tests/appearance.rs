@@ -46,9 +46,13 @@ const PETS: [&str; 6] = ["cat", "dog", "rabbit", "fox", "hedgehog", "duck"];
 /// Without protection on arrival, what others see of a user does not change with time.
 const CONFIG: &str = "pvp.protect_seconds = 0";
 
-/// What others see of a user who has just entered. Each of the first users has a
-/// tile of their own at the entrance.
+/// What others see of a user who has just entered, and has chosen to appear like this. Each
+/// of the first users has a tile of their own at the entrance.
 fn person(username: &str, user_id: u64, appearance: &Value) -> Value {
+    let mut appearance = appearance.clone();
+    if let Some(pet) = appearance["pet"].as_object_mut() {
+        pet.entry("name").or_insert(Value::Null);
+    }
     json!({
         "username": username,
         "look": appearance["look"],
@@ -71,9 +75,16 @@ fn news(username: &str, user_id: u64, appearance: &Value) -> Value {
     news
 }
 
-fn with_pet(pet: Option<&str>) -> Value {
+/// Someone with a pet that keeps the name it has, if it has one.
+fn with_pet(kind: Option<&str>) -> Value {
     let mut appearance = appearance();
-    appearance["pet"] = json!(pet);
+    appearance["pet"] = kind.map_or(Value::Null, |kind| json!({ "kind": kind }));
+    appearance
+}
+
+fn with_named_pet(kind: &str, name: &str) -> Value {
+    let mut appearance = appearance();
+    appearance["pet"] = json!({ "kind": kind, "name": name });
     appearance
 }
 
@@ -153,7 +164,10 @@ async fn an_appearance_that_is_incomplete_or_unknown_changes_nothing() {
     let mut service = Service::start("incomplete", "").await;
     let device = cookie(&service.sign_up("someone", PASSWORD).await);
 
-    let mut refused = vec![json!({}), json!({ "pet": "cat" }), with_pet(Some("dragon"))];
+    let mut old = appearance();
+    old["pet"] = json!("cat");
+    let cat = json!({ "pet": { "kind": "cat" } });
+    let mut refused = vec![json!({}), cat, old, with_pet(Some("dragon"))];
     for (part, _) in PARTS {
         let mut missing = appearance();
         missing["look"].as_object_mut().unwrap().remove(part);
@@ -203,11 +217,8 @@ async fn a_user_has_one_pet_of_each_kind_and_one_out_at_a_time() {
     let device = service.new_user("someone").await;
     assert!(pets(&mut service.db).await.is_empty());
 
-    service
-        .change_appearance(&device, &with_pet(Some("cat")))
-        .await;
-    let update = Pet::all().update().name(Some("Miso".to_owned()));
-    update.exec(&mut service.db).await.unwrap();
+    let named = with_named_pet("cat", "Miso");
+    service.change_appearance(&device, &named).await;
     let cat = |is_out| (PetKind::Cat, Some("Miso".to_owned()), is_out);
     let dog = |is_out| (PetKind::Dog, None, is_out);
 
@@ -223,7 +234,90 @@ async fn a_user_has_one_pet_of_each_kind_and_one_out_at_a_time() {
         assert_eq!(pets(&mut service.db).await, expected, "{pet:?}");
         let (mut connection, _) = service.connect(&device).await;
         let welcome = next(&mut connection).await;
-        assert_eq!(welcome["people"][0]["pet"], json!(pet));
+        let pet = &welcome["people"][0]["pet"];
+        let is_out = expected.iter().find(|(.., is_out)| *is_out);
+        assert_eq!(pet, &json!(is_out.map(shown)));
+        // The user can still find those at home by their names.
+        let all: Vec<_> = expected.iter().map(shown).collect();
+        let mut pets = welcome["pets"].as_array().unwrap().clone();
+        pets.sort_by_key(|pet| pet["kind"].to_string());
+        assert_eq!(pets, all);
+    }
+}
+
+/// A pet as the apps get it.
+fn shown((kind, name, _): &(PetKind, Option<String>, bool)) -> Value {
+    json!({ "kind": kind, "name": name })
+}
+
+#[tokio::test]
+async fn everyone_learns_the_name_of_a_pet_at_once() {
+    let service = Service::start("pet_name", CONFIG).await;
+    let someone = service.new_user("Someone").await;
+    let other = service.new_user("other").await;
+    let (mut on_other, _) = service.connect(&other).await;
+    assert_eq!(next(&mut on_other).await["type"], "welcome");
+    let (mut connection, _) = service.connect(&someone).await;
+    assert_eq!(next(&mut connection).await["type"], "welcome");
+    next_of_any_kind(&mut on_other).await;
+
+    let owls = "🦉".repeat(20);
+    let mut new_look = with_pet(Some("fox"));
+    new_look["look"]["hair"] = json!("curly");
+    for (choice, name) in [
+        (with_pet(Some("fox")), None),
+        (with_named_pet("fox", "M"), Some("M")),
+        (with_named_pet("fox", &format!(" {owls}\n")), Some(&*owls)),
+        // Another avatar changes nothing about the pet.
+        (new_look, Some(&*owls)),
+        // Swapped, sent home, and out again
+        (with_named_pet("duck", "Sir Quack"), Some("Sir Quack")),
+        (with_pet(None), None),
+        (with_pet(Some("fox")), Some(&*owls)),
+        (with_named_pet("fox", " "), None),
+        (with_pet(Some("duck")), Some("Sir Quack")),
+    ] {
+        let response = service.change_appearance(&someone, &choice).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT, "{choice}");
+        let mut expected = news("Someone", 1, &choice);
+        if !choice["pet"].is_null() {
+            expected["pet"]["name"] = json!(name);
+        }
+        for connection in [&mut on_other, &mut connection] {
+            assert_eq!(next_of_any_kind(connection).await, expected);
+        }
+    }
+
+    // It is still there after everything has started again, on another device too.
+    let service = service.restart().await;
+    service.sign_out(&someone).await;
+    let device = cookie(&service.sign_in("Someone", PASSWORD).await);
+    let (mut connection, _) = service.connect(&device).await;
+    let welcome = next(&mut connection).await;
+    let duck = json!({ "kind": "duck", "name": "Sir Quack" });
+    assert_eq!(welcome["people"][0]["pet"], duck);
+    assert!(welcome["pets"].as_array().unwrap().contains(&duck));
+}
+
+#[tokio::test]
+async fn a_name_that_is_too_long_changes_nothing() {
+    let mut service = Service::start("long_pet_name", "").await;
+    let device = service.new_user("someone").await;
+    let named = with_named_pet("cat", "Miso");
+    service.change_appearance(&device, &named).await;
+    let expected = [(PetKind::Cat, Some("Miso".to_owned()), true)];
+
+    for (kind, letter) in [("cat", "x"), ("cat", "🦉"), ("dog", "é")] {
+        let mut choice = with_named_pet(kind, &letter.repeat(21));
+        choice["look"]["hair"] = json!("curly");
+        let response = service.change_appearance(&device, &choice).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let text = response.text().await.unwrap();
+        assert!(text.contains("at most 20 characters"), "{text}");
+        assert_eq!(pets(&mut service.db).await, expected);
+        let users = User::all().exec(&mut service.db).await.unwrap();
+        let look = json!(users[0].look.as_ref().unwrap().0);
+        assert_eq!(look, appearance()["look"]);
     }
 }
 

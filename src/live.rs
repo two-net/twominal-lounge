@@ -20,7 +20,7 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::sync::{broadcast, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, sleep_until, timeout};
 
-use crate::accounts::{Accounts, Refusal, Token, TokenHash};
+use crate::accounts::{Accounts, Choice, Refusal, Token, TokenHash};
 use crate::chat::{Delivery, Handed};
 use crate::combat::{Condition, Fighting};
 use crate::config::Config;
@@ -30,7 +30,7 @@ use crate::doors::Door;
 use crate::level::Progress;
 use crate::map::Map;
 use crate::marks::{Action, Change};
-use crate::models::{Appearance, PushToTalk, User};
+use crate::models::{Appearance, NamedPet, PushToTalk, User};
 use crate::relay::{self, Command};
 use crate::sign_in;
 use crate::training::{DummyState, Training};
@@ -75,6 +75,11 @@ enum AppMessage {
     },
     /// The user attacks whoever is in front of them, or a dummy (PVP-4).
     Attack,
+    /// The user plays with a pet, which can be their own (PET-5).
+    PlayWithPet {
+        /// Whose pet it is.
+        username: String,
+    },
     /// Locks or unlocks the meeting room that the user is in (MAP-9).
     Lock {
         is_locked: bool,
@@ -148,6 +153,9 @@ enum ServiceMessage<'a> {
         push_to_talk: PushToTalk,
         /// The level and the EXP of the user.
         progress: Progress,
+        /// All pets that the user has ever had out, with their names. These are as they were when
+        /// the device connected too.
+        pets: &'a [NamedPet],
         /// Everyone in the lounge, with the user of this device.
         people: Vec<Person>,
         /// The meeting rooms that are locked. All others are open.
@@ -169,6 +177,11 @@ enum ServiceMessage<'a> {
     Emoted {
         username: String,
         emote: Emote,
+    },
+    /// Someone plays with a pet, and it is happy (PET-5).
+    PetHappy {
+        /// Whose pet it is. This can be the user of this device too.
+        username: String,
     },
     /// Someone attacks. This can be the user of this device too, and so can the one who is hit.
     Attacked {
@@ -331,13 +344,13 @@ impl Live {
 pub async fn change_appearance(
     State(live): State<Live>,
     headers: HeaderMap,
-    Json(appearance): Json<Appearance>,
+    Json(choice): Json<Choice>,
 ) -> Response {
     let Some(token) = sign_in::token(&headers) else {
         return Refusal::SignedOut.into_response();
     };
-    match live.accounts.set_appearance(&token, appearance).await {
-        Ok(user_id) => {
+    match live.accounts.set_appearance(&token, choice).await {
+        Ok((user_id, appearance)) => {
             live.visits.change(user_id, appearance);
             StatusCode::NO_CONTENT.into_response()
         }
@@ -417,8 +430,8 @@ pub async fn connect(
     let cookie = sign_in::keep(&token);
     let connection = upgrade.on_upgrade(move |mut socket| async move {
         let _ = match appearance {
-            Some(appearance) => {
-                let arrival = (user, appearance, blocks);
+            Some((appearance, pets)) => {
+                let arrival = (user, appearance, pets, blocks);
                 run(socket, live, token, arrival, sign_outs).await
             }
             None => say_goodbye(&mut socket, &ServiceMessage::FirstVisit).await,
@@ -432,7 +445,7 @@ async fn run(
     mut socket: WebSocket,
     live: Live,
     token: Token,
-    (user, appearance, blocks): (User, Appearance, HashSet<u64>),
+    (user, appearance, pets, blocks): (User, Appearance, Vec<NamedPet>, HashSet<u64>),
     mut sign_outs: broadcast::Receiver<TokenHash>,
 ) -> Result<(), axum::Error> {
     let username = user.username.clone();
@@ -463,6 +476,7 @@ async fn run(
             settings: live.settings,
             push_to_talk: user.settings.0.push_to_talk(),
             progress,
+            pets: &pets,
             people,
             doors,
             dummies: live.visits.dummies(),
@@ -502,6 +516,9 @@ async fn run(
                         }
                         Some(AppMessage::Emote { emote }) => visit.emote(emote, now),
                         Some(AppMessage::Attack) => visit.attack(now),
+                        Some(AppMessage::PlayWithPet { username }) => {
+                            visit.play_with_pet(&username, now);
+                        }
                         Some(AppMessage::Lock { is_locked }) => visit.set_lock(is_locked, now),
                         Some(AppMessage::Knock) => visit.knock(),
                         Some(AppMessage::LetIn { username }) => visit.let_in(&username),
@@ -555,6 +572,7 @@ async fn run(
                     Ok(News::Person(person)) => ServiceMessage::Person(person),
                     Ok(News::Moved { username, spot }) => ServiceMessage::Moved { username, spot },
                     Ok(News::Emoted { username, emote }) => ServiceMessage::Emoted { username, emote },
+                    Ok(News::PetHappy { username }) => ServiceMessage::PetHappy { username },
                     Ok(News::Attacked { username, hit }) => ServiceMessage::Attacked { username, hit },
                     Ok(News::LeveledUp { username, level, condition }) => {
                         ServiceMessage::LeveledUp { username, level, condition }

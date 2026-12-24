@@ -216,7 +216,7 @@ export function drawLevelUp(
 }
 
 /** Draws a star with four points. */
-function drawStar(context: CanvasRenderingContext2D, x: number, y: number, radius: number) {
+export function drawStar(context: CanvasRenderingContext2D, x: number, y: number, radius: number) {
   context.beginPath()
   for (let point = 0; point < 8; point++) {
     const [angle, length] = [(point / 4) * Math.PI, point % 2 ? radius * 0.4 : radius]
