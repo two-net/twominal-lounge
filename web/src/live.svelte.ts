@@ -5,6 +5,7 @@ import { Chat, type Deletion, type Delivery } from './chat.svelte'
 import { effects } from './effects'
 import type { Emote } from './emotes'
 import type { Condition, Hit } from './fighting'
+import { appKeys, type Keys } from './keys.svelte'
 import {
   areaName,
   doorwayAt,
@@ -22,7 +23,7 @@ import type { PersonStatus } from './status'
 import { recall, remember } from './storage'
 import { appTheme, type Theme } from './theme.svelte'
 import { Dummy, type DummyState, type Progress } from './training'
-import { Voice, type Connection, type PushToTalk, type VoiceSettings } from './voice.svelte'
+import { Voice, type Connection, type VoiceSettings } from './voice.svelte'
 import { appVolumes, type Volumes } from './volumes.svelte'
 import { Me, Other, type WalkEnd } from './walking'
 
@@ -55,7 +56,8 @@ type ServiceMessage =
       type: 'welcome'
       username: string
       settings: AppSettings
-      push_to_talk: PushToTalk
+      push_to_talk: boolean
+      keys: Keys
       theme: Theme
       reduced_motion: ReducedMotion
       volumes: Volumes
@@ -285,6 +287,7 @@ class Live {
         // If this comes again during a visit, the service does not know the latest.
         if (this.status !== 'connected') {
           this.voice.setPushToTalk(message.push_to_talk)
+          appKeys.use(message.keys)
           appTheme.use(message.theme)
           appMotion.use(message.reduced_motion)
           appVolumes.use(message.volumes)
@@ -380,6 +383,7 @@ class Live {
           // Unlike the theme, only the account keeps these.
           appMotion.use('system')
           appVolumes.reset()
+          appKeys.reset()
         }
         break
     }

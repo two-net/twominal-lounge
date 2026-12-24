@@ -146,6 +146,7 @@ impl IntoResponse for Refusal {
             Self::InvalidUsername
             | Self::InvalidPassword
             | Self::InvalidKey
+            | Self::KeyTaken
             | Self::InvalidVolume
             | Self::InvalidPetName
             | Self::InvalidMessage

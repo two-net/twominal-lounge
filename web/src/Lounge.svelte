@@ -6,7 +6,8 @@
   import DeleteAccount from './DeleteAccount.svelte'
   import { emotes } from './emotes'
   import { drawLock, margin } from './furniture'
-  import { ATTACK_KEY, CHAT_KEY, emoteKeys, INTERACT_KEY, walkKeys } from './keys'
+  import { keyName } from './keys'
+  import { appKeys, type Action } from './keys.svelte'
   import { live, type Person } from './live.svelte'
   import { character, doorways, height, isDummy, isFree, map, width, type Tile } from './map'
   import MeetingRoom from './MeetingRoom.svelte'
@@ -33,7 +34,12 @@
 
   const numbers = new Intl.NumberFormat('en')
 
-  const emoteHint = emotes.map((emote, index) => `${index + 1} ${emote}`).join(', ')
+  /** What the user calls the key for something. */
+  const key = (action: Action) => appKeys.label(action)
+  let letters = $derived(
+    `${key('walk_up_key')}, ${key('walk_left_key')}, ${key('walk_down_key')} and ${key('walk_right_key')}`,
+  )
+  let emoteHint = $derived(emotes.map((emote) => `${key(`${emote}_key`)} ${emote}`).join(', '))
 
   const floors = {
     lounge_floor: ['#ecdcc3', '#e6d4b8'],
@@ -150,11 +156,12 @@
     // These belong to the browser. On a Mac, the keys that are down would never be
     // reported as up.
     if (event.ctrlKey || event.metaKey || event.altKey) return live.walker?.releaseAll()
-    const direction = walkKeys[event.code]
-    const emote = emoteKeys[event.code]
-    const isInteract = event.code === INTERACT_KEY
-    const isChat = event.code === CHAT_KEY
-    const isAttack = event.code === ATTACK_KEY
+    const name = keyName(event.code)
+    const direction = appKeys.walk[name]
+    const emote = appKeys.emotes[name]
+    const isInteract = name === appKeys.current.interact_key
+    const isChat = name === appKeys.current.chat_key
+    const isAttack = name === appKeys.current.attack_key
     if (!direction && !emote && !isInteract && !isChat && !isAttack) return
     event.preventDefault()
     if (event.repeat) return
@@ -176,9 +183,10 @@
   }
 
   function release(event: KeyboardEvent) {
-    const direction = walkKeys[event.code]
+    const name = keyName(event.code)
+    const direction = appKeys.walk[name]
     if (direction) live.walker?.release(direction)
-    if (event.code === ATTACK_KEY) live.walker?.stopAttacking()
+    if (name === appKeys.current.attack_key) live.walker?.stopAttacking()
   }
 
   function click(event: PointerEvent) {
@@ -485,7 +493,7 @@
           class="map"
           tabindex="0"
           role="application"
-          aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D. Press E beside a chair or sofa to sit, at a locked door to knock, and beside a pet to play with it. Press T to chat. Press M to mute or unmute your microphone, also outside the map. Press F to attack someone in front of you, just for fun, or a dummy in the training room to earn EXP. Emotes: {emoteHint}."
+          aria-label="Map of the lounge. Walk with the arrow keys or {letters}. Press {key('interact_key')} beside a chair or sofa to sit, at a locked door to knock, and beside a pet to play with it. Press {key('chat_key')} to chat. Press {key('mute_key')} to mute or unmute your microphone, also outside the map. Press {key('attack_key')} to attack someone in front of you, just for fun, or a dummy in the training room to earn EXP. Emotes: {emoteHint}."
           onkeydown={press}
           onkeyup={release}
           onblur={() => live.walker?.releaseAll()}
@@ -538,14 +546,15 @@
       </p>
     {/if}
     <p>
-      Walk with the arrow keys or W, A, S and D, or click a spot on the map. Press E beside a chair
-      or sofa to sit, at a locked door to knock, and beside a pet to play with it. You can also
-      click any pet, or point at it to see its name. Press T to chat, and M to mute or unmute your
-      microphone.
+      Walk with the arrow keys or {letters}, or click a spot on the map. Press {key('interact_key')}
+      beside a chair or sofa to sit, at a locked door to knock, and beside a pet to play with it. You
+      can also click any pet, or point at it to see its name. Press {key('chat_key')} to chat, and
+      {key('mute_key')} to mute or unmute your microphone.
     </p>
     <p>
-      Press F to attack someone in front of you, just for fun. A shield marks those who are out of
-      all fights. Beat the dummies in the training room to earn EXP. Each level makes you stronger.
+      Press {key('attack_key')} to attack someone in front of you, just for fun. A shield marks those
+      who are out of all fights. Beat the dummies in the training room to earn EXP. Each level makes
+      you stronger.
     </p>
     <p>Emotes: {emoteHint}</p>
     <p role="status">{walkNews}</p>

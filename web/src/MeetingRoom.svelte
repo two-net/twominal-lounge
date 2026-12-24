@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte'
+  import { appKeys } from './keys.svelte'
   import { live } from './live.svelte'
 
   /**
@@ -30,7 +31,9 @@
     if (isFull) {
       return `${live.doorway} is full. It holds ${live.settings?.voice.max_people} people.`
     }
-    if (live.canKnock) return `${live.doorway} is locked. Press E to knock.`
+    if (live.canKnock) {
+      return `${live.doorway} is locked. Press ${appKeys.label('interact_key')} to knock.`
+    }
     if (!live.doors.has(live.doorway)) return ''
     return live.isLetIn
       ? 'You can go in now.'

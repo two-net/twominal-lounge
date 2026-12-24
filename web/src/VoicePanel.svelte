@@ -1,7 +1,8 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { elsewhere, isDesktop } from './elsewhere.svelte'
-  import { isTextField, keyLabel, keyName, MUTE_KEY } from './keys'
+  import { isTextField, keyName } from './keys'
+  import { appKeys } from './keys.svelte'
   import { live } from './live.svelte'
 
   /** The microphone, the camera, sharing, and who can hear and see the user. */
@@ -18,6 +19,8 @@
     return usernames.length ? `Connected to ${names.format(usernames)}` : 'Connected to nobody'
   })
 
+  let muteKey = $derived(appKeys.current.mute_key)
+
   /** Whether the user has muted or unmuted with the key, which can be far from the button. */
   let hasUsedKey = $state(false)
 
@@ -29,21 +32,21 @@
     // These belong to the browser. On a Mac, the key would never be reported as up.
     if (event.ctrlKey || event.metaKey || event.altKey) return voice.release('key')
     if (isTextField(event.target)) return
-    if (!voice.pushToTalk.is_on) {
-      if (event.code !== MUTE_KEY) return
+    if (!voice.isPushToTalk) {
+      if (keyName(event.code) !== muteKey) return
       event.preventDefault()
       if (event.repeat) return
       hasUsedKey = true
       return voice.toggleMicrophone()
     }
-    if (keyName(event.code) !== voice.pushToTalk.key) return
+    if (keyName(event.code) !== appKeys.current.push_to_talk_key) return
     event.preventDefault()
     // The key may be down for another reason, for example because it was just chosen.
     if (!event.repeat) voice.hold('key')
   }
 
   function release(event: KeyboardEvent) {
-    if (keyName(event.code) === voice.pushToTalk.key) voice.release('key')
+    if (keyName(event.code) === appKeys.current.push_to_talk_key) voice.release('key')
   }
 
   /** From here on, the keys would type. */
@@ -64,7 +67,7 @@
   }
 
   $effect(() => {
-    if (isDesktop && voice.pushToTalk.is_on) return elsewhere.watch(changeElsewhere)
+    if (isDesktop && voice.isPushToTalk) return elsewhere.watch(changeElsewhere)
   })
 
   $effect(() => {
@@ -90,9 +93,9 @@
   <p role="status">{connected}</p>
   <!-- With push to talk, the key replaces it, and it only shows whether sound is sent (PTT-9). -->
   <button
-    class={{ indicator: voice.pushToTalk.is_on }}
-    disabled={voice.isAsking || voice.pushToTalk.is_on}
-    aria-keyshortcuts={voice.pushToTalk.is_on ? undefined : 'M'}
+    class={{ indicator: voice.isPushToTalk }}
+    disabled={voice.isAsking || voice.isPushToTalk}
+    aria-keyshortcuts={voice.isPushToTalk || muteKey.length > 1 ? undefined : muteKey}
     onclick={() => voice.toggleMicrophone()}
   >
     <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -100,9 +103,11 @@
       <path d="M3 7.5a5 5 0 0 0 10 0M8 12.5V15" />
       {#if voice.isMuted}<path class="gap" d="M2 2l12 12" /><path d="M2 2l12 12" />{/if}
     </svg>
-    {#if voice.pushToTalk.is_on}
+    {#if voice.isPushToTalk}
       <span class="either">
-        <span class={{ hidden: !voice.isMuted }}>Hold {keyLabel(voice.pushToTalk.key)} to talk</span>
+        <span class={{ hidden: !voice.isMuted }}>
+          Hold {appKeys.label('push_to_talk_key')} to talk
+        </span>
         <span class={{ hidden: voice.isMuted }}>Microphone on</span>
       </span>
     {:else}
@@ -135,7 +140,7 @@
     {voice.shareNotice}
   </p>
   <p class="for-screen-readers" role="status">
-    {#if hasUsedKey && !voice.isAsking && !voice.pushToTalk.is_on}
+    {#if hasUsedKey && !voice.isAsking && !voice.isPushToTalk}
       Your microphone is {voice.isMuted ? 'muted' : 'on'}.
     {/if}
   </p>

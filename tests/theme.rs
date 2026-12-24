@@ -122,17 +122,15 @@ async fn the_theme_and_push_to_talk_do_not_undo_each_other() {
         ("cookie", someone.as_str()),
     ];
     set_theme(&service, &someone, "dark").await;
-    let push_to_talk = json!({ "is_on": true, "key": "B" });
-    let response = service
-        .post("/push-to-talk", &headers, push_to_talk.to_string())
-        .await;
+    let body = json!({ "is_on": true }).to_string();
+    let response = service.post("/push-to-talk", &headers, body).await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     assert_eq!(enter(&service, &someone).await["theme"], "dark");
 
     set_theme(&service, &someone, "light").await;
     let welcome = enter(&service, &someone).await;
     assert_eq!(welcome["theme"], "light");
-    assert_eq!(welcome["push_to_talk"], push_to_talk);
+    assert_eq!(welcome["push_to_talk"], true);
 }
 
 #[tokio::test]

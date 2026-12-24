@@ -22,6 +22,7 @@ export default defineConfig({
       '/appearance': 'http://localhost:8080',
       '/do-not-disturb': 'http://localhost:8080',
       '/push-to-talk': 'http://localhost:8080',
+      '/keys': 'http://localhost:8080',
       '/theme': 'http://localhost:8080',
       '/reduced-motion': 'http://localhost:8080',
       '/volumes': 'http://localhost:8080',

@@ -34,13 +34,6 @@ export interface PersonalVolume {
   isMuted: boolean
 }
 
-/** Whether the user is only heard while they hold a key (PTT-3). See `src/models.rs`. */
-export interface PushToTalk {
-  is_on: boolean
-  /** The name of the key. See `keyName`. */
-  key: string
-}
-
 /** Which key for push to talk: the one in the app, or the one for other apps (PTT-7). */
 type Key = 'key' | 'key_elsewhere'
 
@@ -119,8 +112,11 @@ export class Voice {
   connections = $state.raw<Connection[]>([])
   /** The microphone is muted on every arrival (VOC-5), and until the user holds the key. */
   isMuted = $state(true)
-  /** Off by default (PTT-1). Change it with {@link setPushToTalk}. */
-  pushToTalk = $state.raw<PushToTalk>({ is_on: false, key: 'V' })
+  /**
+   * Whether the user is only heard while they hold a key (PTT-3). Off by default (PTT-1). Change
+   * it with {@link setPushToTalk}.
+   */
+  isPushToTalk = $state(false)
   /** Whether the browser is asking the user for the microphone. */
   isAsking = $state(false)
   /** Whether voices cannot get through now, although they should. */
@@ -272,9 +268,9 @@ export class Voice {
   }
 
   /** Always leaves the microphone muted (PTT-8). */
-  setPushToTalk(pushToTalk: PushToTalk) {
+  setPushToTalk(isOn: boolean) {
     this.mute()
-    this.pushToTalk = pushToTalk
+    this.isPushToTalk = isOn
   }
 
   /**
@@ -283,12 +279,12 @@ export class Voice {
    * works in other apps.
    */
   prepare() {
-    if (this.pushToTalk.is_on && !this.#microphone) this.#openMicrophone()
+    if (this.isPushToTalk && !this.#microphone) this.#openMicrophone()
   }
 
   /** The user has pressed a key for push to talk. The browser asks them the first time. */
   hold(key: Key) {
-    if (!this.pushToTalk.is_on) return
+    if (!this.isPushToTalk) return
     clearTimeout(this.#lastWord)
     this.#held.add(key)
     if (this.isMuted) this.#openMicrophone()
@@ -299,7 +295,7 @@ export class Voice {
    * for the microphone, it goes on: most users have to let go of the key to answer.
    */
   release(key: Key, isAtOnce = false) {
-    if (!this.pushToTalk.is_on) return
+    if (!this.isPushToTalk) return
     const wasHeld = this.#held.delete(key)
     // The other key keeps the microphone open.
     if (this.#held.size) return
@@ -322,7 +318,7 @@ export class Voice {
   /** Also takes over from another microphone, and nobody has to connect again (SET-1). */
   #receiveMicrophone({ track, problem }: Opened) {
     const { isAsking } = this
-    const isWanted = isAsking && (!this.pushToTalk.is_on || !!this.#held.size)
+    const isWanted = isAsking && (!this.isPushToTalk || !!this.#held.size)
     this.isAsking = false
     this.#setMicrophone(track)
     if (!track) {

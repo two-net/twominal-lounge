@@ -160,6 +160,7 @@ fn router(
             "/push-to-talk",
             post(live::set_push_to_talk).with_state(live.clone()),
         )
+        .route("/keys", post(live::set_keys).with_state(live.clone()))
         .route("/theme", post(live::set_theme).with_state(live.clone()))
         .route(
             "/reduced-motion",

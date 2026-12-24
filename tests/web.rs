@@ -99,7 +99,7 @@ async fn the_live_connection_starts_with_the_settings_for_apps_and_no_secret() {
     // user may know it.
     assert_eq!(
         welcome.to_text().unwrap(),
-        r#"{"type":"welcome","username":"Someone","settings":{"voice":{"full_volume_tiles":4.0,"range_tiles":7.5,"max_people":12,"slots":11},"share":{"fade_seconds":2.0},"combat":{"cooldown_ms":600}},"push_to_talk":{"is_on":false,"key":"V"},"theme":"system","reduced_motion":"system","volumes":{"voice":100,"effects":50},"progress":{"level":1,"total_exp":0,"exp":0,"needed":100},"pets":[],"people":[{"username":"Someone","look":{"skin":"tan","hair":"bob","hair_color":"pink","outfit":"hoodie","outfit_color":"blue"},"pet":null,"level":1,"status":"available","health":1.0,"recovers_in_ms":0,"protected_ms":0,"x":26,"y":34,"facing":"down"}],"doors":[],"dummies":[]}"#
+        r#"{"type":"welcome","username":"Someone","settings":{"voice":{"full_volume_tiles":4.0,"range_tiles":7.5,"max_people":12,"slots":11},"share":{"fade_seconds":2.0},"combat":{"cooldown_ms":600}},"push_to_talk":false,"keys":{"walk_up_key":"W","walk_left_key":"A","walk_down_key":"S","walk_right_key":"D","attack_key":"F","interact_key":"E","wave_key":"1","clap_key":"2","laugh_key":"3","dance_key":"4","cheer_key":"5","cry_key":"6","chat_key":"T","mute_key":"M","push_to_talk_key":"V"},"theme":"system","reduced_motion":"system","volumes":{"voice":100,"effects":50},"progress":{"level":1,"total_exp":0,"exp":0,"needed":100},"pets":[],"people":[{"username":"Someone","look":{"skin":"tan","hair":"bob","hair_color":"pink","outfit":"hoodie","outfit_color":"blue"},"pet":null,"level":1,"status":"available","health":1.0,"recovers_in_ms":0,"protected_ms":0,"x":26,"y":34,"facing":"down"}],"doors":[],"dummies":[]}"#
     );
 }
 

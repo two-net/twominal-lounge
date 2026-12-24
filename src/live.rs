@@ -30,7 +30,7 @@ use crate::doors::Door;
 use crate::level::Progress;
 use crate::map::Map;
 use crate::marks::{Action, Change};
-use crate::models::{Appearance, NamedPet, PushToTalk, ReducedMotion, Theme, User, Volumes};
+use crate::models::{Appearance, Keys, NamedPet, ReducedMotion, Theme, User, Volumes};
 use crate::relay::{self, Command};
 use crate::sign_in;
 use crate::training::{DummyState, Training};
@@ -128,9 +128,9 @@ enum AppMessage {
     },
 }
 
-/// What an app asks for to turn Do not disturb on or off.
+/// What an app asks for to turn Do not disturb or push to talk on or off.
 #[derive(Deserialize)]
-pub struct DoNotDisturb {
+pub struct Switch {
     is_on: bool,
 }
 
@@ -162,8 +162,10 @@ enum ServiceMessage<'a> {
         settings: AppSettings,
         /// As it was when the device connected. Only its app can have changed it since then,
         /// and knows about it.
-        push_to_talk: PushToTalk,
-        /// As it was when the device connected too.
+        push_to_talk: bool,
+        /// As they were when the device connected too.
+        keys: &'a Keys,
+        /// And this.
         theme: Theme,
         /// And this.
         reduced_motion: ReducedMotion,
@@ -381,7 +383,7 @@ pub async fn change_appearance(
 pub async fn set_do_not_disturb(
     State(live): State<Live>,
     headers: HeaderMap,
-    Json(DoNotDisturb { is_on }): Json<DoNotDisturb>,
+    Json(Switch { is_on }): Json<Switch>,
 ) -> Response {
     let Some(token) = sign_in::token(&headers) else {
         return Refusal::SignedOut.into_response();
@@ -395,17 +397,32 @@ pub async fn set_do_not_disturb(
     }
 }
 
-/// Changes whether the user talks only while they hold a key, and which one. Nobody else has
-/// to know.
+/// Changes whether the user talks only while they hold a key. Nobody else has to know.
 pub async fn set_push_to_talk(
     State(live): State<Live>,
     headers: HeaderMap,
-    Json(push_to_talk): Json<PushToTalk>,
+    Json(Switch { is_on }): Json<Switch>,
 ) -> Response {
     let Some(token) = sign_in::token(&headers) else {
         return Refusal::SignedOut.into_response();
     };
-    match live.accounts.set_push_to_talk(&token, push_to_talk).await {
+    match live.accounts.set_push_to_talk(&token, is_on).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// Changes what the keys do, which follows the user to every device (SET-4). Nobody else has to
+/// know.
+pub async fn set_keys(
+    State(live): State<Live>,
+    headers: HeaderMap,
+    Json(keys): Json<Keys>,
+) -> Response {
+    let Some(token) = sign_in::token(&headers) else {
+        return Refusal::SignedOut.into_response();
+    };
+    match live.accounts.set_keys(&token, keys).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(refusal) => refusal.into_response(),
     }
@@ -540,7 +557,8 @@ async fn run(
         let welcome = ServiceMessage::Welcome {
             username: &user.username,
             settings: live.settings,
-            push_to_talk: user.settings.0.push_to_talk(),
+            push_to_talk: user.settings.0.push_to_talk,
+            keys: &user.settings.0.keys,
             theme: user.settings.0.theme,
             reduced_motion: user.settings.0.reduced_motion,
             volumes: user.settings.0.volumes(),

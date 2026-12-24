@@ -1,6 +1,7 @@
 <script lang="ts">
   import AccountChoice from './AccountChoice.svelte'
   import DeviceTests from './DeviceTests.svelte'
+  import KeyChoices from './KeyChoices.svelte'
   import { appear, appMotion } from './motion.svelte'
   import NotificationSwitch from './NotificationSwitch.svelte'
   import PushToTalk from './PushToTalk.svelte'
@@ -50,6 +51,7 @@
   <DeviceTests />
   <VolumeSliders />
   <PushToTalk />
+  <KeyChoices />
   <NotificationSwitch />
   <div class="buttons">
     <button onclick={() => dialog.close()}>Close</button>

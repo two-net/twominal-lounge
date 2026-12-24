@@ -22,7 +22,7 @@ use crate::config::{Config, is_username};
 use crate::database::has_code;
 use crate::limit::Limit;
 use crate::models::{
-    Appearance, Block, Look, Message, NamedPet, Pet, PetKind, PushToTalk, ReducedMotion, Settings,
+    Appearance, Block, Keys, Look, Message, NamedPet, Pet, PetKind, ReducedMotion, Settings,
     SignIn, Theme, User, Volumes,
 };
 
@@ -158,6 +158,7 @@ pub enum Refusal {
     InvalidUsername,
     InvalidPassword,
     InvalidKey,
+    KeyTaken,
     InvalidVolume,
     InvalidPetName,
     UsernameTaken,
@@ -189,6 +190,7 @@ impl Display for Refusal {
             }
             Self::InvalidPassword => "A password has at least 12 characters.",
             Self::InvalidKey => "This key does not work here. Choose another one.",
+            Self::KeyTaken => "One key cannot have two jobs.",
             Self::InvalidVolume => "A volume goes from 0 to 100%.",
             Self::InvalidPetName => "The name of a pet has at most 20 characters.",
             Self::UsernameTaken => "This username is taken. Choose another one.",
@@ -570,20 +572,26 @@ impl Accounts {
         self.change_settings(token, change).await
     }
 
-    /// Changes how the user of a device talks, on every device.
-    pub async fn set_push_to_talk(
-        &self,
-        token: &Token,
-        PushToTalk { is_on, key }: PushToTalk,
-    ) -> Result<u64, Refusal> {
-        let is_name = key.bytes().all(|byte| byte.is_ascii_alphanumeric());
-        if !is_name || !(1..=MAX_KEY_LENGTH).contains(&key.len()) {
+    /// Turns push to talk on or off for the user of a device, on every device (PTT-1).
+    pub async fn set_push_to_talk(&self, token: &Token, is_on: bool) -> Result<u64, Refusal> {
+        let change = |settings: &mut Settings| settings.push_to_talk = is_on;
+        self.change_settings(token, change).await
+    }
+
+    /// Changes what the keys do for the user of a device, on every device (SET-4).
+    pub async fn set_keys(&self, token: &Token, keys: Keys) -> Result<u64, Refusal> {
+        let all = keys.all();
+        let is_name = |key: &str| {
+            let is_simple = key.bytes().all(|byte| byte.is_ascii_alphanumeric());
+            is_simple && (1..=MAX_KEY_LENGTH).contains(&key.len())
+        };
+        if !all.into_iter().all(is_name) {
             return Err(Refusal::InvalidKey);
         }
-        let change = |settings: &mut Settings| {
-            settings.push_to_talk = is_on;
-            settings.push_to_talk_key = key;
-        };
+        if HashSet::from(all).len() < all.len() {
+            return Err(Refusal::KeyTaken);
+        }
+        let change = |settings: &mut Settings| settings.keys = keys;
         self.change_settings(token, change).await
     }
 

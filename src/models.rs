@@ -175,7 +175,8 @@ pub enum OutfitColor {
 pub struct Settings {
     pub theme: Theme,
     pub push_to_talk: bool,
-    pub push_to_talk_key: String,
+    #[serde(flatten)]
+    pub keys: Keys,
     /// Percent.
     pub voice_volume: u8,
     /// Percent.
@@ -190,7 +191,7 @@ impl Default for Settings {
         Self {
             theme: Theme::System,
             push_to_talk: false,
-            push_to_talk_key: "V".to_owned(),
+            keys: Keys::default(),
             voice_volume: 100,
             effects_volume: 50,
             reduced_motion: ReducedMotion::System,
@@ -200,13 +201,6 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub fn push_to_talk(&self) -> PushToTalk {
-        PushToTalk {
-            is_on: self.push_to_talk,
-            key: self.push_to_talk_key.clone(),
-        }
-    }
-
     pub fn volumes(&self) -> Volumes {
         Volumes {
             voice: self.voice_volume,
@@ -215,14 +209,91 @@ impl Settings {
     }
 }
 
-/// Whether the microphone only sends sound while the user holds a key, and which one
-/// (PTT-1, PTT-4).
+/// The key for each action (SET-2). The arrow keys always walk too, so they are not in here.
 ///
-/// The web app names the key in `web/src/keys.ts`. The service only keeps it.
+/// The web app names the keys in `web/src/keys.ts`, and has the same defaults in
+/// `web/src/keys.svelte.ts`. The service only keeps them, and makes sure that no key has two
+/// jobs (SET-4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PushToTalk {
-    pub is_on: bool,
-    pub key: String,
+#[serde(default)]
+pub struct Keys {
+    pub walk_up_key: String,
+    pub walk_left_key: String,
+    pub walk_down_key: String,
+    pub walk_right_key: String,
+    pub attack_key: String,
+    pub interact_key: String,
+    pub wave_key: String,
+    pub clap_key: String,
+    pub laugh_key: String,
+    pub dance_key: String,
+    pub cheer_key: String,
+    pub cry_key: String,
+    pub chat_key: String,
+    pub mute_key: String,
+    pub push_to_talk_key: String,
+}
+
+impl Default for Keys {
+    fn default() -> Self {
+        Self {
+            walk_up_key: "W".to_owned(),
+            walk_left_key: "A".to_owned(),
+            walk_down_key: "S".to_owned(),
+            walk_right_key: "D".to_owned(),
+            attack_key: "F".to_owned(),
+            interact_key: "E".to_owned(),
+            wave_key: "1".to_owned(),
+            clap_key: "2".to_owned(),
+            laugh_key: "3".to_owned(),
+            dance_key: "4".to_owned(),
+            cheer_key: "5".to_owned(),
+            cry_key: "6".to_owned(),
+            chat_key: "T".to_owned(),
+            mute_key: "M".to_owned(),
+            push_to_talk_key: "V".to_owned(),
+        }
+    }
+}
+
+impl Keys {
+    pub fn all(&self) -> [&str; 15] {
+        // Without `..`, so that no new one can be forgotten here.
+        let Self {
+            walk_up_key,
+            walk_left_key,
+            walk_down_key,
+            walk_right_key,
+            attack_key,
+            interact_key,
+            wave_key,
+            clap_key,
+            laugh_key,
+            dance_key,
+            cheer_key,
+            cry_key,
+            chat_key,
+            mute_key,
+            push_to_talk_key,
+        } = self;
+        [
+            walk_up_key,
+            walk_left_key,
+            walk_down_key,
+            walk_right_key,
+            attack_key,
+            interact_key,
+            wave_key,
+            clap_key,
+            laugh_key,
+            dance_key,
+            cheer_key,
+            cry_key,
+            chat_key,
+            mute_key,
+            push_to_talk_key,
+        ]
+    }
 }
 
 /// How loud the app plays voices and its own sounds, in percent (SET-1). The web app does the
@@ -378,4 +449,30 @@ pub struct Report {
     pub reported_at: Timestamp,
     /// Empty until an admin has dealt with the report.
     pub outcome: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_from_before_all_keys_could_change_keep_the_one_for_push_to_talk() {
+        let stored =
+            r#"{"theme":"dark","push_to_talk":true,"push_to_talk_key":"B","voice_volume":35}"#;
+        let settings: Settings = serde_json::from_str(stored).unwrap();
+        let keys = Keys {
+            push_to_talk_key: "B".to_owned(),
+            ..Keys::default()
+        };
+        let expected = Settings {
+            theme: Theme::Dark,
+            push_to_talk: true,
+            keys,
+            voice_volume: 35,
+            ..Settings::default()
+        };
+        assert_eq!(settings, expected);
+        let stored = serde_json::to_string(&settings).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&stored).unwrap(), expected);
+    }
 }

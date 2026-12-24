@@ -1,43 +1,20 @@
-import { emotes, type Emote } from './emotes'
 import type { Facing } from './map'
 
 /**
- * What the keys do (SET-2). They go by their position on the keyboard, so that they are next
- * to each other on every one, and work in every script.
+ * The names of keys. They go by their position on the keyboard, so that they are next to each
+ * other on every one, and work in every script. What each key does is in `keys.svelte.ts`.
  */
 
-export const walkKeys: Record<string, Facing> = {
+/** These always walk (SET-2). They cannot get another job, because lists and sliders need them. */
+export const arrowKeys: Record<string, Facing> = {
   ArrowUp: 'up',
-  ArrowDown: 'down',
   ArrowLeft: 'left',
+  ArrowDown: 'down',
   ArrowRight: 'right',
-  KeyW: 'up',
-  KeyS: 'down',
-  KeyA: 'left',
-  KeyD: 'right',
 }
 
-export const emoteKeys: Record<string, Emote> = Object.fromEntries(
-  emotes.map((emote, index) => [`Digit${index + 1}`, emote]),
-)
-
-export const INTERACT_KEY = 'KeyE'
-
-export const CHAT_KEY = 'KeyT'
-
-export const ATTACK_KEY = 'KeyF'
-
-/** Unlike the ones above, this also works while the map is not in focus (SET-3). */
-export const MUTE_KEY = 'KeyM'
-
-/** Every key that cannot get another job (SET-4). */
-const taken = new Set([
-  ...Object.keys(walkKeys),
-  ...Object.keys(emoteKeys),
-  INTERACT_KEY,
-  CHAT_KEY,
-  ATTACK_KEY,
-  MUTE_KEY,
+/** Every other key that cannot get a job. */
+const needed = new Set([
   // Lists and sliders
   ...['Home', 'End', 'PageUp', 'PageDown'],
   // The browser and the system
@@ -48,8 +25,8 @@ const taken = new Set([
 ])
 
 /** Whether a key can get a job. Those on a touchscreen have no position, and so no code. */
-export function isFree(code: string): boolean {
-  return !!code && code !== 'Unidentified' && !taken.has(code)
+export function canHaveJob(code: string): boolean {
+  return !!code && code !== 'Unidentified' && !needed.has(code)
 }
 
 /** What the account calls a key, for example `V` or `ShiftLeft`. */
