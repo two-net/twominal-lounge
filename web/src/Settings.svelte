@@ -1,8 +1,10 @@
 <script lang="ts">
+  import AccountChoice from './AccountChoice.svelte'
   import DeviceTests from './DeviceTests.svelte'
+  import { appear, appMotion } from './motion.svelte'
   import NotificationSwitch from './NotificationSwitch.svelte'
   import PushToTalk from './PushToTalk.svelte'
-  import ThemeChoice from './ThemeChoice.svelte'
+  import { appTheme } from './theme.svelte'
 
   /** What the user can change about the app. Every change applies at once (SET-1). */
   let { onclose }: { onclose: () => void } = $props()
@@ -16,9 +18,34 @@
   }
 </script>
 
-<dialog aria-labelledby="settings-title" {onclose} {@attach open}>
+<dialog aria-labelledby="settings-title" {onclose} {@attach open} in:appear={{ y: 12 }}>
   <h2 id="settings-title">Settings</h2>
-  <ThemeChoice />
+  <AccountChoice
+    legend="Theme"
+    hint="System is dark or light whenever your device is."
+    options={[
+      { value: 'system', label: 'System' },
+      { value: 'dark', label: 'Dark' },
+      { value: 'light', label: 'Light' },
+    ]}
+    name="theme"
+    address="/theme"
+    current={appTheme.current}
+    use={(theme) => appTheme.use(theme)}
+  />
+  <AccountChoice
+    legend="Reduced motion"
+    hint="When this is on, nothing flashes or keeps moving only for decoration, and panels do not slide. Avatars and pets still walk. System is on whenever your device asks for less motion."
+    options={[
+      { value: 'system', label: 'System' },
+      { value: 'on', label: 'On' },
+      { value: 'off', label: 'Off' },
+    ]}
+    name="reduced_motion"
+    address="/reduced-motion"
+    current={appMotion.current}
+    use={(choice) => appMotion.use(choice)}
+  />
   <DeviceTests />
   <PushToTalk />
   <NotificationSwitch />

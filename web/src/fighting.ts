@@ -1,4 +1,5 @@
 import type { Gesture } from './emotes'
+import { appMotion, Pace } from './motion.svelte'
 
 /**
  * How someone is doing in fights at the moment when the service sends it. See
@@ -66,9 +67,11 @@ export type Move = keyof typeof durations
 export class Moves {
   /** How long it has been doing each of them. */
   #since = new Map<Move, number>()
+  #pace = new Pace<Move>()
 
+  /** Does nothing if the avatar has done the same just now, or it would flash (ANI-6). */
   begin(move: Move) {
-    this.#since.set(move, 0)
+    if (this.#pace.allows(move)) this.#since.set(move, 0)
   }
 
   has(move: Move): boolean {
@@ -86,6 +89,7 @@ export class Moves {
 
   /** Lets time pass. */
   proceed(ms: number) {
+    this.#pace.advance(ms)
     for (const [move, since] of this.#since) {
       if (move !== 'fall' && since + ms >= durations[move]) this.#since.delete(move)
       else this.#since.set(move, since + ms)
@@ -98,7 +102,7 @@ export class Moves {
     const [fall, getUp] = [this.#since.get('fall'), this.#part('get_up')]
     if (fall !== undefined || getUp !== undefined) {
       const down = fall === undefined ? 1 - getUp! : Math.min(fall / durations.fall, 1)
-      const isStill = fall === undefined || reducedMotion.matches
+      const isStill = fall === undefined || appMotion.isReduced
       return {
         pose: 'out',
         gesture: isStill ? 0 : Math.floor(fall / STAR_MS) % poses.out.length,
@@ -124,8 +128,6 @@ export class Moves {
     return since === undefined ? undefined : since / durations[move]
   }
 }
-
-const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
 
 export type FightPose = 'attack' | 'hit' | 'out'
 

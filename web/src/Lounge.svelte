@@ -10,6 +10,7 @@
   import { live, type Person } from './live.svelte'
   import { character, doorways, height, isDummy, isFree, map, width, type Tile } from './map'
   import MeetingRoom from './MeetingRoom.svelte'
+  import { appMotion } from './motion.svelte'
   import PeopleList from './PeopleList.svelte'
   import type { Pet } from './pets'
   import { post } from './post'
@@ -208,12 +209,13 @@
     })
   }
 
-  /** Draws the map for as long as it is on the page. */
+  /** Draws the map for as long as it is on the page, but not while nobody can see it (ANI-7). */
   function start(canvas: HTMLCanvasElement) {
     const context = canvas.getContext('2d', { alpha: false })!
     let sprites: Sprites | undefined
     let last = performance.now()
-    let request = requestAnimationFrame(function frame(now) {
+    let request = document.hidden ? 0 : requestAnimationFrame(frame)
+    function frame(now: number) {
       request = requestAnimationFrame(frame)
       const passed = Math.max(0, now - last)
       last = now
@@ -235,8 +237,22 @@
         canvas.height = pixelHeight
       }
       if (live.walker) draw(context, sprites, live.walker, now)
-    })
-    return () => cancelAnimationFrame(request)
+    }
+    /**
+     * Browsers stop by themselves. The desktop app turns off how they save power, so this does not
+     * count on it.
+     */
+    function followVisibility() {
+      cancelAnimationFrame(request)
+      // From then on, only news from the service changes them.
+      if (document.hidden) live.voice.updateVolumes()
+      else request = requestAnimationFrame(frame)
+    }
+    document.addEventListener('visibilitychange', followVisibility)
+    return () => {
+      document.removeEventListener('visibilitychange', followVisibility)
+      cancelAnimationFrame(request)
+    }
   }
 
   function draw(context: CanvasRenderingContext2D, sprites: Sprites, me: Me, now: number) {
@@ -373,7 +389,8 @@
       const isWalking = walker.isWalking && !isSitting
       const stride = isWalking ? gait[Math.floor(walker.distance * 2.5) % gait.length]! : 0
       // Everyone breathes at a moment of their own.
-      const breath = isWalking ? 1 : 1 + 0.015 * Math.sin(now / 450 + phase(person.username))
+      const isCalm = isWalking || appMotion.isReduced
+      const breath = isCalm ? 1 : 1 + 0.015 * Math.sin(now / 450 + phase(person.username))
       const [avatarX, avatarY] = place(walker.x + 0.5, walker.y + FEET)
       const fight = walker.moves.animate()
       const action = { facing, stride, isSitting, emote, emoteMs, fight }
@@ -597,6 +614,8 @@
     display: flex;
     flex: 1 0 15rem;
     min-height: 0;
+    /* Panels slide in from beside it. */
+    overflow-x: clip;
   }
 
   /* Enough for a share above the map */
@@ -633,6 +652,7 @@
     position: absolute;
     inset: 0;
     background: light-dark(transparent, rgb(20 16 28 / 0.35));
+    transition: background-color var(--theme-fade);
     pointer-events: none;
   }
 

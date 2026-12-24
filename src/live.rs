@@ -30,7 +30,7 @@ use crate::doors::Door;
 use crate::level::Progress;
 use crate::map::Map;
 use crate::marks::{Action, Change};
-use crate::models::{Appearance, NamedPet, PushToTalk, Theme, User};
+use crate::models::{Appearance, NamedPet, PushToTalk, ReducedMotion, Theme, User};
 use crate::relay::{self, Command};
 use crate::sign_in;
 use crate::training::{DummyState, Training};
@@ -140,6 +140,12 @@ pub struct ThemeChoice {
     theme: Theme,
 }
 
+/// What an app asks for to change how much moves.
+#[derive(Deserialize)]
+pub struct MotionChoice {
+    reduced_motion: ReducedMotion,
+}
+
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ServiceMessage<'a> {
@@ -159,6 +165,8 @@ enum ServiceMessage<'a> {
         push_to_talk: PushToTalk,
         /// As it was when the device connected too.
         theme: Theme,
+        /// And this.
+        reduced_motion: ReducedMotion,
         /// The level and the EXP of the user.
         progress: Progress,
         /// All pets that the user has ever had out, with their names. These are as they were when
@@ -416,6 +424,23 @@ pub async fn set_theme(
     }
 }
 
+/// Changes how much moves, which follows the user to every device (ANI-5). Nobody else has to
+/// know.
+pub async fn set_reduced_motion(
+    State(live): State<Live>,
+    headers: HeaderMap,
+    Json(MotionChoice { reduced_motion }): Json<MotionChoice>,
+) -> Response {
+    let Some(token) = sign_in::token(&headers) else {
+        return Refusal::SignedOut.into_response();
+    };
+    let result = live.accounts.set_reduced_motion(&token, reduced_motion);
+    match result.await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
 /// Turns the request of an app into a live connection.
 pub async fn connect(
     State(live): State<Live>,
@@ -499,6 +524,7 @@ async fn run(
             settings: live.settings,
             push_to_talk: user.settings.0.push_to_talk(),
             theme: user.settings.0.theme,
+            reduced_motion: user.settings.0.reduced_motion,
             progress,
             pets: &pets,
             people,

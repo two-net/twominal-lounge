@@ -1,4 +1,5 @@
 import type { Tile } from './map'
+import { appMotion, Pace } from './motion.svelte'
 
 /** How far the user has come. See `src/level.rs`. */
 export interface Progress {
@@ -17,8 +18,6 @@ export interface DummyState extends Tile {
   /** Until it comes back, if it is beaten. */
   returns_in_ms: number
 }
-
-const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
 
 /** How long a dummy takes for each thing that it does (ANI-1). */
 const durations = {
@@ -51,26 +50,29 @@ export class Dummy {
   #isDown = false
   /** Where a hit pushes it: -1 is to the left. */
   #side = 1
+  #pace = new Pace<'hit' | 'fall'>()
 
   constructor(tile: Tile) {
     this.tile = tile
   }
 
   /** Goes on from what the service says, without showing how it came to that. */
-  receive({ health, returns_in_ms }: Pick<DummyState, 'health' | 'returns_in_ms'>) {
-    this.#health = health
-    this.#returnsAt = performance.now() + returns_in_ms
+  receive(state: Pick<DummyState, 'health' | 'returns_in_ms'>) {
+    this.#note(state)
     this.#move = undefined
     this.#isDown = this.isBeaten
   }
 
   /** Shows a hit by someone at `x`. */
   takeHit(state: DummyState, x: number) {
-    this.receive(state)
-    this.#side = Math.sign(this.tile.x - x) || -this.#side
+    this.#note(state)
     // It goes down even if it is back at once.
-    this.#isDown = !state.health
-    this.#begin(state.health ? 'hit' : 'fall')
+    if (!state.health) return this.#fall()
+    // Many people can hit it at once, and it would shake if each of them began this again (ANI-6).
+    if (!this.#pace.allows('hit')) return
+    this.#side = Math.sign(this.tile.x - x) || -this.#side
+    this.#isDown = false
+    this.#begin('hit')
   }
 
   /** From 0 to 1, which is full. */
@@ -85,8 +87,11 @@ export class Dummy {
 
   /** Lets time pass. */
   advance(ms: number) {
+    this.#pace.advance(ms)
     this.#moveMs += ms
     if (this.#move && this.#moveMs >= durations[this.#move]) this.#move = undefined
+    // It may have been too soon for that before.
+    if (this.isBeaten && !this.#isDown) this.#fall()
     if (this.#isDown && !this.isBeaten && !this.#move) {
       this.#isDown = false
       this.#begin('return')
@@ -113,7 +118,18 @@ export class Dummy {
     if (this.#isDown) return { lean: this.#side * 0.12, height: DOWN }
     // All of them sway, but not together.
     const phase = this.tile.x + 2 * this.tile.y
-    return { lean: reducedMotion.matches ? 0 : 0.035 * Math.sin(now / 520 + phase), height: 1 }
+    return { lean: appMotion.isReduced ? 0 : 0.035 * Math.sin(now / 520 + phase), height: 1 }
+  }
+
+  #note({ health, returns_in_ms }: Pick<DummyState, 'health' | 'returns_in_ms'>) {
+    this.#health = health
+    this.#returnsAt = performance.now() + returns_in_ms
+  }
+
+  #fall() {
+    if (!this.#pace.allows('fall')) return
+    this.#isDown = true
+    this.#begin('fall')
   }
 
   #begin(move: keyof typeof durations) {
@@ -161,7 +177,7 @@ export function fade(part: number): number {
 
 /** How far something has risen, from 0 to 1. It stays where it is if nothing should move. */
 export function rise(part: number): number {
-  return reducedMotion.matches ? 0 : 1 - (1 - part) ** 2
+  return appMotion.isReduced ? 0 : 1 - (1 - part) ** 2
 }
 
 const SPARKS = 10
@@ -199,7 +215,7 @@ export function drawLevelUp(
   context.stroke()
 
   // These fly, so there are none if nothing should move (ANI-5).
-  if (!reducedMotion.matches) {
+  if (!appMotion.isReduced) {
     context.fillStyle = '#ffe89a'
     context.strokeStyle = '#a8744a'
     context.lineWidth = 0.02 * tile

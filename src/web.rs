@@ -160,7 +160,11 @@ fn router(
             "/push-to-talk",
             post(live::set_push_to_talk).with_state(live.clone()),
         )
-        .route("/theme", post(live::set_theme).with_state(live))
+        .route("/theme", post(live::set_theme).with_state(live.clone()))
+        .route(
+            "/reduced-motion",
+            post(live::set_reduced_motion).with_state(live),
+        )
         .nest("/chat", chat)
         .route("/sign-up", post(sign_in::sign_up))
         .route("/sign-in", post(sign_in::sign_in))

@@ -87,8 +87,8 @@ export abstract class Walker extends Mover {
   /** Shows that someone has hit this person, and how they are doing after it. */
   takeHit(condition: Condition) {
     this.fighter.receive(condition)
-    // Many people can attack at once, and it would never get far if each of them began it again.
-    if (!this.moves.has('hit')) this.moves.begin('hit')
+    // Many people can attack at once, and this does not show each of their hits.
+    this.moves.begin('hit')
   }
 
   /** Shows that this person has reached a new level, and how they are doing now (TRN-7). */
@@ -107,6 +107,7 @@ export abstract class Walker extends Mover {
     if (isKnockedOut === this.moves.has('fall')) return
     if (isKnockedOut) {
       this.emote = undefined
+      // If it is too soon for that, this tries again the next time.
       this.moves.begin('fall')
     } else {
       this.moves.end('fall')

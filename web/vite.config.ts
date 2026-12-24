@@ -23,6 +23,7 @@ export default defineConfig({
       '/do-not-disturb': 'http://localhost:8080',
       '/push-to-talk': 'http://localhost:8080',
       '/theme': 'http://localhost:8080',
+      '/reduced-motion': 'http://localhost:8080',
       '/chat': 'http://localhost:8080',
     },
   },

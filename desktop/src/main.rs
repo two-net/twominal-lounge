@@ -57,6 +57,13 @@ fn main() {
                         let _ = theme::paint(&window);
                     }
                 }
+                #[cfg(windows)]
+                WindowEvent::Resized(_) => {
+                    if let Some(window) = window.get_webview_window(MAIN) {
+                        // Without this, the app only takes more power than it has to.
+                        let _ = follow_minimizing(&window);
+                    }
+                }
                 _ => {}
             }
         })
@@ -77,6 +84,17 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("the desktop app cannot start");
+}
+
+/// Tells the page whether the window is minimized, so that it stops drawing the map (ANI-7). On
+/// Windows, a page cannot find that out by itself. Its voice, chat and notifications go on.
+#[cfg(windows)]
+fn follow_minimizing(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let is_visible = !window.is_minimized()?;
+    window.with_webview(move |webview| {
+        // SAFETY: This runs on the main thread, which the controller belongs to.
+        let _ = unsafe { webview.controller().SetIsVisible(is_visible) };
+    })
 }
 
 fn end_share(app: &AppHandle) {

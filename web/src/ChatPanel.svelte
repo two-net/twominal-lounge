@@ -3,6 +3,7 @@
   import ChatLog from './ChatLog.svelte'
   import { lengthOf, MAX_LENGTH, type ChatName } from './chat.svelte'
   import { live } from './live.svelte'
+  import { appear } from './motion.svelte'
   import { notifications } from './notifications.svelte'
   import { statuses } from './status'
 
@@ -103,6 +104,7 @@
   {id}
   aria-labelledby="chat-title"
   onkeydown={press}
+  in:appear={{ x: 16 }}
   {@attach (element) => {
     section = element
   }}

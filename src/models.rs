@@ -237,9 +237,12 @@ impl Theme {
     }
 }
 
+/// Whether less moves in the app (ANI-5). The web app does the rest, see
+/// `web/src/motion.svelte.ts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReducedMotion {
+    /// As the device says.
     System,
     On,
     Off,

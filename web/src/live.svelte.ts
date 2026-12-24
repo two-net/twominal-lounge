@@ -14,6 +14,7 @@ import {
   type Tile,
 } from './map'
 import { Marks, type Action, type Marked } from './marks.svelte'
+import { appMotion, type ReducedMotion } from './motion.svelte'
 import type { Spot } from './mover'
 import { ShareOverlay } from './overlay.svelte'
 import type { PersonStatus } from './status'
@@ -54,6 +55,7 @@ type ServiceMessage =
       settings: AppSettings
       push_to_talk: PushToTalk
       theme: Theme
+      reduced_motion: ReducedMotion
       progress: Progress
       pets: NamedPet[]
       people: (Person & Condition & Spot)[]
@@ -281,6 +283,7 @@ class Live {
         if (this.status !== 'connected') {
           this.voice.setPushToTalk(message.push_to_talk)
           appTheme.use(message.theme)
+          appMotion.use(message.reduced_motion)
           this.petNames = Object.fromEntries(message.pets.map(({ kind, name }) => [kind, name]))
         }
         for (const person of message.people) this.#show(person)
@@ -365,7 +368,11 @@ class Live {
         this.#socket = undefined
         this.status = message.type
         this.#leaveOthers()
-        if (message.type === 'signed_out') this.chat.forget()
+        if (message.type === 'signed_out') {
+          this.chat.forget()
+          // Unlike the theme, only the account keeps this.
+          appMotion.use('system')
+        }
         break
     }
     // The map does this for every picture, but there are none while the page is hidden.

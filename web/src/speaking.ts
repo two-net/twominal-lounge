@@ -1,4 +1,5 @@
 import { SvelteSet } from 'svelte/reactivity'
+import { appMotion } from './motion.svelte'
 
 /**
  * Sound above this level is speech, where 1 is the loudest possible sound. These are the
@@ -79,8 +80,6 @@ export class MicrophoneLevel {
   }
 }
 
-const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
-
 /**
  * Draws the marker of someone who is speaking, with its lower edge in the middle at `x`, `y`.
  * `SpeakingMarker` looks the same on a tile.
@@ -101,7 +100,7 @@ export function drawSpeaking(
   context.beginPath()
   for (const [index, ms] of BAR_MS.entries()) {
     // Only the shape says it if nothing should move (ANI-5).
-    const wave = reducedMotion.matches ? [0, 1, 0][index]! : Math.sin((now / ms) * 2 * Math.PI)
+    const wave = appMotion.isReduced ? [0, 1, 0][index]! : Math.sin((now / ms) * 2 * Math.PI)
     const bar = size * (0.6 + 0.3 * wave)
     const left = x + (index - 1) * size * 0.4 - size * 0.12
     context.roundRect(left, y - (height + bar) / 2, size * 0.24, bar, size * 0.12)

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte'
   import { live, type Person } from './live.svelte'
+  import { appear } from './motion.svelte'
   import { statuses } from './status'
   import StatusIcon from './StatusIcon.svelte'
 
@@ -111,7 +112,7 @@
 
 <!-- Everything that can have the focus in here is a button or a field. This only adds keys. -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-<section {id} aria-labelledby="people-title" onkeydown={press}>
+<section {id} aria-labelledby="people-title" onkeydown={press} in:appear={{ x: 16 }}>
   <header>
     <h2 id="people-title">People ({live.people.length})</h2>
     <button onclick={onclose}>Close<span class="for-screen-readers"> the people list</span></button>

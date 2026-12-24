@@ -1,3 +1,5 @@
+import { appMotion } from './motion.svelte'
+
 /**
  * The reactions without words (ANI-2), in the order of their keys. The service has
  * the same ones in `src/visits.rs`.
@@ -147,8 +149,12 @@ export function gestures(emote: Emote): readonly Gesture[] {
   return animations[emote].gestures
 }
 
-/** What an avatar looks like after a time, and how it moves as a whole. */
+/**
+ * What an avatar looks like after a time, and how it moves as a whole. If nothing should repeat,
+ * it stays in the first picture, which is enough to know the emote (ANI-5).
+ */
 export function animate(emote: Emote, ms: number) {
+  if (appMotion.isReduced) return { gesture: 0, hop: 0, lean: 0, stretch: 1 }
   const { gestures, gestureMs, beatMs, hop = 0, lean = 0, squash = 0 } = animations[emote]
   const beat = Math.abs(Math.sin((Math.PI * ms) / beatMs))
   return {

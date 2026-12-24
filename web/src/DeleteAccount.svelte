@@ -1,5 +1,6 @@
 <script lang="ts">
   import { live } from './live.svelte'
+  import { appear } from './motion.svelte'
   import { post } from './post'
 
   /** Asks for the password, and then deletes the account. */
@@ -28,7 +29,13 @@
   }
 </script>
 
-<dialog aria-labelledby="delete-title" aria-describedby="delete-warning" {onclose} {@attach open}>
+<dialog
+  aria-labelledby="delete-title"
+  aria-describedby="delete-warning"
+  {onclose}
+  {@attach open}
+  in:appear={{ y: 12 }}
+>
   <h2 id="delete-title">Delete your account</h2>
   <p id="delete-warning">
     This deletes your account and everything stored about you, on every device:

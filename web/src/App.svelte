@@ -3,6 +3,7 @@
   import FirstVisit from './FirstVisit.svelte'
   import { live } from './live.svelte'
   import Lounge from './Lounge.svelte'
+  import { appMotion } from './motion.svelte'
   import SignIn from './SignIn.svelte'
 
   /** Whether the last account that was signed in here has just been deleted. */
@@ -12,6 +13,11 @@
 
   $effect(() => {
     if (live.status === 'connected' || live.status === 'in_line') isDeleted = false
+  })
+
+  // For the styles, which must not ask the device by themselves.
+  $effect(() => {
+    document.documentElement.toggleAttribute('data-reduced-motion', appMotion.isReduced)
   })
 
   /** Also lets the voices play, if the browser has waited for this. */
@@ -94,8 +100,23 @@
     /* The window of the desktop app has a color of its own behind the page. */
     background: Canvas;
     font-family: system-ui, sans-serif;
+    /* How long the colors of a new theme take, see motion.svelte.ts. */
+    --theme-fade: 150ms;
     /* Keeps what has the focus out from under the buttons below. */
     scroll-padding-bottom: 5rem;
+  }
+
+  :global(:root[data-reduced-motion]) {
+    --theme-fade: 0s;
+  }
+
+  /* Only what has colors of its own. Everything in it follows, and Safari would take much longer
+     if that had to fade too. A view transition would keep clicks from arriving (ANI-4). */
+  :global(:root),
+  :global(dialog) {
+    transition:
+      background-color var(--theme-fade),
+      color var(--theme-fade);
   }
 
   main {

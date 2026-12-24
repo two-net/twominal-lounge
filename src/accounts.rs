@@ -22,8 +22,8 @@ use crate::config::{Config, is_username};
 use crate::database::has_code;
 use crate::limit::Limit;
 use crate::models::{
-    Appearance, Block, Look, Message, NamedPet, Pet, PetKind, PushToTalk, Settings, SignIn, Theme,
-    User,
+    Appearance, Block, Look, Message, NamedPet, Pet, PetKind, PushToTalk, ReducedMotion, Settings,
+    SignIn, Theme, User,
 };
 
 /// Characters, not bytes (ACC-3).
@@ -588,6 +588,16 @@ impl Accounts {
     /// Changes the theme for the user of a device, on every device (THM-4).
     pub async fn set_theme(&self, token: &Token, theme: Theme) -> Result<u64, Refusal> {
         let change = |settings: &mut Settings| settings.theme = theme;
+        self.change_settings(token, change).await
+    }
+
+    /// Changes how much moves for the user of a device, on every device (ANI-5).
+    pub async fn set_reduced_motion(
+        &self,
+        token: &Token,
+        reduced_motion: ReducedMotion,
+    ) -> Result<u64, Refusal> {
+        let change = |settings: &mut Settings| settings.reduced_motion = reduced_motion;
         self.change_settings(token, change).await
     }
 

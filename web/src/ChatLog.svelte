@@ -5,6 +5,7 @@
   import { isDesktop } from './elsewhere.svelte'
   import { findLinks } from './links'
   import { live } from './live.svelte'
+  import { appear } from './motion.svelte'
 
   /** The messages of one chat. Everything in them is only ever text (SEC-6). */
   let { log, label, empty }: { log: Log; label: string; empty: string } = $props()
@@ -97,7 +98,7 @@
     <button class="older" disabled={log.isLoading} onclick={() => log.load(true)}>Show older messages</button>
   {/if}
   {#each log.messages as { key, id, username, text, sent_at } (key)}
-    <div class="message" data-key={key}>
+    <div class="message" data-key={key} in:appear={{ y: 6 }}>
       <div class="author">
         <p><strong>{username}</strong> <time datetime={sent_at}>{timeOf(sent_at)}</time></p>
         <!-- Nobody stores nearby messages, so there is nothing to delete. -->

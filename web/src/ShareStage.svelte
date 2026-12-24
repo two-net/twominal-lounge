@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte'
   import { live } from './live.svelte'
+  import { appear } from './motion.svelte'
   import SharePicture from './SharePicture.svelte'
 
   /**
@@ -64,7 +65,7 @@
 {#if large}
   <!-- A click must not take the focus from the map, or the keys would stop. -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-  <section aria-label="Shares" onmousedown={(event) => event.preventDefault()}>
+  <section aria-label="Shares" onmousedown={(event) => event.preventDefault()} in:appear>
     <div class="large" bind:this={stage}>
       <SharePicture
         stream={large.stream}

@@ -2,6 +2,7 @@
   import type { Appearance } from './appearance'
   import AvatarPicker from './AvatarPicker.svelte'
   import { live } from './live.svelte'
+  import { appear } from './motion.svelte'
   import PetPicker from './PetPicker.svelte'
   import { post } from './post'
 
@@ -44,7 +45,7 @@
   }
 </script>
 
-<dialog aria-labelledby="change-title" {onclose} {@attach open}>
+<dialog aria-labelledby="change-title" {onclose} {@attach open} in:appear={{ y: 12 }}>
   <h2 id="change-title">{part === 'avatar' ? 'Change your avatar' : 'Change your pet'}</h2>
   <form onsubmit={submit}>
     {#if part === 'avatar'}

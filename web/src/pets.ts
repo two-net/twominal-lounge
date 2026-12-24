@@ -1,5 +1,6 @@
 import type { NamedPet, PetKind } from './appearance'
 import { areaName, canStep, directions, findPath, isFree, type Facing, type Tile } from './map'
+import { appMotion } from './motion.svelte'
 import { Mover, type Spot } from './mover'
 import { drawStar, fade, LEVEL_UP_MS, Moment, rise } from './training'
 import type { Walker } from './walking'
@@ -34,8 +35,6 @@ const walks: Record<PetKind, { hop: number; lean: number }> = {
   hedgehog: { hop: 0.01, lean: 0.03 },
   duck: { hop: 0.01, lean: 0.1 },
 }
-
-const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
 
 export type PetMood = 'awake' | 'happy' | 'asleep'
 
@@ -140,13 +139,14 @@ export class Pet extends Mover {
     }
     if (party || happy) {
       const [times, height] = party ? [6, 0.24] : [4, 0.14]
-      const hop = height * Math.abs(Math.sin(Math.PI * times * (party ?? happy)!.part))
+      const jump = Math.abs(Math.sin(Math.PI * times * (party ?? happy)!.part))
+      const hop = appMotion.isReduced ? 0 : height * jump
       // So that everyone can see its face
       return { ...pose, facing: 'down', mood, stride: 0, hop }
     }
     // Each one breathes at a moment of its own, and more slowly while it sleeps.
     const [depth, ms] = mood === 'asleep' ? [0.035, 900] : [0.02, 420]
-    const breath = reducedMotion.matches ? 0 : depth * Math.sin(now / ms + this.#ownerAt.x)
+    const breath = appMotion.isReduced ? 0 : depth * Math.sin(now / ms + this.#ownerAt.x)
     return { ...pose, mood, stride: 0, stretch: 1 + breath }
   }
 
@@ -341,7 +341,7 @@ function drawSleep(
   const letters = 3
   for (let letter = 0; letter < letters; letter++) {
     const start = letter / letters
-    const part = reducedMotion.matches ? start + 0.2 : (now / SLEEP_BEAT_MS + start) % 1
+    const part = appMotion.isReduced ? start + 0.2 : (now / SLEEP_BEAT_MS + start) % 1
     const size = (0.14 + 0.1 * part) * tile
     context.globalAlpha = Math.min(part / 0.2, 1, (1 - part) / 0.3)
     context.font = `800 ${size}px system-ui, sans-serif`
