@@ -485,7 +485,7 @@
           class="map"
           tabindex="0"
           role="application"
-          aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D. Press E beside a chair or sofa to sit, at a locked door to knock, and beside a pet to play with it. Press T to chat. Press F to attack someone in front of you, just for fun, or a dummy in the training room to earn EXP. Emotes: {emoteHint}."
+          aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D. Press E beside a chair or sofa to sit, at a locked door to knock, and beside a pet to play with it. Press T to chat. Press M to mute or unmute your microphone, also outside the map. Press F to attack someone in front of you, just for fun, or a dummy in the training room to earn EXP. Emotes: {emoteHint}."
           onkeydown={press}
           onkeyup={release}
           onblur={() => live.walker?.releaseAll()}
@@ -540,7 +540,8 @@
     <p>
       Walk with the arrow keys or W, A, S and D, or click a spot on the map. Press E beside a chair
       or sofa to sit, at a locked door to knock, and beside a pet to play with it. You can also
-      click any pet, or point at it to see its name. Press T to chat.
+      click any pet, or point at it to see its name. Press T to chat, and M to mute or unmute your
+      microphone.
     </p>
     <p>
       Press F to attack someone in front of you, just for fun. A shield marks those who are out of

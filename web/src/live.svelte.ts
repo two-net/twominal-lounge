@@ -2,6 +2,7 @@ import { SvelteMap } from 'svelte/reactivity'
 import { Activity } from './activity'
 import type { Appearance, NamedPet, PetKind } from './appearance'
 import { Chat, type Deletion, type Delivery } from './chat.svelte'
+import { effects } from './effects'
 import type { Emote } from './emotes'
 import type { Condition, Hit } from './fighting'
 import {
@@ -22,6 +23,7 @@ import { recall, remember } from './storage'
 import { appTheme, type Theme } from './theme.svelte'
 import { Dummy, type DummyState, type Progress } from './training'
 import { Voice, type Connection, type PushToTalk, type VoiceSettings } from './voice.svelte'
+import { appVolumes, type Volumes } from './volumes.svelte'
 import { Me, Other, type WalkEnd } from './walking'
 
 /** The settings that the service sends to its apps. See `src/live.rs`. */
@@ -56,6 +58,7 @@ type ServiceMessage =
       push_to_talk: PushToTalk
       theme: Theme
       reduced_motion: ReducedMotion
+      volumes: Volumes
       progress: Progress
       pets: NamedPet[]
       people: (Person & Condition & Spot)[]
@@ -284,6 +287,7 @@ class Live {
           this.voice.setPushToTalk(message.push_to_talk)
           appTheme.use(message.theme)
           appMotion.use(message.reduced_motion)
+          appVolumes.use(message.volumes)
           this.petNames = Object.fromEntries(message.pets.map(({ kind, name }) => [kind, name]))
         }
         for (const person of message.people) this.#show(person)
@@ -326,7 +330,10 @@ class Live {
           person.username === message.username ? { ...person, level: message.level } : person,
         )
         this.#walkerOf(message.username)?.levelUp(message.level, message)
-        if (message.username === this.username) this.newLevel = message.level
+        if (message.username === this.username) {
+          this.newLevel = message.level
+          effects.play('level_up')
+        }
         break
       case 'progress':
         this.walker?.gain(message.total_exp - (this.progress?.total_exp ?? 0))
@@ -370,8 +377,9 @@ class Live {
         this.#leaveOthers()
         if (message.type === 'signed_out') {
           this.chat.forget()
-          // Unlike the theme, only the account keeps this.
+          // Unlike the theme, only the account keeps these.
           appMotion.use('system')
+          appVolumes.reset()
         }
         break
     }
@@ -453,6 +461,10 @@ class Live {
   }
 
   #changeDoor(door: Door) {
+    const before = this.doors.get(door.room)?.knocks ?? []
+    const isNew = ({ username }: { username: string }) =>
+      !before.some((knock) => knock.username === username)
+    if (door.room === this.room && door.knocks.some(isNew)) effects.play('knock')
     const hasKnocked = this.#knock && this.doorway === door.room
     if (door.is_locked) this.doors.set(door.room, door)
     else this.doors.delete(door.room)
@@ -469,8 +481,16 @@ class Live {
   }
 
   #showHit(hit: Hit | DummyState, attacker: string) {
-    if ('username' in hit) this.#walkerOf(hit.username)?.takeHit(hit)
-    else this.dummyAt(hit)?.takeHit(hit, this.#walkerOf(attacker)?.tile.x ?? hit.x)
+    const isByMe = attacker === this.username
+    if ('username' in hit) {
+      this.#walkerOf(hit.username)?.takeHit(hit)
+      const isOnMe = hit.username === this.username
+      if (!isByMe && !isOnMe) return
+      effects.play(!hit.health ? 'knockout' : isOnMe ? 'hurt' : 'hit')
+    } else {
+      this.dummyAt(hit)?.takeHit(hit, this.#walkerOf(attacker)?.tile.x ?? hit.x)
+      if (isByMe) effects.play(hit.health ? 'hit' : 'beaten')
+    }
   }
 
   #without(username: string) {

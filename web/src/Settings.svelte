@@ -5,6 +5,7 @@
   import NotificationSwitch from './NotificationSwitch.svelte'
   import PushToTalk from './PushToTalk.svelte'
   import { appTheme } from './theme.svelte'
+  import VolumeSliders from './VolumeSliders.svelte'
 
   /** What the user can change about the app. Every change applies at once (SET-1). */
   let { onclose }: { onclose: () => void } = $props()
@@ -47,6 +48,7 @@
     use={(choice) => appMotion.use(choice)}
   />
   <DeviceTests />
+  <VolumeSliders />
   <PushToTalk />
   <NotificationSwitch />
   <div class="buttons">

@@ -1,5 +1,6 @@
 <script lang="ts" generics="Value extends string">
   import { post } from './post'
+  import { Saver } from './saver.svelte'
 
   /** Lets the user choose one of a few values for a setting that the account keeps (SET-1). */
   let { legend, hint, options, name, address, current, use }: {
@@ -18,31 +19,15 @@
 
   const id = $props.id()
 
-  /** What the account has. */
-  // svelte-ignore state_referenced_locally
-  let saved = current
-  let isSaving = false
-  /** Why a change was not saved. */
-  let problem = $state('')
+  const saver = new Saver<Value>({
+    current: () => current,
+    use: (value) => use(value),
+    send: (value) => post(address, { [name]: value }),
+  })
 
-  /** Applies at once, and goes back if the service does not save it. */
-  async function change(value: Value) {
-    problem = ''
+  function change(value: Value) {
     use(value)
-    // One at a time, or an older one could be the last to arrive.
-    if (isSaving) return
-    isSaving = true
-    while (current !== saved) {
-      const latest = current
-      const result = await post(address, { [name]: latest })
-      if (result.problem) {
-        problem = result.problem
-        use(saved)
-      } else {
-        saved = latest
-      }
-    }
-    isSaving = false
+    saver.save()
   }
 
   /** While an arrow key is held down, the whole page would flash in one theme after another (ANI-6). */
@@ -69,7 +54,7 @@
     {/each}
   </fieldset>
   <p id="{id}-hint" class="hint">{hint}</p>
-  <p role="status">{problem}</p>
+  <p role="status">{saver.problem}</p>
 </div>
 
 <style>

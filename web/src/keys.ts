@@ -27,6 +27,9 @@ export const CHAT_KEY = 'KeyT'
 
 export const ATTACK_KEY = 'KeyF'
 
+/** Unlike the ones above, this also works while the map is not in focus (SET-3). */
+export const MUTE_KEY = 'KeyM'
+
 /** Every key that cannot get another job (SET-4). */
 const taken = new Set([
   ...Object.keys(walkKeys),
@@ -34,8 +37,7 @@ const taken = new Set([
   INTERACT_KEY,
   CHAT_KEY,
   ATTACK_KEY,
-  // To mute, which is still to come
-  'KeyM',
+  MUTE_KEY,
   // Lists and sliders
   ...['Home', 'End', 'PageUp', 'PageDown'],
   // The browser and the system

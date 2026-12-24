@@ -23,7 +23,7 @@ use crate::database::has_code;
 use crate::limit::Limit;
 use crate::models::{
     Appearance, Block, Look, Message, NamedPet, Pet, PetKind, PushToTalk, ReducedMotion, Settings,
-    SignIn, Theme, User,
+    SignIn, Theme, User, Volumes,
 };
 
 /// Characters, not bytes (ACC-3).
@@ -158,6 +158,7 @@ pub enum Refusal {
     InvalidUsername,
     InvalidPassword,
     InvalidKey,
+    InvalidVolume,
     InvalidPetName,
     UsernameTaken,
     WrongPassword,
@@ -188,6 +189,7 @@ impl Display for Refusal {
             }
             Self::InvalidPassword => "A password has at least 12 characters.",
             Self::InvalidKey => "This key does not work here. Choose another one.",
+            Self::InvalidVolume => "A volume goes from 0 to 100%.",
             Self::InvalidPetName => "The name of a pet has at most 20 characters.",
             Self::UsernameTaken => "This username is taken. Choose another one.",
             // The same for a name that nobody has.
@@ -598,6 +600,22 @@ impl Accounts {
         reduced_motion: ReducedMotion,
     ) -> Result<u64, Refusal> {
         let change = |settings: &mut Settings| settings.reduced_motion = reduced_motion;
+        self.change_settings(token, change).await
+    }
+
+    /// Changes how loud the app is for the user of a device, on every device (SET-1).
+    pub async fn set_volumes(
+        &self,
+        token: &Token,
+        Volumes { voice, effects }: Volumes,
+    ) -> Result<u64, Refusal> {
+        if voice.max(effects) > 100 {
+            return Err(Refusal::InvalidVolume);
+        }
+        let change = |settings: &mut Settings| {
+            settings.voice_volume = voice;
+            settings.effects_volume = effects;
+        };
         self.change_settings(token, change).await
     }
 

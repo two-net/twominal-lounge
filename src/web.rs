@@ -163,8 +163,9 @@ fn router(
         .route("/theme", post(live::set_theme).with_state(live.clone()))
         .route(
             "/reduced-motion",
-            post(live::set_reduced_motion).with_state(live),
+            post(live::set_reduced_motion).with_state(live.clone()),
         )
+        .route("/volumes", post(live::set_volumes).with_state(live))
         .nest("/chat", chat)
         .route("/sign-up", post(sign_in::sign_up))
         .route("/sign-in", post(sign_in::sign_in))

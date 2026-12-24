@@ -146,6 +146,7 @@ impl IntoResponse for Refusal {
             Self::InvalidUsername
             | Self::InvalidPassword
             | Self::InvalidKey
+            | Self::InvalidVolume
             | Self::InvalidPetName
             | Self::InvalidMessage
             | Self::OwnUsername => StatusCode::UNPROCESSABLE_ENTITY,

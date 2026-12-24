@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { elsewhere, isDesktop } from './elsewhere.svelte'
-  import { isTextField, keyLabel, keyName } from './keys'
+  import { isTextField, keyLabel, keyName, MUTE_KEY } from './keys'
   import { live } from './live.svelte'
 
   /** The microphone, the camera, sharing, and who can hear and see the user. */
@@ -18,12 +18,25 @@
     return usernames.length ? `Connected to ${names.format(usernames)}` : 'Connected to nobody'
   })
 
-  /** Holding the key works wherever the focus is, except where the user types (SET-3). */
+  /** Whether the user has muted or unmuted with the key, which can be far from the button. */
+  let hasUsedKey = $state(false)
+
+  /**
+   * Both keys work wherever the focus is, except where the user types (SET-3). Only one of them
+   * has a job at a time, because push to talk replaces the button and what it does (PTT-3).
+   */
   function press(event: KeyboardEvent) {
-    if (!voice.pushToTalk.is_on) return
     // These belong to the browser. On a Mac, the key would never be reported as up.
     if (event.ctrlKey || event.metaKey || event.altKey) return voice.release('key')
-    if (keyName(event.code) !== voice.pushToTalk.key || isTextField(event.target)) return
+    if (isTextField(event.target)) return
+    if (!voice.pushToTalk.is_on) {
+      if (event.code !== MUTE_KEY) return
+      event.preventDefault()
+      if (event.repeat) return
+      hasUsedKey = true
+      return voice.toggleMicrophone()
+    }
+    if (keyName(event.code) !== voice.pushToTalk.key) return
     event.preventDefault()
     // The key may be down for another reason, for example because it was just chosen.
     if (!event.repeat) voice.hold('key')
@@ -79,6 +92,7 @@
   <button
     class={{ indicator: voice.pushToTalk.is_on }}
     disabled={voice.isAsking || voice.pushToTalk.is_on}
+    aria-keyshortcuts={voice.pushToTalk.is_on ? undefined : 'M'}
     onclick={() => voice.toggleMicrophone()}
   >
     <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -119,6 +133,11 @@
     {voice.notice}
     {voice.cameraNotice}
     {voice.shareNotice}
+  </p>
+  <p class="for-screen-readers" role="status">
+    {#if hasUsedKey && !voice.isAsking && !voice.pushToTalk.is_on}
+      Your microphone is {voice.isMuted ? 'muted' : 'on'}.
+    {/if}
   </p>
 </div>
 

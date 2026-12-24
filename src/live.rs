@@ -30,7 +30,7 @@ use crate::doors::Door;
 use crate::level::Progress;
 use crate::map::Map;
 use crate::marks::{Action, Change};
-use crate::models::{Appearance, NamedPet, PushToTalk, ReducedMotion, Theme, User};
+use crate::models::{Appearance, NamedPet, PushToTalk, ReducedMotion, Theme, User, Volumes};
 use crate::relay::{self, Command};
 use crate::sign_in;
 use crate::training::{DummyState, Training};
@@ -167,6 +167,8 @@ enum ServiceMessage<'a> {
         theme: Theme,
         /// And this.
         reduced_motion: ReducedMotion,
+        /// And these.
+        volumes: Volumes,
         /// The level and the EXP of the user.
         progress: Progress,
         /// All pets that the user has ever had out, with their names. These are as they were when
@@ -441,6 +443,22 @@ pub async fn set_reduced_motion(
     }
 }
 
+/// Changes how loud the app is, which follows the user to every device (SET-1). Nobody else has
+/// to know.
+pub async fn set_volumes(
+    State(live): State<Live>,
+    headers: HeaderMap,
+    Json(volumes): Json<Volumes>,
+) -> Response {
+    let Some(token) = sign_in::token(&headers) else {
+        return Refusal::SignedOut.into_response();
+    };
+    match live.accounts.set_volumes(&token, volumes).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
 /// Turns the request of an app into a live connection.
 pub async fn connect(
     State(live): State<Live>,
@@ -525,6 +543,7 @@ async fn run(
             push_to_talk: user.settings.0.push_to_talk(),
             theme: user.settings.0.theme,
             reduced_motion: user.settings.0.reduced_motion,
+            volumes: user.settings.0.volumes(),
             progress,
             pets: &pets,
             people,

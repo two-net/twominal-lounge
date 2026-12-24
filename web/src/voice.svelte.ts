@@ -5,6 +5,7 @@ import type { ShareOverlay } from './overlay.svelte'
 import { explainShare } from './permissions'
 import { chooseScreen, type Screen } from './screen'
 import { MicrophoneLevel, Speaking, VoiceLevel } from './speaking'
+import { appVolumes } from './volumes.svelte'
 
 /** What the service says about voice. See `src/live.rs`. */
 export interface VoiceSettings {
@@ -514,7 +515,8 @@ export class Voice {
   }
 
   #loudness(username: string): number {
-    const { level, isMuted } = this.volumeOf(username)
+    const { level: personal, isMuted } = this.volumeOf(username)
+    const level = personal * (appVolumes.current.voice / 100)
     const me = this.#surroundings.me()
     const other = this.#surroundings.other(username)
     if (isMuted || !me || !other || !this.#settings) return 0

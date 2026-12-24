@@ -24,6 +24,7 @@ export default defineConfig({
       '/push-to-talk': 'http://localhost:8080',
       '/theme': 'http://localhost:8080',
       '/reduced-motion': 'http://localhost:8080',
+      '/volumes': 'http://localhost:8080',
       '/chat': 'http://localhost:8080',
     },
   },

@@ -206,6 +206,13 @@ impl Settings {
             key: self.push_to_talk_key.clone(),
         }
     }
+
+    pub fn volumes(&self) -> Volumes {
+        Volumes {
+            voice: self.voice_volume,
+            effects: self.effects_volume,
+        }
+    }
 }
 
 /// Whether the microphone only sends sound while the user holds a key, and which one
@@ -216,6 +223,14 @@ impl Settings {
 pub struct PushToTalk {
     pub is_on: bool,
     pub key: String,
+}
+
+/// How loud the app plays voices and its own sounds, in percent (SET-1). The web app does the
+/// rest, see `web/src/volumes.svelte.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Volumes {
+    pub voice: u8,
+    pub effects: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
