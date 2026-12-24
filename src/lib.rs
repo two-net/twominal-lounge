@@ -16,6 +16,7 @@ pub mod marks;
 pub mod models;
 pub mod relay;
 pub mod sign_in;
+pub mod training;
 pub mod visits;
 pub mod voice;
 pub mod web;

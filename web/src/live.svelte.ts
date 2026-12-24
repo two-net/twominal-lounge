@@ -4,11 +4,20 @@ import type { Appearance } from './appearance'
 import { Chat, type Deletion, type Delivery } from './chat.svelte'
 import type { Emote } from './emotes'
 import type { Condition, Hit } from './fighting'
-import { areaName, doorwayAt, isLoungeFloor, meetingRoom } from './map'
+import {
+  areaName,
+  doorwayAt,
+  dummies,
+  isLoungeFloor,
+  isTrainingRoom,
+  meetingRoom,
+  type Tile,
+} from './map'
 import { Marks, type Action, type Marked } from './marks.svelte'
 import { ShareOverlay } from './overlay.svelte'
 import type { PersonStatus } from './status'
 import { recall, remember } from './storage'
+import { Dummy, type DummyState, type Progress } from './training'
 import { Voice, type Connection, type PushToTalk, type VoiceSettings } from './voice.svelte'
 import { Me, Other, type Spot, type WalkEnd } from './walking'
 
@@ -42,13 +51,17 @@ type ServiceMessage =
       username: string
       settings: AppSettings
       push_to_talk: PushToTalk
+      progress: Progress
       people: (Person & Condition & Spot)[]
       doors: Door[]
+      dummies: DummyState[]
     }
   | ({ type: 'person' } & Person & Condition & Spot)
   | ({ type: 'moved'; username: string } & Spot)
   | { type: 'emoted'; username: string; emote: Emote }
-  | { type: 'attacked'; username: string; hit: Hit | null }
+  | { type: 'attacked'; username: string; hit: Hit | DummyState | null }
+  | ({ type: 'leveled_up'; username: string; level: number } & Condition)
+  | ({ type: 'progress' } & Progress)
   | ({ type: 'put_back' } & Spot)
   | { type: 'left'; username: string }
   | ({ type: 'door' } & Door)
@@ -119,10 +132,16 @@ class Live {
   )
   /** Whether someone has let in the user, who is still in the doorway. */
   isLetIn = $derived(this.#knock?.is_let_in ?? false)
+  /** The level and the EXP of the user. Set from the first time that they are in the lounge. */
+  progress = $state.raw<Progress>()
+  /** The last level that the user has reached during this visit. */
+  newLevel = $state<number>()
   /** Where the user of this app is. */
   walker: Me | undefined
   /** Where everyone else is, by username. */
   others = new Map<string, Other>()
+  /** The targets in the training room. */
+  dummies = dummies.map((tile) => new Dummy(tile))
   /** The marks on the real screen while the user shares it, only on desktop. */
   overlay = new ShareOverlay({
     send: (action) => this.#mark(this.username, action),
@@ -202,6 +221,7 @@ class Live {
     this.areas.clear()
     this.doors.clear()
     this.room = this.doorway = undefined
+    this.newLevel = undefined
     this.#putBacks = 0
     this.#activity.startOver()
     this.#leaveOthers()
@@ -239,6 +259,7 @@ class Live {
         this.placeInLine = undefined
         this.username = message.username
         this.settings = message.settings
+        this.progress = message.progress
         this.people = message.people
         for (const username of this.others.keys()) {
           if (!message.people.some((person) => person.username === username)) {
@@ -252,6 +273,8 @@ class Live {
         }
         this.doors.clear()
         for (const door of message.doors) this.doors.set(door.room, door)
+        for (const dummy of this.dummies) dummy.receive({ health: 1, returns_in_ms: 0 })
+        for (const state of message.dummies) this.dummyAt(state)?.receive(state)
         // If this comes again during a visit, the service does not know the latest.
         if (this.status !== 'connected') this.voice.setPushToTalk(message.push_to_talk)
         this.status = 'connected'
@@ -280,7 +303,18 @@ class Live {
         // As above
         this.others.get(message.username)?.attack()
         this.#walkerOf(message.username)?.fighter.expose()
-        if (message.hit) this.#walkerOf(message.hit.username)?.takeHit(message.hit)
+        if (message.hit) this.#showHit(message.hit, message.username)
+        break
+      case 'leveled_up':
+        this.people = this.people.map((person) =>
+          person.username === message.username ? { ...person, level: message.level } : person,
+        )
+        this.#walkerOf(message.username)?.levelUp(message.level, message)
+        if (message.username === this.username) this.newLevel = message.level
+        break
+      case 'progress':
+        this.walker?.gain(message.total_exp - (this.progress?.total_exp ?? 0))
+        this.progress = message
         break
       case 'put_back':
         this.#putBacks++
@@ -328,6 +362,11 @@ class Live {
   /** Walks to someone, and tells how that ends (MAP-6). */
   walkToPerson(username: string, onend: (how: WalkEnd) => void) {
     this.walker?.walkToPerson(() => this.others.get(username)?.tile, onend)
+  }
+
+  /** The dummy on a tile, if there is one. */
+  dummyAt({ x, y }: Tile): Dummy | undefined {
+    return this.dummies.find(({ tile }) => tile.x === x && tile.y === y)
   }
 
   /** Whether nobody else can enter a meeting room (VOC-4). */
@@ -404,6 +443,11 @@ class Live {
     return username === this.username ? this.walker : this.others.get(username)
   }
 
+  #showHit(hit: Hit | DummyState, attacker: string) {
+    if ('username' in hit) this.#walkerOf(hit.username)?.takeHit(hit)
+    else this.dummyAt(hit)?.takeHit(hit, this.#walkerOf(attacker)?.tile.x ?? hit.x)
+  }
+
   #without(username: string) {
     return this.people.filter((person) => person.username !== username)
   }
@@ -421,8 +465,12 @@ class Live {
         },
         emote: (emote) => this.#send({ type: 'emote', emote }),
         attack: () => this.#send({ type: 'attack' }),
-        // Whoever presses the key is not away any more, even if the service has not said so yet.
-        canFight: () => isLoungeFloor(this.walker!.tile) && this.me?.status !== 'do_not_disturb',
+        canFight: () => {
+          const { tile } = this.walker!
+          // Whoever presses the key is not away any more, even if the service has not said so yet.
+          const canHitOthers = isLoungeFloor(tile) && this.me?.status !== 'do_not_disturb'
+          return canHitOthers || isTrainingRoom(tile)
+        },
         attackGapMs: () => this.settings?.combat.cooldown_ms ?? Infinity,
         isTaken: (seat) => {
           return [...this.others.values()].some(({ tile }) => tile.x === seat.x && tile.y === seat.y)

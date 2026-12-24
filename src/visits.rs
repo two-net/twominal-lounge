@@ -8,12 +8,14 @@
 //!
 //! The service decides positions, not the apps (SEC-2): [`Visit::walk`] lets nobody
 //! through a wall, onto a taken seat or into a closed room, and nobody walk faster than
-//! others. It decides who is hit in a fight too, see [`Visit::attack`].
+//! others. It decides who is hit in a fight too, see [`Visit::attack`], and who gets EXP in the
+//! training room.
 //!
 //! This is kept in memory only, because the database holds nothing of the kind
-//! (DAT-1) and only one copy of the service runs (ARC-4).
+//! (DAT-1) and only one copy of the service runs (ARC-4). EXP is the exception, and
+//! [`crate::training`] saves it.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::mem;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,10 +29,12 @@ use crate::chat::{Delivery, Handed, Said};
 use crate::combat::{Condition, Fighter, Fighting};
 use crate::connections::{Pair, Rules, Slots, Someone};
 use crate::doors::Door;
+use crate::level::Progress;
 use crate::map::{AreaKind, Facing, Map, Tile};
 use crate::marks::{self, Action, Board, Change, Guest};
 use crate::models::Appearance;
 use crate::relay::{self, Command};
+use crate::training::{Dummy, DummyState, Ledger, Training};
 
 /// News that a busy connection can catch up on, which is 4 seconds of 200 people
 /// walking. One that misses more starts over with [`Visits::watch`].
@@ -99,13 +103,16 @@ pub struct Person {
     pub spot: Spot,
 }
 
-/// Someone who was hit in a fight.
+/// Whoever or whatever was hit by an attack, and how they are doing after it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Hit {
-    pub username: String,
-    /// How they are doing after it.
-    #[serde(flatten)]
-    pub condition: Condition,
+#[serde(untagged)]
+pub enum Hit {
+    Person {
+        username: String,
+        #[serde(flatten)]
+        condition: Condition,
+    },
+    Dummy(DummyState),
 }
 
 /// Where someone is, or will be at the end of the step that they are taking.
@@ -179,11 +186,17 @@ pub enum News {
         username: String,
         emote: Emote,
     },
-    /// Someone attacks (PVP-1).
+    /// Someone attacks (PVP-1, TRN-2).
     Attacked {
         username: String,
         /// Nobody, if they have missed.
         hit: Option<Hit>,
+    },
+    /// Someone has reached a new level (TRN-7).
+    LeveledUp {
+        username: String,
+        level: u32,
+        condition: Condition,
     },
     Left {
         username: String,
@@ -228,6 +241,7 @@ pub struct Visits {
     /// Who is connected. This also has the most people in a meeting room at once.
     rules: Rules,
     fighting: Fighting,
+    training: Training,
     /// How long a finished line on a share stays.
     fade: Duration,
     /// Passes on voices, video and shares. Only used while `current` is locked, so that the commands are
@@ -250,6 +264,10 @@ struct Current {
     doors: Vec<Door>,
     /// Everyone in the lounge who is connected. [`Visits::reconnect`] keeps this correct.
     connections: HashSet<Pair>,
+    /// The targets in the training room.
+    dummies: Vec<Dummy>,
+    /// How much EXP people have. The database gets it a bit later.
+    ledger: Ledger,
 }
 
 /// Someone on the way into the lounge.
@@ -257,11 +275,14 @@ struct Arrival {
     user_id: u64,
     username: String,
     appearance: Appearance,
-    level: u32,
+    /// As it was in the database when the user connected.
+    stored_exp: u64,
     presence: Presence,
     blocks: HashSet<u64>,
     /// Tells the visit about its place in line.
     place_in_line: watch::Sender<Option<usize>>,
+    /// Tells the visit about the EXP of the user.
+    progress: watch::Sender<Progress>,
     /// Tells the visit who the user is connected to.
     connected: watch::Sender<Vec<Connection>>,
     /// Hands nearby and direct messages to the visit.
@@ -287,7 +308,9 @@ struct Place {
     /// The cursors and lines on what they share, if they share a screen or a window. Nobody
     /// does on arrival.
     share: Option<Board>,
-    /// Tells the visit about them.
+    /// Tells the visit about the EXP of the user. Nobody else has to know more than the level.
+    progress: watch::Sender<Progress>,
+    /// Tells the visit about those the user is connected to.
     connected: watch::Sender<Vec<Connection>>,
     /// Hands nearby and direct messages to the visit.
     messages: broadcast::Sender<Handed>,
@@ -354,20 +377,25 @@ impl Visits {
         capacity: usize,
         rules: Rules,
         fighting: Fighting,
+        training: Training,
         fade: Duration,
         relay: UnboundedSender<Command>,
     ) -> Self {
+        let dummies = map.dummies().map(|tile| Dummy::new(&training, tile));
         let current = Current {
             people: HashMap::new(),
             line: VecDeque::new(),
             doors: map.meeting_rooms().map(Door::new).collect(),
             connections: HashSet::new(),
+            dummies: dummies.collect(),
+            ledger: Ledger::default(),
         };
         Self {
             map,
             capacity,
             rules,
             fighting,
+            training,
             fade,
             relay,
             current: Mutex::new(current),
@@ -385,18 +413,21 @@ impl Visits {
     /// one already, that one ends at this moment, even if its device takes a while to
     /// notice, and the new one takes over its place in the lounge or in line.
     ///
-    /// Whoever begins a visit is not away.
+    /// Whoever begins a visit is not away. `stored_exp` is what the database has for them, and
+    /// that can be a bit old.
     pub fn enter(
         &self,
         user_id: u64,
         username: String,
         appearance: Appearance,
-        level: u32,
+        stored_exp: u64,
         do_not_disturb: bool,
         blocks: HashSet<u64>,
     ) -> Visit<'_> {
         let end = Arc::new(Notify::new());
         let (sender, place_in_line) = watch::channel(None);
+        let progress = self.training.levels.progress(stored_exp);
+        let (progress_sender, progress) = watch::channel(progress);
         let (connected_sender, connected) = watch::channel(Vec::new());
         let messages = broadcast::Sender::new(MESSAGE_BACKLOG);
         let marks = broadcast::Sender::new(MARK_BACKLOG);
@@ -404,13 +435,14 @@ impl Visits {
             user_id,
             username,
             appearance,
-            level,
+            stored_exp,
             presence: Presence {
                 do_not_disturb,
                 is_away: false,
             },
             blocks,
             place_in_line: sender,
+            progress: progress_sender,
             connected: connected_sender,
             messages: messages.clone(),
             marks: marks.clone(),
@@ -435,6 +467,7 @@ impl Visits {
             visits: self,
             user_id,
             place_in_line,
+            progress,
             connected,
             messages,
             marks,
@@ -465,12 +498,19 @@ impl Visits {
     /// the lounge already, that visit ends.
     fn admit(&self, current: &mut Current, arrival: Arrival) {
         let now = Instant::now();
-        let fighter = Fighter::new(&self.fighting, arrival.level, now);
+        let total_exp = current.ledger.open(arrival.user_id, arrival.stored_exp);
+        let progress = self.training.levels.progress(total_exp);
+        // The visit looks at this when it begins, so there is no change to tell it about.
+        arrival.progress.send_if_modified(|last| {
+            *last = progress;
+            false
+        });
+        let fighter = Fighter::new(&self.fighting, progress.level, now);
         let tile = self.map.entrance(arrival.user_id);
         let person = Person {
             username: arrival.username,
             appearance: arrival.appearance,
-            level: arrival.level,
+            level: progress.level,
             status: Status::new(arrival.presence, self.map.area(tile)),
             condition: fighter.condition(now),
             spot: Spot {
@@ -486,6 +526,7 @@ impl Visits {
             slots: Slots::new(self.slots()),
             has_camera: false,
             share: None,
+            progress: arrival.progress,
             connected: arrival.connected,
             messages: arrival.messages,
             marks: arrival.marks,
@@ -646,6 +687,15 @@ impl Visits {
         area != AreaKind::LoungeFloor || do_not_disturb || is_away
     }
 
+    /// How far away a tile is, squared, if an attack from a spot gets there (PVP-4).
+    fn reach(&self, from: Spot, to: Tile) -> Option<i64> {
+        let [x, y] = [to.x - from.tile.x, to.y - from.tile.y].map(i64::from);
+        let distance = x * x + y * y;
+        let reach = self.fighting.reach_tiles;
+        let is_near = distance as f64 <= reach * reach;
+        (is_near && from.facing.is_toward(from.tile, to)).then_some(distance)
+    }
+
     /// The nearest person who an attack from a spot can hit, if there is one.
     fn target(
         &self,
@@ -655,14 +705,9 @@ impl Visits {
         now: Instant,
     ) -> Option<u64> {
         let blocks = &people.get(&attacker)?.blocks;
-        let reach = self.fighting.reach_tiles;
         let targets = people.iter().filter_map(|(&user_id, place)| {
-            let to = place.person.spot.tile;
-            let [x, y] = [to.x - from.tile.x, to.y - from.tile.y].map(i64::from);
-            let distance = x * x + y * y;
+            let distance = self.reach(from, place.person.spot.tile)?;
             let can_be_hit = user_id != attacker
-                && distance as f64 <= reach * reach
-                && from.facing.is_toward(from.tile, to)
                 && !self.is_protected(place)
                 && !place.fighter.is_safe(now)
                 // The two cannot attack each other (MOD-1).
@@ -671,6 +716,65 @@ impl Visits {
             can_be_hit.then_some((distance, user_id))
         });
         targets.min().map(|(_, user_id)| user_id)
+    }
+
+    /// The nearest dummy that an attack from a spot can hit, if there is one.
+    fn dummy<'a>(
+        &self,
+        dummies: &'a mut [Dummy],
+        from: Spot,
+        now: Instant,
+    ) -> Option<&'a mut Dummy> {
+        let targets = dummies.iter_mut().filter(|dummy| !dummy.is_beaten(now));
+        let targets = targets.filter_map(|dummy| Some((self.reach(from, dummy.tile())?, dummy)));
+        let nearest = targets.min_by_key(|&(distance, _)| distance);
+        nearest.map(|(_, dummy)| dummy)
+    }
+
+    /// Gives EXP to users for a dummy that was beaten (TRN-3), also to those who have left. They
+    /// find it when they return.
+    fn reward(&self, current: &mut Current, user_ids: BTreeSet<u64>, now: Instant) {
+        let Training {
+            exp_per_dummy,
+            levels,
+            ..
+        } = self.training;
+        for user_id in user_ids {
+            let ledger = &mut current.ledger;
+            let Some(total_exp) = ledger.add(user_id, exp_per_dummy, levels.most_exp()) else {
+                continue;
+            };
+            let Some(place) = current.people.get_mut(&user_id) else {
+                continue;
+            };
+            let progress = levels.progress(total_exp);
+            place.progress.send_if_modified(|last| {
+                let has_changed = *last != progress;
+                *last = progress;
+                has_changed
+            });
+            let level = progress.level;
+            if level > place.person.level {
+                place.person.level = level;
+                place.fighter.level_up(&self.fighting, level, now);
+                self.announce(News::LeveledUp {
+                    username: place.person.username.clone(),
+                    level,
+                    condition: place.fighter.condition(now),
+                });
+            }
+        }
+    }
+
+    /// Everyone whose latest EXP is not in the database yet, and how much they have.
+    pub fn unsaved_exp(&self) -> Vec<(u64, u64)> {
+        self.current.lock().unwrap().ledger.unsaved()
+    }
+
+    /// Notes that the database has this much EXP for a user.
+    pub fn note_saved_exp(&self, user_id: u64, exp: u64) {
+        let mut current = self.current.lock().unwrap();
+        current.ledger.note_saved(user_id, exp);
     }
 
     /// Whether a user is in the lounge, and not only in line.
@@ -742,6 +846,15 @@ impl Visits {
         (people.collect(), locked.collect(), self.news.subscribe())
     }
 
+    /// The dummies that are hurt or beaten. Look at them after [`Visits::watch`], so that no hit
+    /// is missing. One can then be among the news too, which changes nothing.
+    pub fn dummies(&self) -> Vec<DummyState> {
+        let current = self.current.lock().unwrap();
+        let now = Instant::now();
+        let hurt = current.dummies.iter().filter(|dummy| !dummy.is_unhurt(now));
+        hurt.map(|dummy| dummy.state(now)).collect()
+    }
+
     fn announce(&self, news: News) {
         // An error only means that nobody is watching.
         let _ = self.news.send(news);
@@ -754,6 +867,7 @@ pub struct Visit<'a> {
     visits: &'a Visits,
     user_id: u64,
     place_in_line: watch::Receiver<Option<usize>>,
+    progress: watch::Receiver<Progress>,
     connected: watch::Receiver<Vec<Connection>>,
     messages: broadcast::Sender<Handed>,
     marks: broadcast::Sender<Marked>,
@@ -765,6 +879,11 @@ impl Visit<'_> {
     /// is none once they are in the lounge.
     pub fn place_in_line(&self) -> watch::Receiver<Option<usize>> {
         self.place_in_line.clone()
+    }
+
+    /// The level and the EXP of the user, and every change to them in the training room.
+    pub fn progress(&self) -> watch::Receiver<Progress> {
+        self.progress.clone()
     }
 
     /// Everyone who the user is connected to, and every change to that. In line, that is
@@ -1033,17 +1152,23 @@ impl Visit<'_> {
         }
     }
 
-    /// Attacks the nearest person in front of the user, and shows it to everyone (PVP-4). It
-    /// passes by all who cannot be hit. Attacks that come too soon are ignored, and so are those
-    /// of someone who is protected or knocked out.
+    /// Attacks the nearest person in front of the user, or the nearest dummy in the training room,
+    /// and shows it to everyone (PVP-4). It passes by all that cannot be hit. Attacks that come too
+    /// soon are ignored, and so are those of someone who is knocked out. Those who are protected
+    /// can only train.
     pub fn attack(&self, now: Instant) {
         let visits = self.visits;
         let mut current = visits.current.lock().unwrap();
-        let people = &mut current.people;
+        let Current {
+            people, dummies, ..
+        } = &mut *current;
         let Some(place) = self.place(people) else {
             return;
         };
-        if visits.is_protected(place) || place.fighter.is_knocked_out(now) {
+        let is_training = visits.map.area(place.person.spot.tile) == AreaKind::TrainingRoom;
+        // This only keeps people from each other (PVP-2).
+        let is_protected = !is_training && visits.is_protected(place);
+        if is_protected || place.fighter.is_knocked_out(now) {
             return;
         }
         let cooldown = visits.fighting.cooldown;
@@ -1062,16 +1187,26 @@ impl Visit<'_> {
             ..
         } = place.person.clone();
         let damage = visits.fighting.damage(level);
-        let target = visits.target(people, self.user_id, spot, now);
-        let target = target.and_then(|user_id| people.get_mut(&user_id));
-        let hit = target.map(|target| {
-            target.fighter.hit(&visits.fighting, damage, now);
-            Hit {
-                username: target.person.username.clone(),
-                condition: target.fighter.condition(now),
-            }
-        });
+        // Those who have beaten a dummy with this.
+        let mut winners = BTreeSet::new();
+        let hit = if is_training {
+            visits.dummy(dummies, spot, now).map(|dummy| {
+                winners = dummy.hit(&visits.training, self.user_id, damage, now);
+                Hit::Dummy(dummy.state(now))
+            })
+        } else {
+            let target = visits.target(people, self.user_id, spot, now);
+            let target = target.and_then(|user_id| people.get_mut(&user_id));
+            target.map(|target| {
+                target.fighter.hit(&visits.fighting, damage, now);
+                Hit::Person {
+                    username: target.person.username.clone(),
+                    condition: target.fighter.condition(now),
+                }
+            })
+        };
         visits.announce(News::Attacked { username, hit });
+        visits.reward(&mut current, winners, now);
     }
 
     /// Shows everyone an emote of the user. Too many at once are ignored.
@@ -1244,6 +1379,7 @@ mod tests {
     use crate::doors::Knock;
     use crate::map;
     use crate::models::{Hair, HairColor, Look, Outfit, OutfitColor, PetKind, Skin};
+    use crate::training::tests::RULES as TRAINING;
 
     const APPEARANCE: Appearance = Appearance {
         look: Look {
@@ -1288,7 +1424,8 @@ mod tests {
             range_tiles: 3.0,
             max_people,
         };
-        Visits::new(map::tests::small(), capacity, rules, FIGHTING, FADE, relay)
+        let map = map::tests::small();
+        Visits::new(map, capacity, rules, FIGHTING, TRAINING, FADE, relay)
     }
 
     /// A lounge where people are protected after they arrive.
@@ -1311,7 +1448,18 @@ mod tests {
         blocks: &[u64],
     ) -> Visit<'a> {
         let blocks = blocks.iter().copied().collect();
-        visits.enter(user_id, username.to_owned(), APPEARANCE, 1, false, blocks)
+        visits.enter(user_id, username.to_owned(), APPEARANCE, 0, false, blocks)
+    }
+
+    fn enter_with_exp<'a>(
+        visits: &'a Visits,
+        user_id: u64,
+        username: &str,
+        stored_exp: u64,
+    ) -> Visit<'a> {
+        let blocks = HashSet::new();
+        let username = username.to_owned();
+        visits.enter(user_id, username, APPEARANCE, stored_exp, false, blocks)
     }
 
     const UNHURT: Condition = Condition {
@@ -1727,7 +1875,10 @@ mod tests {
     fn hits(news: &mut broadcast::Receiver<News>) -> Vec<Option<String>> {
         let news = std::iter::from_fn(|| news.try_recv().ok());
         let hits = news.filter_map(|news| match news {
-            News::Attacked { hit, .. } => Some(hit.map(|hit| hit.username)),
+            News::Attacked { hit, .. } => Some(hit.map(|hit| match hit {
+                Hit::Person { username, .. } => username,
+                Hit::Dummy(DummyState { tile, .. }) => format!("dummy at {}, {}", tile.x, tile.y),
+            })),
             _ => None,
         });
         hits.collect()
@@ -1754,7 +1905,7 @@ mod tests {
         first.attack(Instant::now());
         let attacked = News::Attacked {
             username: "one".to_owned(),
-            hit: Some(Hit {
+            hit: Some(Hit::Person {
                 username: "two".to_owned(),
                 condition: Condition {
                     health: 0.9,
@@ -1875,26 +2026,288 @@ mod tests {
         }
     }
 
+    /// A lounge with a training room.
+    fn visits_with_dummies() -> Visits {
+        let (relay, _) = mpsc::unbounded_channel();
+        let rules = Rules {
+            range_tiles: 3.0,
+            max_people: 100,
+        };
+        let map = Map::shipped();
+        Visits::new(map, 100, rules, FIGHTING, TRAINING, FADE, relay)
+    }
+
+    /// Puts someone on a spot at once, because every step on the way would take too long.
+    fn put(visits: &Visits, user_id: u64, spot: Spot) {
+        let mut current = visits.current.lock().unwrap();
+        current.people.get_mut(&user_id).unwrap().person.spot = spot;
+    }
+
+    /// Beside the first dummy, which is on the right.
+    const AT_DUMMY: Spot = Spot {
+        tile: Tile { x: 38, y: 4 },
+        facing: Facing::Right,
+    };
+
+    const DUMMY: &str = "dummy at 39, 4";
+
+    /// Attacks until something is beaten that has the health of a dummy, and returns the time
+    /// when the next one is back.
+    fn beat_dummy(attacker: &Visit, start: Instant) -> Instant {
+        for count in 0..5 {
+            attacker.attack(start + count * RULES.cooldown);
+        }
+        start + 4 * RULES.cooldown + TRAINING.respawn
+    }
+
+    fn total_exp(visit: &Visit) -> u64 {
+        visit.progress().borrow().total_exp
+    }
+
     #[test]
     fn nobody_can_fight_in_the_training_room() {
-        let visits = Visits {
-            map: Map::shipped(),
-            ..visits()
-        };
-        let (first, _second) = (enter(&visits, 1, "one"), enter(&visits, 5, "two"));
+        let visits = visits_with_dummies();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 5, "two"));
         let (_, _, mut news) = visits.watch();
         let now = Instant::now();
         first.attack(now);
         assert_eq!(hits(&mut news), [hit("two")]);
 
-        // Every step on the way there would take too long.
-        let inside = spot(40, 5, Facing::Down);
+        // Without a dummy that is near enough
+        let inside = spot(41, 6, Facing::Down);
         assert_eq!(visits.map.area(inside.tile), AreaKind::TrainingRoom);
-        for place in visits.current.lock().unwrap().people.values_mut() {
-            place.person.spot = inside;
+        for user_id in [1, 5] {
+            put(&visits, user_id, inside);
         }
         first.attack(now + RULES.cooldown);
+        second.attack(now + RULES.cooldown);
+        assert_eq!(hits(&mut news), [None, None]);
+
+        // Nobody can attack from one side of the door to the other either.
+        put(&visits, 1, spot(45, 12, Facing::Down));
+        put(&visits, 5, spot(45, 13, Facing::Up));
+        assert_eq!(
+            visits.map.area(Tile { x: 45, y: 13 }),
+            AreaKind::LoungeFloor
+        );
+        first.attack(now + 2 * RULES.cooldown);
+        second.attack(now + 2 * RULES.cooldown);
+        assert_eq!(hits(&mut news), [None, None]);
+    }
+
+    #[test]
+    fn an_attack_hits_the_nearest_dummy_in_front() {
+        let visits = visits_with_dummies();
+        let visit = enter(&visits, 1, "one");
+        let (_, _, mut news) = visits.watch();
+        let mut now = Instant::now();
+        for (spot, expected) in [
+            (AT_DUMMY, hit(DUMMY)),
+            (spot(38, 4, Facing::Left), None),
+            (spot(37, 4, Facing::Right), None),
+            (spot(38, 3, Facing::Right), hit(DUMMY)),
+            (spot(38, 3, Facing::Down), hit(DUMMY)),
+            (spot(38, 3, Facing::Up), None),
+            (spot(43, 9, Facing::Up), hit("dummy at 43, 8")),
+        ] {
+            put(&visits, 1, spot);
+            now += RULES.cooldown;
+            visit.attack(now);
+            assert_eq!(hits(&mut news), [expected], "{spot:?}");
+        }
+    }
+
+    #[test]
+    fn dummies_can_only_be_hit_from_inside_the_training_room() {
+        let visits = Visits {
+            fighting: Fighting {
+                reach_tiles: 100.0,
+                ..FIGHTING
+            },
+            ..visits_with_dummies()
+        };
+        let visit = enter(&visits, 1, "one");
+        let (_, _, mut news) = visits.watch();
+        let now = Instant::now();
+        // In the doorway, and in a meeting room
+        put(&visits, 1, spot(45, 13, Facing::Up));
+        visit.attack(now);
+        assert_eq!(hits(&mut news), [None]);
+        put(&visits, 1, spot(35, 4, Facing::Right));
+        assert_eq!(visits.map.area(Tile { x: 35, y: 4 }), AreaKind::MeetingRoom);
+        visit.attack(now + RULES.cooldown);
         assert_eq!(hits(&mut news), []);
+        assert_eq!(visits.dummies(), []);
+
+        put(&visits, 1, spot(45, 12, Facing::Up));
+        visit.attack(now + RULES.cooldown);
+        assert_eq!(hits(&mut news), [hit("dummy at 43, 8")]);
+    }
+
+    #[test]
+    fn everyone_learns_how_a_dummy_is_doing() {
+        let visits = visits_with_dummies();
+        let visit = enter(&visits, 1, "one");
+        put(&visits, 1, AT_DUMMY);
+        let (_, _, mut news) = visits.watch();
+        let now = Instant::now();
+        visit.attack(now);
+        let hurt = DummyState {
+            tile: Tile { x: 39, y: 4 },
+            health: 0.8,
+            returns_in_ms: 0,
+        };
+        let attacked = News::Attacked {
+            username: "one".to_owned(),
+            hit: Some(Hit::Dummy(hurt)),
+        };
+        assert_eq!(news.try_recv().unwrap(), attacked);
+        // Those who come later see it too.
+        assert_eq!(visits.dummies(), [hurt]);
+
+        for count in 1..5 {
+            visit.attack(now + count * RULES.cooldown);
+        }
+        let last = std::iter::from_fn(|| news.try_recv().ok()).last();
+        let beaten = DummyState {
+            health: 0.0,
+            returns_in_ms: 3000,
+            ..hurt
+        };
+        let attacked = News::Attacked {
+            username: "one".to_owned(),
+            hit: Some(Hit::Dummy(beaten)),
+        };
+        assert_eq!(last, Some(attacked));
+
+        // Nobody can hit it until it is back.
+        let back = now + 4 * RULES.cooldown + TRAINING.respawn;
+        visit.attack(back - RULES.cooldown);
+        assert_eq!(hits(&mut news), [None]);
+        visit.attack(back);
+        assert_eq!(hits(&mut news), [hit(DUMMY)]);
+    }
+
+    #[test]
+    fn everyone_who_hit_a_dummy_gets_exp_even_if_they_have_left() {
+        let visits = visits_with_dummies();
+        let first = enter(&visits, 1, "one");
+        let (second, third) = (enter(&visits, 2, "two"), enter(&visits, 3, "three"));
+        let bystander = enter(&visits, 4, "four");
+        let mut changes = first.progress();
+        for user_id in 1..=4 {
+            put(&visits, user_id, AT_DUMMY);
+        }
+        let now = Instant::now();
+        second.attack(now);
+        third.attack(now);
+        // One of them is on the lounge floor by then, and the other one is not there at all.
+        put(&visits, 2, spot(26, 30, Facing::Down));
+        drop(third);
+        for count in 0..2 {
+            first.attack(now + count * RULES.cooldown);
+        }
+        assert_eq!([&first, &second].map(total_exp), [0, 0]);
+        assert!(!changes.has_changed().unwrap());
+
+        first.attack(now + 2 * RULES.cooldown);
+        assert_eq!([&first, &second, &bystander].map(total_exp), [10, 10, 0]);
+        assert!(changes.has_changed().unwrap());
+        changes.mark_unchanged();
+        let mut unsaved = visits.unsaved_exp();
+        unsaved.sort_unstable();
+        assert_eq!(unsaved, [(1, 10), (2, 10), (3, 10)]);
+        // The database does not have it yet when they return.
+        let third = enter(&visits, 3, "three");
+        assert_eq!(total_exp(&third), 10);
+
+        visits.note_saved_exp(1, 10);
+        visits.note_saved_exp(2, 10);
+        assert_eq!(visits.unsaved_exp(), [(3, 10)]);
+    }
+
+    #[test]
+    fn a_fight_gives_no_exp() {
+        let visits = visits();
+        let (first, second) = (enter(&visits, 1, "one"), enter(&visits, 2, "two"));
+        knock_out(&first, Instant::now());
+        assert_eq!([&first, &second].map(total_exp), [0, 0]);
+        assert!(visits.unsaved_exp().is_empty());
+    }
+
+    #[test]
+    fn those_who_do_not_want_to_be_disturbed_can_train() {
+        let visits = visits_with_dummies();
+        let visit = enter(&visits, 1, "one");
+        put(&visits, 1, AT_DUMMY);
+        visits.set_do_not_disturb(1, true);
+        visit.set_away(true);
+        beat_dummy(&visit, Instant::now());
+        assert_eq!(total_exp(&visit), 10);
+    }
+
+    #[test]
+    fn a_new_level_refills_health_and_everyone_learns_of_it() {
+        let visits = visits_with_dummies();
+        let visit = enter_with_exp(&visits, 1, "one", 90);
+        let other = enter(&visits, 5, "two");
+        let now = Instant::now();
+        other.attack(now);
+        let condition = |now| {
+            let current = visits.current.lock().unwrap();
+            current.people[&1].person(now).condition
+        };
+        assert_eq!(condition(now).health, 0.9);
+
+        put(&visits, 1, AT_DUMMY);
+        let (_, _, mut news) = visits.watch();
+        let back = beat_dummy(&visit, now);
+        let news: Vec<_> = std::iter::from_fn(|| news.try_recv().ok()).collect();
+        let leveled_up = News::LeveledUp {
+            username: "one".to_owned(),
+            level: 2,
+            condition: UNHURT,
+        };
+        // Only after the last hit
+        assert_eq!(news.len(), 6);
+        assert_eq!(news[5], leveled_up);
+        let progress = Progress {
+            level: 2,
+            total_exp: 100,
+            exp: 0,
+            needed: Some(200),
+        };
+        assert_eq!(*visit.progress().borrow(), progress);
+        // Those who come later see it too.
+        let people = visits.watch().0;
+        let person = people.iter().find(|one| one.username == "one").unwrap();
+        assert_eq!((person.level, person.condition.health), (2, 1.0));
+
+        // The next hit takes 2% more.
+        visit.attack(back);
+        assert!((visits.dummies()[0].health - 0.796).abs() < 1e-9);
+        // It is still the same level after another visit, before anything is saved.
+        drop(visit);
+        let visit = enter_with_exp(&visits, 1, "one", 90);
+        assert_eq!(*visit.progress().borrow(), progress);
+    }
+
+    #[test]
+    fn exp_stops_counting_at_the_highest_level() {
+        let visits = visits_with_dummies();
+        let visit = enter_with_exp(&visits, 1, "one", 122_480);
+        put(&visits, 1, AT_DUMMY);
+        let mut changes = visit.progress();
+        let mut now = Instant::now();
+        for (expected, level) in [(122_490, 49), (122_500, 50)] {
+            now = beat_dummy(&visit, now);
+            assert!(changes.has_changed().unwrap());
+            let progress = *changes.borrow_and_update();
+            assert_eq!((progress.total_exp, progress.level), (expected, level));
+        }
+        beat_dummy(&visit, now);
+        assert!(!changes.has_changed().unwrap());
+        assert_eq!(visits.unsaved_exp(), [(1, 122_500)]);
     }
 
     #[test]
@@ -1987,7 +2400,8 @@ mod tests {
     fn higher_levels_win_with_fewer_hits() {
         let visits = visits();
         let first = enter(&visits, 1, "one");
-        let strong = visits.enter(2, "two".to_owned(), APPEARANCE, 10, false, HashSet::new());
+        // This is level 10.
+        let strong = enter_with_exp(&visits, 2, "two", 4500);
         let (_, _, mut news) = visits.watch();
         for (attacker, user_id, expected) in [(&strong, 1, 9), (&first, 2, 12)] {
             // After everything that has happened before
@@ -3099,7 +3513,8 @@ mod tests {
             range_tiles: 3.0,
             max_people: 3,
         };
-        let visits = Visits::new(map::tests::small(), 100, rules, FIGHTING, FADE, relay);
+        let map = map::tests::small();
+        let visits = Visits::new(map, 100, rules, FIGHTING, TRAINING, FADE, relay);
         assert_eq!(visits.slots(), 2);
         let first = enter(&visits, 1, "one");
         assert_eq!(told(&mut commands), [""; 0]);

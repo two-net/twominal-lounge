@@ -9,6 +9,7 @@ import {
   type Facing,
   type Tile,
 } from './map'
+import { GAIN_MS, LEVEL_UP_MS, Moment } from './training'
 
 /**
  * Where someone is, or will be at the end of the step that they are taking. Whoever is
@@ -55,6 +56,8 @@ abstract class Walker {
   readonly fighter = new Fighter()
   /** What the avatar does in a fight. A step does not end this, unlike an emote. */
   readonly moves = new Moves()
+  /** The new level that this person celebrates. Nothing else that they do ends this. */
+  readonly newLevel = new Moment<number>(LEVEL_UP_MS)
   /** The step in progress, or the last one. */
   #from: Tile
   #to: Tile
@@ -127,9 +130,17 @@ abstract class Walker {
     if (!this.moves.has('hit')) this.moves.begin('hit')
   }
 
-  /** Goes on with the fight, if there is one. */
+  /** Shows that this person has reached a new level, and how they are doing now (TRN-7). */
+  levelUp(level: number, condition: Condition) {
+    this.fighter.receive(condition)
+    this.newLevel.begin(level)
+    if (!this.isBusy && !this.fighter.isKnockedOut) this.play('cheer')
+  }
+
+  /** Goes on with the fight and with what has come of it, if there is anything. */
   protected proceedFight(ms: number) {
     this.moves.proceed(ms)
+    this.newLevel.advance(ms)
     const { isKnockedOut } = this.fighter
     if (isKnockedOut === this.moves.has('fall')) return
     if (isKnockedOut) {
@@ -168,7 +179,7 @@ export interface Surroundings {
   emote(emote: Emote): void
   /** Tells the service about an attack. */
   attack(): void
-  /** Whether the user can attack others where they are, unless they are knocked out. */
+  /** Whether the user can attack anything where they are, unless they are knocked out. */
   canFight(): boolean
   /** The shortest time between two attacks. */
   attackGapMs(): number
@@ -218,6 +229,8 @@ export class Me extends Walker {
   /** Whether it was pressed since the last attack, even if it is up again. */
   #wantsAttack = false
   #sinceAttack = Infinity
+  /** The EXP that the user has just got. Others do not see this. */
+  readonly gained = new Moment<number>(GAIN_MS)
   #surroundings: Surroundings
 
   constructor(spot: Spot, surroundings: Surroundings) {
@@ -285,6 +298,11 @@ export class Me extends Walker {
     this.#nextEmote = emote
   }
 
+  /** Shows new EXP (TRN-3). */
+  gain(exp: number) {
+    if (exp > 0) this.gained.begin(exp)
+  }
+
   putBack(spot: Spot) {
     this.#spot = spot
     this.#stop()
@@ -315,6 +333,7 @@ export class Me extends Walker {
       this.#sinceEmote = 0
     }
     this.proceedFight(ms)
+    this.gained.advance(ms)
     this.#fight(ms)
   }
 

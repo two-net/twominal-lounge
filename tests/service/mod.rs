@@ -5,18 +5,19 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, Response, StatusCode};
 use serde_json::{Value, json};
 use toasty::Db;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Message, handshake};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use twominal_lounge::config::Config;
+use twominal_lounge::models::User;
 use twominal_lounge::voice::Voice;
 use twominal_lounge::{database, web};
 
@@ -194,6 +195,111 @@ impl Service {
     }
 }
 
+/// How long a step takes.
+const STEP: Duration = Duration::from_millis(200);
+
+/// The starting value of `combat.cooldown_ms`.
+pub const COOLDOWN: Duration = Duration::from_millis(500);
+
+/// Someone in the lounge.
+pub struct Fighter {
+    pub username: String,
+    pub cookie: String,
+    pub connection: LiveConnection,
+    /// Everyone in the lounge when they entered.
+    pub people: Vec<Value>,
+    pub x: i64,
+    pub y: i64,
+}
+
+impl Fighter {
+    pub async fn new(service: &Service, username: &str) -> Self {
+        let cookie = service.new_user(username).await;
+        Self::enter(service, username, cookie).await
+    }
+
+    pub async fn enter(service: &Service, username: &str, cookie: String) -> Self {
+        let (mut connection, _) = service.connect(&cookie).await;
+        let welcome = next_of_any_kind(&mut connection).await;
+        assert_eq!(welcome["type"], "welcome");
+        let people = welcome["people"].as_array().unwrap().clone();
+        let user = people.iter().find(|one| one["username"] == username);
+        let [x, y] = ["x", "y"].map(|key| user.unwrap()[key].as_i64().unwrap());
+        Self {
+            username: username.to_owned(),
+            cookie,
+            connection,
+            people,
+            x,
+            y,
+        }
+    }
+
+    pub async fn send(&mut self, message: Value) {
+        let message = Message::text(message.to_string());
+        self.connection.send(message).await.unwrap();
+    }
+
+    /// The next message of a type.
+    pub async fn next(&mut self, kind: &str) -> Value {
+        loop {
+            let message = next_of_any_kind(&mut self.connection).await;
+            if message["type"] == kind {
+                return message;
+            }
+        }
+    }
+
+    /// Asks to begin a step, or to turn.
+    pub async fn ask_to_walk(&mut self, x: i64, y: i64, facing: &str, put_backs: u32) {
+        let step =
+            json!({ "type": "move", "x": x, "y": y, "facing": facing, "put_backs": put_backs });
+        self.send(step).await;
+    }
+
+    pub async fn walk(&mut self, x: i64, y: i64, facing: &str) {
+        self.ask_to_walk(x, y, facing, 0).await;
+        let username = self.username.clone();
+        while self.next("moved").await["username"] != username {}
+        (self.x, self.y) = (x, y);
+        sleep(STEP).await;
+    }
+
+    /// Attacks, and returns what everyone is told about it.
+    pub async fn attack(&mut self) -> Value {
+        self.send(json!({ "type": "attack" })).await;
+        loop {
+            let attacked = self.next("attacked").await;
+            if attacked["username"] == self.username {
+                return attacked["hit"].clone();
+            }
+        }
+    }
+
+    /// Attacks someone as fast as possible until they are knocked out, and returns how many hits
+    /// that takes.
+    pub async fn knock_out(&mut self, username: &str) -> usize {
+        let mut count = 0;
+        loop {
+            let ready = Instant::now() + COOLDOWN;
+            let hit = self.attack().await;
+            assert_eq!(hit["username"], username, "{hit}");
+            count += 1;
+            if hit["health"] == 0.0 {
+                return count;
+            }
+            sleep_until(ready).await;
+        }
+    }
+}
+
+/// The total EXP of every account, as the database has it, in the order of their names.
+pub async fn exp(service: &mut Service) -> Vec<u64> {
+    let mut users = User::all().exec(&mut service.db).await.unwrap();
+    users.sort_by(|one, other| one.username.cmp(&other.username));
+    users.into_iter().map(|user| user.total_exp).collect()
+}
+
 /// How new users appear in tests, as the app sends it.
 pub fn appearance() -> Value {
     json!({
@@ -239,13 +345,15 @@ pub async fn next(connection: &mut LiveConnection) -> Value {
 }
 
 /// Whether a message is only about someone who enters, changes, moves, plays an emote,
-/// attacks or leaves, about a door, or about who can hear each other.
+/// attacks, gets EXP or leaves, about a door, or about who can hear each other.
 pub fn is_news(message: &Value) -> bool {
     let news = [
         "person",
         "moved",
         "emoted",
         "attacked",
+        "leveled_up",
+        "progress",
         "left",
         "door",
         "connected",

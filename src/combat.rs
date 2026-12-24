@@ -1,5 +1,5 @@
 //! Fights between users, which are only for fun (PVP-7). Nothing about them is ever stored
-//! (DAT-2).
+//! (DAT-2). The attack works in the same way on the dummies of [`crate::training`].
 //!
 //! These are the rules, and what one user in a fight remembers. [`crate::visits`] knows who is
 //! where, and decides who can hit whom (SEC-2).
@@ -58,6 +58,11 @@ impl Fighting {
         1.0 + f64::from(level.saturating_sub(1)) * self.strength_per_level
     }
 
+    /// The most health that a user can have.
+    fn full_health(&self, level: u32) -> f64 {
+        self.health * self.strength(level)
+    }
+
     /// Health taken by one hit from a user.
     pub fn damage(&self, level: u32) -> f64 {
         self.damage * self.strength(level)
@@ -93,7 +98,7 @@ pub struct Fighter {
 impl Fighter {
     /// Someone who has just arrived.
     pub fn new(rules: &Fighting, level: u32, now: Instant) -> Self {
-        let full_health = rules.health * rules.strength(level);
+        let full_health = rules.full_health(level);
         Self {
             full_health,
             health: full_health,
@@ -124,12 +129,22 @@ impl Fighter {
         self.protected_until = self.protected_until.min(now);
     }
 
+    /// Makes them as strong as a new level, with full health (TRN-7). Whoever is knocked out
+    /// still gets up as late as before.
+    pub fn level_up(&mut self, rules: &Fighting, level: u32, now: Instant) {
+        let is_knocked_out = self.is_knocked_out(now);
+        self.full_health = rules.full_health(level);
+        if !is_knocked_out {
+            self.health = self.full_health;
+            self.recovers_at = now;
+        }
+    }
+
     /// Takes away health. Whoever has none left is knocked out (PVP-6).
     pub fn hit(&mut self, rules: &Fighting, damage: f64, now: Instant) {
-        self.health = self.health(now) - damage;
+        self.health = health_after(self.health(now), damage, self.full_health);
         self.recovers_at = now + rules.heal;
-        if self.health <= self.full_health * NO_HEALTH {
-            self.health = 0.0;
+        if self.health == 0.0 {
             self.recovers_at = now + rules.knockout;
             self.protected_until = self.recovers_at + rules.protect;
         }
@@ -144,8 +159,17 @@ impl Fighter {
     }
 }
 
+/// How much health is left after a hit.
+pub fn health_after(health: f64, damage: f64, full_health: f64) -> f64 {
+    let left = health - damage;
+    match left <= full_health * NO_HEALTH {
+        true => 0.0,
+        false => left,
+    }
+}
+
 /// How long it takes until a time, or 0 if it is over.
-fn milliseconds(until: Instant, now: Instant) -> u64 {
+pub fn milliseconds(until: Instant, now: Instant) -> u64 {
     let left = until.saturating_duration_since(now).as_millis();
     left.try_into().unwrap_or(u64::MAX)
 }
@@ -256,6 +280,25 @@ pub(crate) mod tests {
         assert_eq!(fighter.condition(up), protected);
         assert!(fighter.is_safe(up + RULES.protect - MILLISECOND));
         assert!(!fighter.is_safe(up + RULES.protect));
+    }
+
+    #[test]
+    fn a_new_level_refills_health_to_the_new_maximum() {
+        let now = Instant::now();
+        let mut fighter = Fighter::new(&RULES, 1, now);
+        fighter.hit(&RULES, 90.0, now);
+        fighter.level_up(&RULES, 2, now);
+        assert!((fighter.health(now) - 102.0).abs() < 1e-9);
+        let condition = fighter.condition(now);
+        assert_eq!((condition.health, condition.recovers_in_ms), (1.0, 0));
+
+        // Nobody gets up early.
+        fighter.hit(&RULES, 1000.0, now);
+        let knocked_out = fighter.condition(now);
+        fighter.level_up(&RULES, 3, now);
+        assert_eq!(fighter.condition(now), knocked_out);
+        let up = now + RULES.knockout;
+        assert!((fighter.health(up) - 104.0).abs() < 1e-9);
     }
 
     #[test]

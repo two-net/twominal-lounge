@@ -7,7 +7,7 @@
   import { drawLock, margin } from './furniture'
   import { ATTACK_KEY, CHAT_KEY, emoteKeys, INTERACT_KEY, walkKeys } from './keys'
   import { live, type Person } from './live.svelte'
-  import { character, doorways, height, isFree, map, width } from './map'
+  import { character, doorways, height, isDummy, isFree, map, width } from './map'
   import MeetingRoom from './MeetingRoom.svelte'
   import PeopleList from './PeopleList.svelte'
   import { post } from './post'
@@ -18,6 +18,7 @@
   import { drawHealth, Sprites, type Stride } from './sprites'
   import { statuses } from './status'
   import StatusIcon from './StatusIcon.svelte'
+  import { drawLevelUp, fade, rise } from './training'
   import VoicePanel from './VoicePanel.svelte'
   import type { Me, Other } from './walking'
 
@@ -26,6 +27,8 @@
 
   /** The size of a tile on the page, more or less. */
   const TILE = 48
+
+  const numbers = new Intl.NumberFormat('en')
 
   const emoteHint = emotes.map((emote, index) => `${index + 1} ${emote}`).join(', ')
 
@@ -188,6 +191,7 @@
       last = now
       live.walker?.advance(passed)
       for (const other of live.others.values()) other.advance(passed)
+      for (const dummy of live.dummies) dummy.advance(passed)
       live.voice.updateVolumes()
       live.voice.updateSpeaking(now)
 
@@ -250,6 +254,10 @@
       // Whoever is on this row or on the way to it stands behind what is on the next.
       for (let x = left - 1; x <= right; x++) {
         if (!character(x, y) || isFree(x, y)) continue
+        if (isDummy(x, y)) {
+          sprites.drawDummy(context, live.dummyAt({ x, y })!.pose(now), ...place(x, y))
+          continue
+        }
         context.drawImage(sprites.furniture(x, y), ...place(x - margin.side, y - margin.top))
       }
       for (const { x, y: outside, room, inside } of doorways) {
@@ -266,6 +274,8 @@
         const [avatarX, avatarY] = place(walker.x + 0.5, walker.y + 0.8)
         const fight = walker.moves.animate()
         const action = { facing, stride, isSitting, emote, emoteMs, fight }
+        const newLevel = walker.newLevel.now
+        if (newLevel) drawLevelUp(context, avatarX, avatarY, tile, newLevel.part)
         sprites.drawAvatar(context, person.look, action, avatarX, avatarY, breath)
         if (!isSitting) continue
         const front = sprites.furniture(walker.x, walker.y, true)
@@ -275,6 +285,12 @@
 
     /** What is above the labels, or the label of someone else could hide it. */
     const above: (() => void)[] = []
+    for (const { tile: spot, health } of live.dummies) {
+      if (!health || health === 1) continue
+      const [x, y] = place(spot.x + 0.5, spot.y - 0.86)
+      const size = [tile * 1.1, Math.round(tile * 0.18)] as const
+      above.push(() => drawHealth(context, x, y, size, health))
+    }
     for (const { person, walker } of visible) {
       const isProtected = live.isProtected(person, walker)
       const label = sprites.label(person.username, person.level, person.status, isProtected)
@@ -296,10 +312,30 @@
         above.push(() => context.drawImage(bubble, Math.round(x - bubble.width / 2), bubbleY))
         y -= Math.round(tile * 0.06)
       }
-      if (!live.voice.speaking.has(person.username)) continue
-      above.push(() => drawSpeaking(context, x, y, tile * 0.32, now))
+      if (live.voice.speaking.has(person.username)) {
+        const markerY = y
+        above.push(() => drawSpeaking(context, x, markerY, tile * 0.32, now))
+        y -= Math.round(tile * 0.5)
+      }
+      const gained = walker === me ? me.gained.now : undefined
+      if (gained) y = cheer(`+${gained.value} EXP`, 1, gained.part, x, y)
+      const newLevel = walker.newLevel.now
+      if (newLevel) cheer(`Level ${newLevel.value}!`, 1.4, newLevel.part, x, y)
     }
     for (const drawAbove of above) drawAbove()
+
+    /** Lets a few words rise from `y`, and returns where there is room above them. */
+    function cheer(text: string, scale: number, part: number, x: number, y: number): number {
+      const words = sprites.cheer(text, scale)
+      const top = y - words.height
+      above.push(() => {
+        context.globalAlpha = fade(part)
+        const height = Math.round(top - rise(part) * tile * 0.35)
+        context.drawImage(words, Math.round(x - words.width / 2), height)
+        context.globalAlpha = 1
+      })
+      return top - Math.round(tile * 0.1)
+    }
   }
 
   function drawFloors(
@@ -371,7 +407,7 @@
           class="map"
           tabindex="0"
           role="application"
-          aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D. Press E beside a chair or sofa to sit, and at a locked door to knock. Press T to chat. Press F to attack someone in front of you, just for fun. Emotes: {emoteHint}."
+          aria-label="Map of the lounge. Walk with the arrow keys or W, A, S and D. Press E beside a chair or sofa to sit, and at a locked door to knock. Press T to chat. Press F to attack someone in front of you, just for fun, or a dummy in the training room to earn EXP. Emotes: {emoteHint}."
           onkeydown={press}
           onkeyup={release}
           onblur={() => live.walker?.releaseAll()}
@@ -406,13 +442,28 @@
         <span><StatusIcon status={live.me.status} /> {statuses[live.me.status].label}</span>
       {/if}
     </p>
+    {#if live.progress}
+      <p class="exp">
+        Level {live.progress.level}
+        {#if live.progress.needed}
+          <progress
+            max={live.progress.needed}
+            value={live.progress.exp}
+            aria-label="Progress to level {live.progress.level + 1}"
+          ></progress>
+          {numbers.format(live.progress.exp)} of {numbers.format(live.progress.needed)} EXP
+        {:else}
+          (the highest one)
+        {/if}
+      </p>
+    {/if}
     <p>
       Walk with the arrow keys or W, A, S and D, or click a spot on the map. Press E beside a chair
       or sofa to sit, and at a locked door to knock. Press T to chat.
     </p>
     <p>
       Press F to attack someone in front of you, just for fun. A shield marks those who are out of
-      all fights.
+      all fights. Beat the dummies in the training room to earn EXP. Each level makes you stronger.
     </p>
     <p>Emotes: {emoteHint}</p>
     <p role="status">{walkNews}</p>
@@ -450,6 +501,9 @@
     </div>
     <p role="alert">{problem}</p>
     <p class="for-screen-readers" role="status">{chat.news}</p>
+    <p class="for-screen-readers" role="status">
+      {live.newLevel ? `You have reached level ${live.newLevel}.` : ''}
+    </p>
   </div>
 
   {#if doing === 'delete_account'}
@@ -542,6 +596,7 @@
     margin: 0;
   }
 
+  .exp,
   .user,
   .user span {
     display: flex;
@@ -551,6 +606,10 @@
 
   .user {
     gap: 0.75rem;
+  }
+
+  progress {
+    width: 8rem;
   }
 
   /* The check mark shows that it is on without any color. It is inside the padding, so that

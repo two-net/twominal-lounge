@@ -13,7 +13,7 @@ export interface Condition {
   protected_ms: number
 }
 
-/** Someone who was hit, and how they are doing after it. */
+/** Someone who was hit in a fight, and how they are doing after it. */
 export interface Hit extends Condition {
   username: string
 }

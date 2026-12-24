@@ -27,7 +27,7 @@ use crate::chat::{self, Chat};
 use crate::config::{self, Config};
 use crate::live::{self, Live};
 use crate::relay::Command;
-use crate::{health, sign_in};
+use crate::{health, sign_in, training};
 
 /// Connections that can wait until the service accepts them.
 const BACKLOG: u32 = 1024;
@@ -102,8 +102,8 @@ impl Display for PortError {
 
 impl Error for PortError {}
 
-/// Answers everyone who connects, for as long as the service runs. The relay is told whose
-/// voice, video and share to pass on.
+/// Answers everyone who connects, and saves the EXP that they get, for as long as the service
+/// runs. The relay is told whose voice, video and share to pass on.
 pub async fn serve(
     listener: TcpListener,
     config: &Config,
@@ -111,19 +111,24 @@ pub async fn serve(
     is_up: watch::Receiver<bool>,
     relay: UnboundedSender<Command>,
 ) -> io::Result<()> {
-    let service =
-        router(config, db, is_up, relay).into_make_service_with_connect_info::<SocketAddr>();
-    axum::serve(listener, service).await
+    let accounts = Arc::new(Accounts::new(db.clone(), config));
+    let live = Live::new(accounts.clone(), config, relay);
+    let visits = live.visits();
+    let router = router(config, db.clone(), is_up, accounts, live);
+    let service = router.into_make_service_with_connect_info::<SocketAddr>();
+    tokio::select! {
+        result = axum::serve(listener, service).into_future() => result,
+        never = training::run(db, visits) => never,
+    }
 }
 
 fn router(
     config: &Config,
     db: Db,
     is_up: watch::Receiver<bool>,
-    relay: UnboundedSender<Command>,
+    accounts: Arc<Accounts>,
+    live: Live,
 ) -> Router {
-    let accounts = Arc::new(Accounts::new(db.clone(), config));
-    let live = Live::new(accounts.clone(), config, relay);
     let chat = Arc::new(Chat::new(db, accounts.clone(), live.visits(), config));
     let chat = Router::new()
         .route("/send", post(chat::send))

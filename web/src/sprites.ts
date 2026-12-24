@@ -3,9 +3,17 @@ import type { Look } from './appearance'
 import AvatarPicture from './AvatarPicture.svelte'
 import { animate, gestures, type Emote, type Gesture } from './emotes'
 import { fightGestures, type Animation, type FightPose } from './fighting'
-import { drawDoor, drawFurniture, margin } from './furniture'
+import {
+  drawDoor,
+  drawDummy,
+  drawDummyStand,
+  drawFurniture,
+  dummyPivot,
+  margin,
+} from './furniture'
 import { character, directions, type Facing } from './map'
 import { statuses, type PersonStatus } from './status'
+import type { DummyPose } from './training'
 
 /** The size of `AvatarPicture`, and how far down the feet are. */
 const AVATAR_WIDTH = 64
@@ -73,6 +81,7 @@ export class Sprites {
   #furniture = new Map<string, HTMLCanvasElement>()
   #labels = new Map<string, HTMLCanvasElement>()
   #bubbles = new Map<string, HTMLCanvasElement>()
+  #cheers = new Map<string, HTMLCanvasElement>()
   /** The usual poses of a look. */
   #avatars = new Map<string, Sheet>()
   /** The gestures of a look for one emote or one pose in a fight, seen from one side. */
@@ -99,6 +108,20 @@ export class Sprites {
   /** The closed door of a meeting room, which goes on the lower one of its two tiles. */
   door(): HTMLCanvasElement {
     return this.#tilePicture('door', drawDoor)
+  }
+
+  /** Draws a dummy on a tile, whose top left corner is at `x`, `y`. */
+  drawDummy(context: CanvasRenderingContext2D, { lean, height }: DummyPose, x: number, y: number) {
+    const [left, top] = [-margin.side * this.tile, -margin.top * this.tile]
+    const stand = this.#tilePicture('dummy stand', drawDummyStand)
+    context.drawImage(stand, Math.round(x + left), Math.round(y + top))
+    const [pivotX, pivotY] = [dummyPivot.x * this.tile, dummyPivot.y * this.tile]
+    context.save()
+    context.translate(x + pivotX, y + pivotY)
+    context.scale(1, height)
+    context.rotate(lean)
+    context.drawImage(this.#tilePicture('dummy', drawDummy), left - pivotX, top - pivotY)
+    context.restore()
   }
 
   /** Draws something on a tile, with the margin around it. */
@@ -284,6 +307,30 @@ export class Sprites {
       context.fillText(small, start + size * 1.05, size * 1.95)
       return canvas
     })
+  }
+
+  /** A few words that show above an avatar for a moment, such as `+10 EXP`. */
+  cheer(text: string, scale = 1): HTMLCanvasElement {
+    const make = () => {
+      const size = this.tile * 0.3 * scale
+      const font = `800 ${size}px ${FONT}`
+      const [, measure] = picture(1, 1)
+      measure.font = font
+      const [canvas, context] = picture(measure.measureText(text).width + size * 0.5, size * 1.5)
+      const [x, y] = [canvas.width / 2, canvas.height / 2]
+      context.font = font
+      context.textAlign = 'center'
+      context.textBaseline = 'middle'
+      context.lineJoin = 'round'
+      // Easy to read on every floor
+      context.lineWidth = size * 0.3
+      context.strokeStyle = '#211c2b'
+      context.strokeText(text, x, y)
+      context.fillStyle = '#ffd65c'
+      context.fillText(text, x, y)
+      return canvas
+    }
+    return remember(this.#cheers, [text, scale].join(), make, MOST_BUBBLES)
   }
 
   /** A speech bubble, whose lower end points at whoever says this (CHT-2). */

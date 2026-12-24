@@ -18,6 +18,7 @@ export const margin = { top: 1, side: 0.25, bottom: 0.1 }
  * - `v`, `^`, `<` and `>` are chairs, and point to where the person on them looks.
  * - `d`, `u`, `l` and `r` are sofas that look down, up, left and right.
  * - `f` is the fountain, and `p` is a plant.
+ * - `X` is a dummy. It moves, so `drawDummyStand` and `drawDummy` draw it.
  *
  * With `isFront`, this only draws the part of a chair or a sofa that is in front of
  * the person on it.
@@ -175,6 +176,72 @@ export function drawDoor(context: CanvasRenderingContext2D) {
   context.scale(0.17, 0.17)
   drawLock(context, '#f5d04c', INK)
   context.restore()
+}
+
+/** Where a dummy is fixed to its stand, and moves around, in tiles. */
+export const dummyPivot = { x: 0.5, y: 0.66 }
+
+/** Draws what stays where it is of a dummy, also while the rest of it is down. */
+export function drawDummyStand(context: CanvasRenderingContext2D) {
+  prepare(context)
+  shadow(context, 0.88, 0.38)
+  outlined(context, '#8a5a3a', [0.16, 0.76, 0.68, 0.13], 0.05)
+  outlined(context, '#a8744a', [0.43, 0.6, 0.14, 0.2], 0.03)
+}
+
+/** Draws the rest of a dummy: a sack of straw with a target on it. */
+export function drawDummy(context: CanvasRenderingContext2D) {
+  prepare(context)
+  const [sack, straw] = ['#e0bd86', '#f2cf5b']
+  outlined(context, '#a8744a', [0.44, 0.3, 0.12, 0.36], 0.03)
+  // The arms are one stick with straw at both ends.
+  outlined(context, '#a8744a', [-0.02, -0.02, 1.04, 0.11], 0.05)
+  for (const x of [0, 1]) round(context, straw, x, 0.035, 0.09)
+  outlined(context, sack, [0.24, -0.12, 0.52, 0.62], 0.18)
+  for (const [color, radius] of [
+    ['#e0524d', 0.18],
+    ['#fbf6ea', 0.12],
+    ['#e0524d', 0.055],
+  ] as const) {
+    context.fillStyle = color
+    context.beginPath()
+    context.arc(0.5, 0.2, radius, 0, 2 * Math.PI)
+    context.fill()
+  }
+
+  round(context, sack, 0.5, -0.33, 0.23)
+  outlined(context, straw, [0.36, -0.16, 0.28, 0.07], 0.035)
+  context.fillStyle = INK
+  context.beginPath()
+  for (const x of [0.42, 0.58]) context.ellipse(x, -0.36, 0.028, 0.038, 0, 0, 2 * Math.PI)
+  context.fill()
+  // A mouth that is sewn on
+  context.beginPath()
+  line(context, 0.41, -0.25, 0.59, -0.25)
+  for (const x of [0.45, 0.5, 0.55]) line(context, x, -0.275, x, -0.225)
+  context.lineWidth = 0.022
+  context.stroke()
+}
+
+function prepare(context: CanvasRenderingContext2D) {
+  context.lineWidth = 0.035
+  context.strokeStyle = INK
+  context.lineJoin = 'round'
+  context.lineCap = 'round'
+}
+
+function round(
+  context: CanvasRenderingContext2D,
+  fill: string,
+  x: number,
+  y: number,
+  radius: number,
+) {
+  context.fillStyle = fill
+  context.beginPath()
+  context.arc(x, y, radius, 0, 2 * Math.PI)
+  context.fill()
+  context.stroke()
 }
 
 /** Draws a padlock that goes from -1 to 1. */

@@ -22,17 +22,18 @@ use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, sleep_unti
 
 use crate::accounts::{Accounts, Refusal, Token, TokenHash};
 use crate::chat::{Delivery, Handed};
-use crate::combat::Fighting;
+use crate::combat::{Condition, Fighting};
 use crate::config::Config;
 use crate::connections::Rules;
 use crate::database::reason;
 use crate::doors::Door;
-use crate::level::Levels;
+use crate::level::Progress;
 use crate::map::Map;
 use crate::marks::{Action, Change};
 use crate::models::{Appearance, PushToTalk, User};
 use crate::relay::{self, Command};
 use crate::sign_in;
+use crate::training::{DummyState, Training};
 use crate::visits::{Connection, Emote, Hit, Marked, News, Person, Spot, Visits};
 
 /// Proxies often close a connection that is quiet for 60 seconds.
@@ -72,7 +73,7 @@ enum AppMessage {
     Emote {
         emote: Emote,
     },
-    /// The user attacks whoever is in front of them (PVP-4).
+    /// The user attacks whoever is in front of them, or a dummy (PVP-4).
     Attack,
     /// Locks or unlocks the meeting room that the user is in (MAP-9).
     Lock {
@@ -145,10 +146,14 @@ enum ServiceMessage<'a> {
         /// As it was when the device connected. Only its app can have changed it since then,
         /// and knows about it.
         push_to_talk: PushToTalk,
+        /// The level and the EXP of the user.
+        progress: Progress,
         /// Everyone in the lounge, with the user of this device.
         people: Vec<Person>,
         /// The meeting rooms that are locked. All others are open.
         doors: Vec<Door>,
+        /// The dummies that are hurt or beaten. All others have full health.
+        dummies: Vec<DummyState>,
     },
     /// Someone has entered, or appears in a new way. This can be the user of this
     /// device too.
@@ -170,6 +175,16 @@ enum ServiceMessage<'a> {
         username: String,
         hit: Option<Hit>,
     },
+    /// Someone has reached a new level, and has full health again (TRN-7). This can be the user
+    /// of this device too.
+    LeveledUp {
+        username: String,
+        level: u32,
+        #[serde(flatten)]
+        condition: Condition,
+    },
+    /// The user has got EXP. Nobody else is told.
+    Progress(Progress),
     /// The service has refused a move of this device, and the user is still here.
     /// It ignores everything that the app sends before it knows about this.
     PutBack(Spot),
@@ -255,7 +270,6 @@ struct CombatSettings {
 pub struct Live {
     accounts: Arc<Accounts>,
     visits: Arc<Visits>,
-    levels: Levels,
     settings: AppSettings,
     /// How long someone does nothing until they are away.
     away_after: Duration,
@@ -270,7 +284,9 @@ impl Live {
         let capacity = config.lounge.capacity as usize;
         let fade = Duration::from_secs_f64(config.share.fade_seconds);
         let fighting = Fighting::new(config);
-        let visits = Visits::new(Map::shipped(), capacity, rules, fighting, fade, relay);
+        let training = Training::new(&config.training);
+        let map = Map::shipped();
+        let visits = Visits::new(map, capacity, rules, fighting, training, fade, relay);
         let settings = AppSettings {
             voice: VoiceSettings {
                 full_volume_tiles: config.voice.full_volume_tiles,
@@ -288,7 +304,6 @@ impl Live {
         Self {
             accounts,
             visits: Arc::new(visits),
-            levels: Levels::new(&config.training),
             settings,
             away_after: Duration::from_secs(60 * u64::from(config.presence.away_minutes)),
         }
@@ -420,18 +435,20 @@ async fn run(
     (user, appearance, blocks): (User, Appearance, HashSet<u64>),
     mut sign_outs: broadcast::Receiver<TokenHash>,
 ) -> Result<(), axum::Error> {
-    let level = live.levels.level(user.total_exp);
     let username = user.username.clone();
+    let exp = user.total_exp;
     let do_not_disturb = user.settings.0.do_not_disturb;
     let visit = live
         .visits
-        .enter(user.id, username, appearance, level, do_not_disturb, blocks);
+        .enter(user.id, username, appearance, exp, do_not_disturb, blocks);
     let mut place_in_line = visit.place_in_line();
+    let mut progress = visit.progress();
     let mut connected = visit.connected();
     let mut messages = visit.messages();
     let (voice, mut voice_events) = mpsc::unbounded_channel();
     // Tells the app where the user is. From the lounge, there are news after that.
-    let arrive = |place_in_line: &mut watch::Receiver<Option<usize>>| {
+    let arrive = |place_in_line: &mut watch::Receiver<Option<usize>>,
+                  progress: &mut watch::Receiver<Progress>| {
         // On a line of its own, because this stays locked for as long as it is
         // borrowed, and `watch` waits for those who change it.
         let place = *place_in_line.borrow_and_update();
@@ -439,16 +456,20 @@ async fn run(
             return (ServiceMessage::InLine { place }, None);
         }
         let (people, doors, news) = live.visits.watch();
+        // Only now, because the news do not have this.
+        let progress = *progress.borrow_and_update();
         let welcome = ServiceMessage::Welcome {
             username: &user.username,
             settings: live.settings,
             push_to_talk: user.settings.0.push_to_talk(),
+            progress,
             people,
             doors,
+            dummies: live.visits.dummies(),
         };
         (welcome, Some(news))
     };
-    let (message, mut news) = arrive(&mut place_in_line);
+    let (message, mut news) = arrive(&mut place_in_line, &mut progress);
     send(&mut socket, &message).await?;
     let mut marks = visit.marks();
 
@@ -520,7 +541,7 @@ async fn run(
             },
             Ok(()) = place_in_line.changed() => {
                 let message;
-                (message, news) = arrive(&mut place_in_line);
+                (message, news) = arrive(&mut place_in_line, &mut progress);
                 if news.is_some() {
                     // These can be here already, but the app only takes them after the welcome.
                     connected.mark_changed();
@@ -535,6 +556,9 @@ async fn run(
                     Ok(News::Moved { username, spot }) => ServiceMessage::Moved { username, spot },
                     Ok(News::Emoted { username, emote }) => ServiceMessage::Emoted { username, emote },
                     Ok(News::Attacked { username, hit }) => ServiceMessage::Attacked { username, hit },
+                    Ok(News::LeveledUp { username, level, condition }) => {
+                        ServiceMessage::LeveledUp { username, level, condition }
+                    }
                     Ok(News::Left { username }) => ServiceMessage::Left { username },
                     Ok(News::Door(door)) => ServiceMessage::Door(door),
                     Ok(News::Said(said)) => ServiceMessage::Message(Delivery::Lounge(said)),
@@ -542,7 +566,7 @@ async fn run(
                     // There were too many at once, so start over.
                     Err(_) => {
                         let message;
-                        (message, news) = arrive(&mut place_in_line);
+                        (message, news) = arrive(&mut place_in_line, &mut progress);
                         // The app has forgotten these too.
                         connected.mark_changed();
                         marks = visit.marks();
@@ -560,7 +584,7 @@ async fn run(
                     // As above. The app then loads all but the nearby messages again.
                     Err(_) => {
                         let message;
-                        (message, news) = arrive(&mut place_in_line);
+                        (message, news) = arrive(&mut place_in_line, &mut progress);
                         connected.mark_changed();
                         marks = visit.marks();
                         message
@@ -572,6 +596,11 @@ async fn run(
             Ok(()) = connected.changed() => {
                 let people = connected.borrow_and_update().clone();
                 send(&mut socket, &ServiceMessage::Connected { people }).await?;
+                false
+            }
+            Ok(()) = progress.changed() => {
+                let latest = *progress.borrow_and_update();
+                send(&mut socket, &ServiceMessage::Progress(latest)).await?;
                 false
             }
             marked = marks.recv() => {

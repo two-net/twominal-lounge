@@ -82,7 +82,8 @@ impl Area {
 pub struct Map {
     /// One character for each tile. `.` is floor, and `E` is the entrance, which is
     /// floor too. Everything else is a wall or furniture and blocks the way
-    /// (MAP-3), but [`Map::seat`] says where people can sit.
+    /// (MAP-3), but [`Map::seat`] says where people can sit, and [`Map::dummies`] where the
+    /// dummies are.
     /// `web/src/furniture.ts` says what each character looks like.
     rows: Vec<String>,
     areas: Vec<Area>,
@@ -120,6 +121,12 @@ impl Map {
             b'>' | b'r' => Some(Facing::Right),
             _ => None,
         }
+    }
+
+    /// Where the dummies in the training room stand (TRN-1). They block the way too.
+    pub fn dummies(&self) -> impl Iterator<Item = Tile> {
+        let tiles = self.tiles();
+        tiles.filter(|&tile| self.character(tile) == Some(b'X'))
     }
 
     fn area_at(&self, tile: Tile) -> Option<&Area> {
@@ -352,6 +359,23 @@ pub(crate) mod tests {
         assert_eq!(map.seat(tile(2, 3)), None);
         assert_eq!(map.seat(tile(1, 2)), None);
         assert_eq!(map.seat(tile(-1, 3)), None);
+    }
+
+    #[test]
+    fn everyone_can_get_to_the_dummies_in_the_training_room() {
+        let map = Map::shipped();
+        let dummies: Vec<_> = map.dummies().collect();
+        assert!(dummies.len() >= 8);
+        for &dummy in &dummies {
+            assert_eq!(map.area(dummy), AreaKind::TrainingRoom, "{dummy:?}");
+            // Nobody can stand between two of them, so it is always clear which one they hit.
+            for (x, y) in (-2..=2).flat_map(|x| (-2..=2).map(move |y| (x, y))) {
+                let near = tile(dummy.x + x, dummy.y + y);
+                assert!(near == dummy || !dummies.contains(&near), "{dummy:?}");
+                let is_beside = x.abs() <= 1 && y.abs() <= 1 && near != dummy;
+                assert!(!is_beside || map.is_free(near), "{near:?}");
+            }
+        }
     }
 
     #[test]

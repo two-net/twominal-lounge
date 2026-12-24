@@ -73,6 +73,21 @@ export function isLoungeFloor(tile: Tile): boolean {
   return !areaAt(tile)
 }
 
+/** Whether a tile is in the room where people can beat dummies (TRN-1). */
+export function isTrainingRoom(tile: Tile): boolean {
+  return areaAt(tile)?.kind === 'training_room'
+}
+
+/** Whether a dummy stands on a tile. It blocks the way. */
+export function isDummy(x: number, y: number): boolean {
+  return character(x, y) === 'X'
+}
+
+/** Where all the dummies stand. */
+export const dummies: Tile[] = map.rows.flatMap((row, y) =>
+  [...row].flatMap((_, x) => (isDummy(x, y) ? [{ x, y }] : [])),
+)
+
 /** The name of the meeting room that a tile is in. */
 export function meetingRoom(tile: Tile): string | undefined {
   const area = areaAt(tile)
