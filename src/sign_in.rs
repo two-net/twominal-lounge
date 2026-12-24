@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::accounts::{Accounts, RecoveryCode, Refusal, SignedIn, Token};
 use crate::database::reason;
+use crate::models::Theme;
 
 /// Browsers accept a name with this prefix only from this exact address, over
 /// https.
@@ -50,10 +51,13 @@ pub struct Deletion {
     password: String,
 }
 
-/// The body of an answer that comes with a new recovery code.
+/// The body of the answer to a device that is signed in now.
 #[derive(Serialize)]
-struct NewCode {
-    recovery_code: String,
+struct Arrival {
+    /// The app shows a few pages before its live connection could tell.
+    theme: Theme,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery_code: Option<String>,
 }
 
 pub async fn sign_up(
@@ -94,23 +98,19 @@ pub async fn recover(
 fn answer(result: Result<SignedIn, Refusal>) -> Response {
     let SignedIn {
         token,
+        theme,
         recovery_code,
     } = match result {
         Ok(signed_in) => signed_in,
         Err(refusal) => return refusal.into_response(),
     };
-    let cookie = keep(&token);
-    match recovery_code {
-        Some(code) => {
-            let code = NewCode {
-                recovery_code: code.expose(),
-            };
-            // No copy may stay on the device, since the code is shown only once.
-            let headers = [cookie, (CACHE_CONTROL, "no-store".to_owned())];
-            (headers, Json(code)).into_response()
-        }
-        None => (StatusCode::NO_CONTENT, [cookie]).into_response(),
-    }
+    let arrival = Arrival {
+        theme,
+        recovery_code: recovery_code.map(|code| code.expose()),
+    };
+    // No copy may stay on the device, since the code is shown only once.
+    let headers = [keep(&token), (CACHE_CONTROL, "no-store".to_owned())];
+    (headers, Json(arrival)).into_response()
 }
 
 pub async fn sign_out(State(accounts): State<Arc<Accounts>>, headers: HeaderMap) -> Response {

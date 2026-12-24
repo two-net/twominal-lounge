@@ -7,6 +7,9 @@ import { defineConfig } from 'vite'
 export default defineConfig({
   plugins: [svelte()],
   build: {
+    // The first ones with `light-dark()`. For older ones, Vite replaces it with something that
+    // only follows the device, and not the theme that the user has chosen (THM-1).
+    cssTarget: ['chrome123', 'edge123', 'firefox120', 'safari17.5'],
     // The second page is only for the desktop app, see src/overlay.svelte.ts.
     rolldownOptions: { input: ['index.html', 'overlay.html'] },
   },
@@ -19,6 +22,7 @@ export default defineConfig({
       '/appearance': 'http://localhost:8080',
       '/do-not-disturb': 'http://localhost:8080',
       '/push-to-talk': 'http://localhost:8080',
+      '/theme': 'http://localhost:8080',
       '/chat': 'http://localhost:8080',
     },
   },

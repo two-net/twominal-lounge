@@ -627,13 +627,18 @@
     inset: 0;
   }
 
-  /* Inside, because the map goes up to the edge of the page. */
-  .map:focus-visible::after {
+  /* Dims the map in dark, which has the same colors in both themes (THM-3). */
+  .map::after {
     content: '';
     position: absolute;
     inset: 0;
-    border: 3px solid Highlight;
+    background: light-dark(transparent, rgb(20 16 28 / 0.35));
     pointer-events: none;
+  }
+
+  /* Inside, because the map goes up to the edge of the page. */
+  .map:focus-visible::after {
+    border: 3px solid Highlight;
   }
 
   .map:focus {

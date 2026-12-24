@@ -2,6 +2,7 @@
   import { live } from './live.svelte'
   import { post } from './post'
   import RecoveryCode from './RecoveryCode.svelte'
+  import { appTheme, type Theme } from './theme.svelte'
 
   /** What just happened, if the user should know. */
   let { notice }: { notice: string } = $props()
@@ -47,8 +48,11 @@
       password,
       recovery_code: mode === 'recover' ? recoveryCode : undefined,
     })
-    // The service only sends something when there is a new code.
-    if (result.answer) newCode = (result.answer as { recovery_code: string }).recovery_code
+    if (result.answer) {
+      const { theme, recovery_code } = result.answer as { theme: Theme; recovery_code?: string }
+      appTheme.use(theme)
+      newCode = recovery_code ?? ''
+    }
     return result.problem
   }
 

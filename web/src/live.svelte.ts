@@ -18,6 +18,7 @@ import type { Spot } from './mover'
 import { ShareOverlay } from './overlay.svelte'
 import type { PersonStatus } from './status'
 import { recall, remember } from './storage'
+import { appTheme, type Theme } from './theme.svelte'
 import { Dummy, type DummyState, type Progress } from './training'
 import { Voice, type Connection, type PushToTalk, type VoiceSettings } from './voice.svelte'
 import { Me, Other, type WalkEnd } from './walking'
@@ -52,6 +53,7 @@ type ServiceMessage =
       username: string
       settings: AppSettings
       push_to_talk: PushToTalk
+      theme: Theme
       progress: Progress
       pets: NamedPet[]
       people: (Person & Condition & Spot)[]
@@ -278,6 +280,7 @@ class Live {
         // If this comes again during a visit, the service does not know the latest.
         if (this.status !== 'connected') {
           this.voice.setPushToTalk(message.push_to_talk)
+          appTheme.use(message.theme)
           this.petNames = Object.fromEntries(message.pets.map(({ kind, name }) => [kind, name]))
         }
         for (const person of message.people) this.#show(person)

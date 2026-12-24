@@ -3,6 +3,23 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- Until the styles are there, see src/theme.svelte.ts. -->
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      // The browser waits for this before it shows anything, so the wrong theme never does, not
+      // even while the rest is on its way (THM-5). The service has put the theme of the account
+      // into the page. Without one, it is the last one on this device (THM-4).
+      {
+        const page = document.documentElement
+        let { theme } = page.dataset
+        try {
+          theme ??= JSON.parse(localStorage.getItem('theme'))
+        } catch {
+          // The browser does not let the app remember anything.
+        }
+        if (theme === 'dark' || theme === 'light') page.style.colorScheme = theme
+      }
+    </script>
     <title>Twominal Lounge</title>
     <!-- There is no icon yet. Without this, browsers ask for one and get an error. -->
     <link rel="icon" href="data:," />

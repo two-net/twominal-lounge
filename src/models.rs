@@ -226,6 +226,17 @@ pub enum Theme {
     Light,
 }
 
+impl Theme {
+    /// What the web app calls it, see `web/src/theme.svelte.ts`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReducedMotion {

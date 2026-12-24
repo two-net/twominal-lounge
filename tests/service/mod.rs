@@ -323,15 +323,16 @@ pub fn cookie(response: &Response) -> String {
 
 /// The recovery code that a device is told to show, if there is one.
 pub async fn recovery_code(response: Response) -> Option<String> {
-    if response.status() == StatusCode::NO_CONTENT {
-        return None;
-    }
     assert_eq!(response.status(), StatusCode::OK);
     // Or the device could keep a copy.
     assert_eq!(response.headers()["cache-control"], "no-store");
     let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
-    assert_eq!(body.as_object().unwrap().len(), 1, "{body}");
-    Some(body["recovery_code"].as_str().unwrap().to_owned())
+    // Nothing else is there, apart from the theme.
+    let code = body.get("recovery_code");
+    let expected = 1 + usize::from(code.is_some());
+    assert!(body["theme"].is_string(), "{body}");
+    assert_eq!(body.as_object().unwrap().len(), expected, "{body}");
+    code.map(|code| code.as_str().unwrap().to_owned())
 }
 
 /// The next message from the service, apart from news about people.

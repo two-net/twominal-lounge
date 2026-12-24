@@ -10,6 +10,7 @@
     "macOSPrivateApi": true,
     "windows": [
       {
+        "create": false,
         "title": "Twominal Lounge",
         "width": 1200,
         "height": 800,

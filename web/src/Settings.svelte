@@ -2,6 +2,7 @@
   import DeviceTests from './DeviceTests.svelte'
   import NotificationSwitch from './NotificationSwitch.svelte'
   import PushToTalk from './PushToTalk.svelte'
+  import ThemeChoice from './ThemeChoice.svelte'
 
   /** What the user can change about the app. Every change applies at once (SET-1). */
   let { onclose }: { onclose: () => void } = $props()
@@ -17,6 +18,7 @@
 
 <dialog aria-labelledby="settings-title" {onclose} {@attach open}>
   <h2 id="settings-title">Settings</h2>
+  <ThemeChoice />
   <DeviceTests />
   <PushToTalk />
   <NotificationSwitch />

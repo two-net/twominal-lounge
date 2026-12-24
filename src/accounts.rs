@@ -22,7 +22,8 @@ use crate::config::{Config, is_username};
 use crate::database::has_code;
 use crate::limit::Limit;
 use crate::models::{
-    Appearance, Block, Look, Message, NamedPet, Pet, PetKind, PushToTalk, Settings, SignIn, User,
+    Appearance, Block, Look, Message, NamedPet, Pet, PetKind, PushToTalk, Settings, SignIn, Theme,
+    User,
 };
 
 /// Characters, not bytes (ACC-3).
@@ -129,6 +130,8 @@ impl RecoveryCode {
 /// What a device gets once it is signed in.
 pub struct SignedIn {
     pub token: Token,
+    /// The one that the user has chosen (THM-4).
+    pub theme: Theme,
     /// Set if the account has just got a new code. This is the only chance to
     /// show it.
     pub recovery_code: Option<RecoveryCode>,
@@ -311,6 +314,7 @@ impl Accounts {
         transaction.commit().await?;
         Ok(SignedIn {
             token,
+            theme: user.settings.0.theme,
             recovery_code: Some(recovery_code),
         })
     }
@@ -369,6 +373,7 @@ impl Accounts {
         transaction.commit().await?;
         Ok(SignedIn {
             token,
+            theme: current.settings.0.theme,
             recovery_code,
         })
     }
@@ -429,6 +434,7 @@ impl Accounts {
         self.announce_sign_outs(ended);
         Ok(SignedIn {
             token,
+            theme: user.settings.0.theme,
             recovery_code: Some(new_code),
         })
     }
@@ -576,6 +582,12 @@ impl Accounts {
             settings.push_to_talk = is_on;
             settings.push_to_talk_key = key;
         };
+        self.change_settings(token, change).await
+    }
+
+    /// Changes the theme for the user of a device, on every device (THM-4).
+    pub async fn set_theme(&self, token: &Token, theme: Theme) -> Result<u64, Refusal> {
+        let change = |settings: &mut Settings| settings.theme = theme;
         self.change_settings(token, change).await
     }
 

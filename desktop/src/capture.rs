@@ -31,7 +31,7 @@ use objc2_core_video::{
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSString};
 use objc2_screen_capture_kit::*;
 use tauri::ipc::Response;
-use tauri::{AppHandle, Builder, Manager, State, WebviewWindow, Wry};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 
 use crate::MAIN;
 use crate::awake::{Awake, stay_awake};
@@ -163,14 +163,12 @@ pub fn stop_capture(app: AppHandle, capture: State<Capture>) {
     capture.stop(&app);
 }
 
-/// Prepares the app for all of the above.
-pub fn set_up(builder: Builder<Wry>) -> Builder<Wry> {
-    builder.manage(Capture::default()).setup(|app| {
-        if let Some(window) = app.get_webview_window(MAIN) {
-            let_pictures_through(&window)?;
-        }
-        Ok(())
-    })
+/// Prepares the app for all of the above, once it has its window.
+pub fn set_up(app: &AppHandle) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window(MAIN) {
+        let_pictures_through(&window)?;
+    }
+    Ok(())
 }
 
 /// Makes the web app get pictures as they are. Without this, WebKit does not let a page with an

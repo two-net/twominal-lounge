@@ -10,6 +10,7 @@ mod key;
 mod link;
 mod notification;
 mod overlay;
+mod theme;
 
 use tauri::webview::{PageLoadEvent, PermissionKind, PermissionResponse};
 use tauri::{AppHandle, Manager, WindowEvent};
@@ -18,7 +19,7 @@ use tauri::{AppHandle, Manager, WindowEvent};
 const MAIN: &str = "main";
 
 fn main() {
-    let builder = tauri::Builder::default()
+    tauri::Builder::default()
         .manage(key::Watcher::default())
         .manage(overlay::Overlay::default())
         .invoke_handler(tauri::generate_handler![
@@ -30,6 +31,7 @@ fn main() {
             overlay::follow_share,
             overlay::open_overlay,
             overlay::set_drawing,
+            theme::set_theme,
             #[cfg(target_os = "macos")]
             capture::choose_source,
             #[cfg(target_os = "macos")]
@@ -44,8 +46,18 @@ fn main() {
             }
         })
         .on_window_event(|window, event| {
-            if window.label() == MAIN && matches!(event, WindowEvent::Destroyed) {
-                end_share(window.app_handle());
+            if window.label() != MAIN {
+                return;
+            }
+            match event {
+                WindowEvent::Destroyed => end_share(window.app_handle()),
+                WindowEvent::ThemeChanged(_) => {
+                    if let Some(window) = window.get_webview_window(MAIN) {
+                        // The page is in front of it, so this can only show at the next reload.
+                        let _ = theme::paint(&window);
+                    }
+                }
+                _ => {}
             }
         })
         // The system asks the user, and that is enough. A second question in the window could
@@ -53,10 +65,16 @@ fn main() {
         .on_permission_request(|_, kind| match kind {
             PermissionKind::Microphone | PermissionKind::Camera => PermissionResponse::Allow,
             _ => PermissionResponse::Default,
-        });
-    #[cfg(target_os = "macos")]
-    let builder = capture::set_up(builder);
-    builder
+        })
+        .setup(|app| {
+            // Before the window, because this is asked for as soon as its page loads.
+            #[cfg(target_os = "macos")]
+            app.manage(capture::Capture::default());
+            theme::open_main(app.handle())?;
+            #[cfg(target_os = "macos")]
+            capture::set_up(app.handle())?;
+            Ok(())
+        })
         .run(tauri::generate_context!())
         .expect("the desktop app cannot start");
 }

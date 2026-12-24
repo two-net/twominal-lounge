@@ -89,7 +89,10 @@
 
 <style>
   :global(:root) {
+    /* Unless the user has chosen one of them, see theme.svelte.ts. */
     color-scheme: light dark;
+    /* The window of the desktop app has a color of its own behind the page. */
+    background: Canvas;
     font-family: system-ui, sans-serif;
     /* Keeps what has the focus out from under the buttons below. */
     scroll-padding-bottom: 5rem;

@@ -30,7 +30,7 @@ use crate::doors::Door;
 use crate::level::Progress;
 use crate::map::Map;
 use crate::marks::{Action, Change};
-use crate::models::{Appearance, NamedPet, PushToTalk, User};
+use crate::models::{Appearance, NamedPet, PushToTalk, Theme, User};
 use crate::relay::{self, Command};
 use crate::sign_in;
 use crate::training::{DummyState, Training};
@@ -134,6 +134,12 @@ pub struct DoNotDisturb {
     is_on: bool,
 }
 
+/// What an app asks for to change the theme.
+#[derive(Deserialize)]
+pub struct ThemeChoice {
+    theme: Theme,
+}
+
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ServiceMessage<'a> {
@@ -151,6 +157,8 @@ enum ServiceMessage<'a> {
         /// As it was when the device connected. Only its app can have changed it since then,
         /// and knows about it.
         push_to_talk: PushToTalk,
+        /// As it was when the device connected too.
+        theme: Theme,
         /// The level and the EXP of the user.
         progress: Progress,
         /// All pets that the user has ever had out, with their names. These are as they were when
@@ -393,6 +401,21 @@ pub async fn set_push_to_talk(
     }
 }
 
+/// Changes the theme, which follows the user to every device (THM-4). Nobody else has to know.
+pub async fn set_theme(
+    State(live): State<Live>,
+    headers: HeaderMap,
+    Json(ThemeChoice { theme }): Json<ThemeChoice>,
+) -> Response {
+    let Some(token) = sign_in::token(&headers) else {
+        return Refusal::SignedOut.into_response();
+    };
+    match live.accounts.set_theme(&token, theme).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
 /// Turns the request of an app into a live connection.
 pub async fn connect(
     State(live): State<Live>,
@@ -475,6 +498,7 @@ async fn run(
             username: &user.username,
             settings: live.settings,
             push_to_talk: user.settings.0.push_to_talk(),
+            theme: user.settings.0.theme,
             progress,
             pets: &pets,
             people,

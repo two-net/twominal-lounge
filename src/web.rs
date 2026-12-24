@@ -9,11 +9,12 @@ use std::fmt::{self, Display};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
-use axum::http::{StatusCode, Uri};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use rust_embed::Embed;
@@ -21,11 +22,14 @@ use toasty::Db;
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
+use tokio::time::timeout;
 
 use crate::accounts::Accounts;
 use crate::chat::{self, Chat};
 use crate::config::{self, Config};
+use crate::database::reason;
 use crate::live::{self, Live};
+use crate::models::Theme;
 use crate::relay::Command;
 use crate::{health, sign_in, training};
 
@@ -34,6 +38,10 @@ const BACKLOG: u32 = 1024;
 
 /// Enough for any password that a person or a password manager comes up with.
 const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// How long the page waits for the theme of the account. Without it, the page still opens, in the
+/// theme that the device remembers.
+const THEME_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The files of the web app, which `build.rs` puts together.
 #[derive(Embed)]
@@ -150,25 +158,55 @@ fn router(
         )
         .route(
             "/push-to-talk",
-            post(live::set_push_to_talk).with_state(live),
+            post(live::set_push_to_talk).with_state(live.clone()),
         )
+        .route("/theme", post(live::set_theme).with_state(live))
         .nest("/chat", chat)
         .route("/sign-up", post(sign_in::sign_up))
         .route("/sign-in", post(sign_in::sign_in))
         .route("/sign-out", post(sign_in::sign_out))
         .route("/recover", post(sign_in::recover))
         .route("/delete-account", post(sign_in::delete_account))
+        .route("/", get(page))
         .with_state(accounts)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .fallback(get(file))
 }
 
-/// Answers with a file of the web app.
+/// Answers with the page of the web app, and tells it the theme of the account. The live
+/// connection would be too late for that, because the wrong one would show until then (THM-5).
+async fn page(State(accounts): State<Arc<Accounts>>, headers: HeaderMap) -> Response {
+    let page = WebApp::get("index.html").expect("the web app has a page");
+    let mut page = String::from_utf8_lossy(&page.data).into_owned();
+    if let Some(theme) = theme(&accounts, &headers).await {
+        // `web/index.html` reads it before anything shows.
+        let start = format!("<html data-theme=\"{}\"", theme.name());
+        page = page.replacen("<html", &start, 1);
+    }
+    // As in `file`, or a reload could bring back an old theme too.
+    let headers = [(CONTENT_TYPE, "text/html"), (CACHE_CONTROL, "no-cache")];
+    (headers, page).into_response()
+}
+
+/// The theme of the account that a device is signed in to, if there is one.
+async fn theme(accounts: &Accounts, headers: &HeaderMap) -> Option<Theme> {
+    let token = sign_in::token(headers)?;
+    match timeout(THEME_TIMEOUT, accounts.resume(&token)).await {
+        Ok(Ok(user)) => user.map(|user| user.settings.0.theme),
+        Ok(Err(error)) => {
+            tracing::error!("Cannot look up a theme: {}", reason(&error));
+            None
+        }
+        Err(_) => {
+            tracing::error!("Cannot look up a theme: the database takes too long");
+            None
+        }
+    }
+}
+
+/// Answers with any other file of the web app.
 async fn file(uri: Uri) -> Response {
-    let path = match uri.path().trim_start_matches('/') {
-        "" => "index.html",
-        path => path,
-    };
+    let path = uri.path().trim_start_matches('/');
     let Some(file) = WebApp::get(path) else {
         return (StatusCode::NOT_FOUND, "There is nothing at this address").into_response();
     };
