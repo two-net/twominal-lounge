@@ -15,6 +15,7 @@ pub mod map;
 pub mod marks;
 pub mod models;
 pub mod relay;
+pub mod reports;
 pub mod sign_in;
 pub mod training;
 pub mod visits;

@@ -13,7 +13,7 @@ use twominal_lounge::cleanup::remove_expired;
 use twominal_lounge::config::{self, Config};
 use twominal_lounge::database::{open, prepare, reason};
 use twominal_lounge::health;
-use twominal_lounge::models::{Block, Message, Pet, Recipient, Report, SignIn, User};
+use twominal_lounge::models::{Block, Message, Pet, Recipient, Report, ReportReason, SignIn, User};
 
 const FIRST: MigrationFile =
     MigrationFile::new(1, "0000_first.sql", "CREATE TABLE first (id BIGINT);");
@@ -313,7 +313,7 @@ async fn the_clean_up_removes_only_what_has_expired() {
     toasty::create!(Report {
         reporter_id: user.id,
         reported_id: user.id,
-        reason: "rude",
+        reason: ReportReason::Harassment,
         message_text: "expired",
         reported_at: days_ago(100),
     })

@@ -167,7 +167,7 @@ impl Chat {
     }
 
     /// Whose device a request comes from.
-    async fn user(&self, headers: &HeaderMap) -> Result<User, Refusal> {
+    pub async fn user(&self, headers: &HeaderMap) -> Result<User, Refusal> {
         let token = sign_in::token(headers).ok_or(Refusal::SignedOut)?;
         let user = self.accounts.resume(&token).await?;
         user.ok_or(Refusal::SignedOut)
@@ -343,6 +343,25 @@ impl Chat {
         Ok(())
     }
 
+    /// Finds a message that the user has got from someone else. Whatever else the ID belongs to, the
+    /// answer is the same, so nobody can find out which messages there are.
+    pub async fn received(&self, user: &User, id: u64) -> Result<Message, Refusal> {
+        let message = Message::filter_by_id(id)
+            .filter(Message::fields().sent_at().ge(self.oldest()))
+            .first()
+            .exec(&mut self.db.clone())
+            .await?;
+        let has_got = |message: &Message| {
+            let is_for_user = match message.recipient {
+                Recipient::Lounge => true,
+                // As in `is_for`
+                Recipient::User { id } => id == user.id && message.is_withheld != Some(true),
+            };
+            is_for_user && message.sender_id != user.id
+        };
+        message.filter(has_got).ok_or(Refusal::MessageGone)
+    }
+
     /// Deletes a message that the user has written, for everyone (CHT-6). Reports have a copy
     /// of their own, which stays.
     async fn delete(&self, user: User, Unwanted { id }: Unwanted) -> Result<(), Refusal> {
@@ -400,14 +419,19 @@ fn said(message: Message, username: String) -> Said {
 /// The text of a message as others get it, if there is something left and it is not too
 /// long.
 fn clean(text: &str) -> Option<String> {
+    let text = visible(text);
+    (1..=MAX_MESSAGE_CHARS)
+        .contains(&text.chars().count())
+        .then_some(text)
+}
+
+/// What others can see of a text with any number of lines.
+pub fn visible(text: &str) -> String {
     // Nobody can see these, and PostgreSQL cannot store all of them.
     let is_visible = |c: &char| *c == '\n' || !c.is_control();
     let text = text.replace("\r\n", "\n").replace('\t', " ");
     let text: String = text.chars().filter(is_visible).collect();
-    let text = text.trim();
-    (1..=MAX_MESSAGE_CHARS)
-        .contains(&text.chars().count())
-        .then(|| text.to_owned())
+    text.trim().to_owned()
 }
 
 /// Sends a message.

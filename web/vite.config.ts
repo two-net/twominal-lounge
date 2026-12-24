@@ -28,6 +28,7 @@ export default defineConfig({
       '/reduced-motion': 'http://localhost:8080',
       '/volumes': 'http://localhost:8080',
       '/chat': 'http://localhost:8080',
+      '/report': 'http://localhost:8080',
     },
   },
 })

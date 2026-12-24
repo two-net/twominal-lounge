@@ -6,13 +6,16 @@
   import { live } from './live.svelte'
   import { appear } from './motion.svelte'
   import { notifications } from './notifications.svelte'
+  import type { Reported } from './reports'
   import { statuses } from './status'
 
   /** Writes to everyone, to the people nearby, or to one person (CHT-1). */
-  let { id, onleave, onclose }: {
+  let { id, onleave, onreport, onclose }: {
     id: string
     /** The user wants to go on with the keys of the map. */
     onleave: () => void
+    /** The user wants to tell the admins about a message (MOD-2). */
+    onreport: (message: Reported) => void
     onclose: () => void
   } = $props()
 
@@ -167,6 +170,7 @@
         {log}
         label={chat.partner && chat.name === 'direct' ? `Chat with ${chat.partner}` : `${chat.name} chat`}
         empty="There are no messages yet."
+        {onreport}
       />
       <form
         onsubmit={(event) => {

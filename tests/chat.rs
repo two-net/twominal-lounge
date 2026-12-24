@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use service::{LiveConnection, PASSWORD, Service, is_news, next, next_of_any_kind};
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite;
-use twominal_lounge::models::{Block, Message, Recipient, Report};
+use twominal_lounge::models::{Block, Message, Recipient};
 
 /// Longer than any message takes.
 const MOMENT: Duration = Duration::from_millis(300);
@@ -591,35 +591,6 @@ async fn nobody_can_delete_the_message_of_someone_else() {
 
     one.delete(&ids[0]).await;
     assert_eq!(one.try_delete(&ids[0]).await, refused);
-}
-
-#[tokio::test]
-async fn a_report_keeps_its_copy_of_a_deleted_message() {
-    let service = Service::start("chat_reported", "").await;
-    let one = User::new(&service, "one").await;
-    let _two = User::new(&service, "two").await;
-    let mut app = one.enter().await;
-    one.send(lounge("something rude")).await;
-    let message = assert_gets(&mut app, "lounge", "one", "something rude").await;
-    let mut db = service.db.clone();
-    toasty::create!(Report {
-        reporter_id: 2,
-        reported_id: 1,
-        reason: "rude",
-        message_text: "something rude",
-    })
-    .exec(&mut db)
-    .await
-    .unwrap();
-
-    one.delete(&message["id"]).await;
-    assert!(stored(&service).await.is_empty());
-    let reports = Report::all().exec(&mut db).await.unwrap();
-    let copies: Vec<_> = reports
-        .iter()
-        .map(|report| report.message_text.as_deref())
-        .collect();
-    assert_eq!(copies, [Some("something rude")]);
 }
 
 #[tokio::test]

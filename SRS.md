@@ -304,7 +304,7 @@ How to read it:
 ### 3.16 Safety and moderation
 
 - **MOD-1** A user can block another user. The two are then never connected, and they cannot message or attack each other. The blocked person is not told.
-- **MOD-2** A user can report another user or a message, with a reason and an optional note. A reported message is copied into the report.
+- **MOD-2** A user can report another user or a message, with a reason and an optional note. A reported message is copied into the report. Nearby messages cannot be reported, because they are never stored.
 - **MOD-3** Admins are the usernames listed under `admins` in the config file. The list applies to accounts that exist when the service starts. A listed name that has no account cannot be registered, so nobody can claim an admin's name. A new admin therefore signs up first and is added to the list afterwards.
 - **MOD-4** Admins can read reports, delete messages, clear a pet's name, mute a user for everyone, remove a user from the lounge, and ban a user for a set time or for good.
 - **MOD-5** Every admin action is logged with who did it, to whom and when.

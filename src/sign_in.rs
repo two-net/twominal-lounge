@@ -150,11 +150,14 @@ impl IntoResponse for Refusal {
             | Self::InvalidVolume
             | Self::InvalidPetName
             | Self::InvalidMessage
+            | Self::InvalidNote
             | Self::OwnUsername => StatusCode::UNPROCESSABLE_ENTITY,
             Self::UsernameTaken | Self::Blocked | Self::NobodyNearby | Self::NotInLounge => {
                 StatusCode::CONFLICT
             }
-            Self::UnknownUsername | Self::UnknownMessage => StatusCode::NOT_FOUND,
+            Self::UnknownUsername | Self::UnknownMessage | Self::MessageGone => {
+                StatusCode::NOT_FOUND
+            }
             Self::WrongPassword
             | Self::WrongOwnPassword
             | Self::WrongRecoveryCode
@@ -162,10 +165,11 @@ impl IntoResponse for Refusal {
             Self::TooManyWrongPasswords
             | Self::TooManyWrongCodes
             | Self::TooManySignUps
-            | Self::TooManyMessages => StatusCode::TOO_MANY_REQUESTS,
+            | Self::TooManyMessages
+            | Self::TooManyReports => StatusCode::TOO_MANY_REQUESTS,
             Self::Database(error) => {
                 tracing::error!(
-                    "Cannot read or change an account or a message: {}",
+                    "Cannot read or change an account, a message or a report: {}",
                     reason(error)
                 );
                 StatusCode::SERVICE_UNAVAILABLE

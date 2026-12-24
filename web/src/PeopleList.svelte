@@ -5,11 +5,15 @@
   import { statuses } from './status'
   import StatusIcon from './StatusIcon.svelte'
 
-  /** Everyone in the lounge, and what the user can do with each of them (MAP-6, VOC-8, MOD-1). */
-  let { id, onwalk, onmessage, onclose }: {
+  /**
+   * Everyone in the lounge, and what the user can do with each of them (MAP-6, VOC-8, MOD-1,
+   * MOD-2).
+   */
+  let { id, onwalk, onmessage, onreport, onclose }: {
     id: string
     onwalk: (username: string) => void
     onmessage: (username: string) => void
+    onreport: (username: string) => void
     onclose: () => void
   } = $props()
 
@@ -194,6 +198,7 @@
               <button onclick={() => toggleBlock(person.username)}>
                 {live.blocked.has(person.username) ? 'Unblock' : 'Block'} {person.username}
               </button>
+              <button onclick={() => onreport(person.username)}>Report {person.username}</button>
               <label>
                 Volume for me
                 <input

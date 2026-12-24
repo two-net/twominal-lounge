@@ -1,5 +1,5 @@
 //! The network port, and what the service answers on it: the web app, signing in,
-//! the live connection, the chat and whether it is up.
+//! the live connection, the chat, reports and whether it is up.
 //!
 //! The service speaks plain http. The hosting in front of it provides the https
 //! address, which encrypts the web app and the live connection alike (SEC-1).
@@ -31,6 +31,7 @@ use crate::database::reason;
 use crate::live::{self, Live};
 use crate::models::Theme;
 use crate::relay::Command;
+use crate::reports::{self, Reports};
 use crate::{health, sign_in, training};
 
 /// Connections that can wait until the service accepts them.
@@ -137,7 +138,13 @@ fn router(
     accounts: Arc<Accounts>,
     live: Live,
 ) -> Router {
-    let chat = Arc::new(Chat::new(db, accounts.clone(), live.visits(), config));
+    let chat = Arc::new(Chat::new(
+        db.clone(),
+        accounts.clone(),
+        live.visits(),
+        config,
+    ));
+    let reports = Arc::new(Reports::new(db, accounts.clone(), chat.clone()));
     let chat = Router::new()
         .route("/send", post(chat::send))
         .route("/history", post(chat::history))
@@ -169,6 +176,7 @@ fn router(
         )
         .route("/volumes", post(live::set_volumes).with_state(live))
         .nest("/chat", chat)
+        .route("/report", post(reports::send).with_state(reports))
         .route("/sign-up", post(sign_in::sign_up))
         .route("/sign-in", post(sign_in::sign_in))
         .route("/sign-out", post(sign_in::sign_out))

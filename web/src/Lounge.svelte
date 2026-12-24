@@ -17,6 +17,8 @@
   import PeopleList from './PeopleList.svelte'
   import type { Pet } from './pets'
   import { post } from './post'
+  import ReportDialog from './ReportDialog.svelte'
+  import type { Reported } from './reports'
   import Settings from './Settings.svelte'
   import ShareNotice from './ShareNotice.svelte'
   import ShareStage from './ShareStage.svelte'
@@ -64,6 +66,11 @@
   let isChangingStatus = false
   /** What the user is doing in a dialog. */
   let doing = $state<'change_avatar' | 'change_pet' | 'settings' | 'delete_account'>()
+  /**
+   * Who or what the user is telling the admins about (MOD-2). The dialog is not in the panel where
+   * it was opened, because the person or the message can go away from there in the meantime.
+   */
+  let reported = $state.raw<Reported>()
   /** There is only room for one of them beside the map, and the chat wins. */
   let wantsList = $state(false)
   let isListOpen = $derived(wantsList && !chat.isOpen)
@@ -110,6 +117,12 @@
   function closeDialog() {
     doing = undefined
     mapElement.focus()
+  }
+
+  /** The browser has given the focus back by now, unless the button is gone. */
+  function closeReport() {
+    reported = undefined
+    if (!document.activeElement || document.activeElement === document.body) mapElement.focus()
   }
 
   function toggleList() {
@@ -520,10 +533,17 @@
         bind:this={chatPanel}
         id="chat"
         onleave={() => mapElement.focus()}
+        onreport={(message) => (reported = message)}
         onclose={closeChat}
       />
     {:else if isListOpen}
-      <PeopleList id="people" onwalk={walkToPerson} onmessage={writeTo} onclose={closeList} />
+      <PeopleList
+        id="people"
+        onwalk={walkToPerson}
+        onmessage={writeTo}
+        onreport={(username) => (reported = { username })}
+        onclose={closeList}
+      />
     {/if}
   </div>
 
@@ -597,7 +617,9 @@
     <p role="alert">{problem}</p>
   </div>
 
-  {#if !doing}
+  {#if reported}
+    <ReportDialog {reported} onclose={closeReport} />
+  {:else if !doing}
     <News />
   {:else if doing === 'delete_account'}
     <DeleteAccount {ondeleted} onclose={closeDialog} />

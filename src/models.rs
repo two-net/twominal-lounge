@@ -13,8 +13,8 @@
 //!
 //! - Make a new field an `Option`, or add it to [`Settings`]. A migration cannot
 //!   fill in a required column for rows that already exist.
-//! - Never rename or remove a part of a [`Look`] or a [`PetKind`]. The rows that
-//!   have it could not be read any more.
+//! - Never rename or remove a part of a [`Look`], a [`PetKind`] or a [`ReportReason`].
+//!   The rows that have it could not be read any more.
 //! - PostgreSQL does not know how the tables are linked. Toasty deletes linked
 //!   rows itself, following the relations below, so delete through these types.
 //! - For the same reason, PostgreSQL accepts rows about a user who is gone, and
@@ -431,6 +431,7 @@ pub struct Block {
     pub blocked: Deferred<User>,
 }
 
+/// What someone has told the admins about someone else (MOD-2). See [`crate::reports`].
 #[derive(Debug, Model)]
 pub struct Report {
     #[key]
@@ -444,7 +445,7 @@ pub struct Report {
     pub reported_id: u64,
     #[belongs_to]
     pub reported: Deferred<User>,
-    pub reason: String,
+    pub reason: ReportReason,
     pub note: Option<String>,
     /// A copy of the reported message, which stays after the original is gone.
     pub message_text: Option<String>,
@@ -452,6 +453,19 @@ pub struct Report {
     pub reported_at: Timestamp,
     /// Empty until an admin has dealt with the report.
     pub outcome: Option<String>,
+}
+
+/// The web app has the same ones in `web/src/reports.ts`, with what users read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Embed, Serialize, Deserialize)]
+#[column(type = text)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportReason {
+    Harassment,
+    Hate,
+    Threats,
+    Sexual,
+    Spam,
+    Other,
 }
 
 #[cfg(test)]

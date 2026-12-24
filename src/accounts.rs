@@ -152,7 +152,8 @@ struct PetChoice {
     name: Option<String>,
 }
 
-/// Why someone cannot do something with an account or in the chat, ready to show to them.
+/// Why someone cannot do something with an account, in the chat or with a report, ready to show to
+/// them.
 #[derive(Debug)]
 pub enum Refusal {
     InvalidUsername,
@@ -173,8 +174,12 @@ pub enum Refusal {
     InvalidMessage,
     TooManyMessages,
     UnknownMessage,
+    /// From someone who wants to report it.
+    MessageGone,
+    InvalidNote,
+    TooManyReports,
     UnknownUsername,
-    /// They cannot write to themselves.
+    /// They cannot write to themselves, or report themselves.
     OwnUsername,
     /// Only ever for the one who has blocked the other. Nothing tells the other one (MOD-1).
     Blocked,
@@ -218,6 +223,12 @@ impl Display for Refusal {
             }
             // The same for a message of someone else, which is none of their business.
             Self::UnknownMessage => "This is not a message of yours, or it is gone already.",
+            // The same for a message that they never got.
+            Self::MessageGone => "This message is gone. You can report the person instead.",
+            Self::InvalidNote => "A note has at most 500 characters.",
+            Self::TooManyReports => {
+                "You have sent 5 reports within an hour, which is the most. Try again later."
+            }
             Self::UnknownUsername => "Nobody has this username.",
             Self::OwnUsername => "This is your own username. Choose someone else.",
             Self::Blocked => "You have blocked this person. Unblock them to write to them.",
@@ -767,7 +778,7 @@ impl Accounts {
             .await
     }
 
-    /// Finds someone who a user wants to write to or block, which cannot be the user.
+    /// Finds someone who a user wants to write to, block or report, which cannot be the user.
     pub async fn find_other(&self, user: &User, username: &str) -> Result<User, Refusal> {
         let other = self.find(username).await?;
         let other = other.ok_or(Refusal::UnknownUsername)?;

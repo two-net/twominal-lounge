@@ -176,6 +176,56 @@ test('blocking someone', async ({ enter }) => {
   await expect(page.getByText(`Connected to ${other.name}`, { exact: true })).toBeVisible()
 })
 
+test('reporting someone', async ({ enter }) => {
+  const other = await enter('other')
+  const { page } = await enter('someone')
+  await other.page.getByRole('button', { name: /^Chat/ }).click()
+  await other.page.getByLabel('Your message').fill('Something rude, <b>and long</b>. '.repeat(15))
+  await other.page.getByLabel('Your message').press('Enter')
+
+  await page.getByRole('button', { name: /^People/ }).click()
+  await page.getByRole('button', { name: other.name }).first().click()
+  await page.getByRole('button', { name: `Report ${other.name}` }).click()
+  const dialog = page.getByRole('dialog', { name: `Report ${other.name}` })
+  await dialog.getByLabel('Note').fill('a'.repeat(501))
+  await expect(dialog.getByText('This is 1 character too long.')).toBeVisible()
+  await check(page, 'Report of a person')
+  await dialog.getByLabel('Note').fill('')
+
+  // Nothing is sent without a reason.
+  await dialog.getByRole('button', { name: 'Send report' }).click()
+  await expect(dialog.getByLabel('Harassment or bullying')).toBeFocused()
+  await dialog.getByLabel('Spam or scam').check()
+  await dialog.getByRole('button', { name: 'Send report' }).click()
+  await expect(dialog.getByText(`Your report about ${other.name} was sent to the admins.`)).toBeVisible()
+  await check(page, 'Report, after sending')
+  await dialog.getByRole('button', { name: 'Close' }).click()
+  await expect(dialog).toBeHidden()
+
+  await page.getByRole('button', { name: /^Chat/ }).click()
+  await check(page, 'Lounge chat, with a message of someone else')
+  const button = page.getByRole('button', { name: `Report the message of ${other.name}` })
+  const onMessage = page.getByRole('dialog', { name: `Report a message of ${other.name}` })
+  for (let count = 0; count < 4; count++) {
+    await button.click()
+    await expect(onMessage.getByText('<b>and long</b>')).toBeVisible()
+    if (!count) await check(page, 'Report of a message')
+    await onMessage.getByLabel('Hate speech').check()
+    await onMessage.getByRole('button', { name: 'Send report' }).click()
+    await onMessage.getByRole('button', { name: 'Close' }).click()
+  }
+
+  // The sixth one is refused, and nothing that the user has entered is lost.
+  await button.click()
+  await onMessage.getByLabel('Something else').check()
+  await onMessage.getByLabel('Note').fill('They do not stop')
+  await onMessage.getByRole('button', { name: 'Send report' }).click()
+  await expect(onMessage.getByRole('alert')).toHaveText(/^You have sent 5 reports within an hour/)
+  await expect(onMessage.getByLabel('Something else')).toBeChecked()
+  await expect(onMessage.getByLabel('Note')).toHaveValue('They do not stop')
+  await check(page, 'Report, after too many')
+})
+
 test('the dialogs', async ({ enter }) => {
   const { page } = await enter('someone')
   await page.getByRole('button', { name: 'Settings' }).click()

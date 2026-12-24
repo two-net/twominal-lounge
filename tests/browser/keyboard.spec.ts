@@ -193,6 +193,53 @@ test('blocking and unblocking', async ({ enter }) => {
   await expect(page.getByRole('button', { name: `Unblock ${second}` })).toBeVisible()
 })
 
+test('reporting a person and a message', async ({ enter }) => {
+  const other = await enter('other')
+  const { page, heard } = await enter('someone')
+  const sent = `Your report about ${other.name} was sent to the admins.`
+
+  await press(page, /^People/)
+  await page.getByRole('button', { name: other.name }).first().focus()
+  await page.keyboard.press('Enter')
+  await press(page, `Report ${other.name}`)
+  await expect(page.getByRole('dialog')).toBeVisible()
+  await tabThrough(page, 'Report')
+  // Escape only closes the dialog, and not the list behind it.
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('dialog')).toBeHidden()
+  await expect(page.getByRole('button', { name: `Report ${other.name}` })).toBeFocused()
+  await page.keyboard.press('Enter')
+  await tabTo(page, 'radio', 'Harassment or bullying')
+  await page.keyboard.press('ArrowDown')
+  await expect(page.getByRole('radio', { name: 'Hate speech' })).toBeChecked()
+  await tabTo(page, 'textbox', /^Note/)
+  await page.keyboard.type('They follow me')
+  await press(page, 'Send report')
+  await expect.poll(heard).toContain(sent)
+  await expect(page.getByRole('dialog').getByRole('button', { name: 'Close' })).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('button', { name: `Report ${other.name}` })).toBeFocused()
+  await page.keyboard.press('Escape')
+
+  await other.page.getByRole('button', { name: /^Chat/ }).click()
+  await other.page.getByLabel('Your message').fill('Something rude')
+  await other.page.getByLabel('Your message').press('Enter')
+  await press(page, /^Chat/)
+  await press(page, `Report the message of ${other.name}`)
+  await tabTo(page, 'radio', 'Harassment or bullying')
+  await page.keyboard.press('Space')
+  await press(page, 'Send report')
+  await expect.poll(async () => (await heard()).filter((text) => text === sent).length).toBe(2)
+
+  // The button goes away with the message, so the focus moves on.
+  await other.page.getByRole('button', { name: /^Delete your message/ }).click()
+  await other.page.getByRole('button', { name: 'Delete for everyone' }).click()
+  await expect(page.getByRole('log')).not.toContainText('Something rude')
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('dialog')).toBeHidden()
+  await expectFocus(page, 'after closing a report about a message that is gone')
+})
+
 test('pointing and drawing on a share', async ({ enter }) => {
   const other = await enter('other')
   const user = await enter('someone')

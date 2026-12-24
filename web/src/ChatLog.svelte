@@ -7,9 +7,16 @@
   import { findLinks } from './links'
   import { live } from './live.svelte'
   import { appear } from './motion.svelte'
+  import type { Reported } from './reports'
 
   /** The messages of one chat. Everything in them is only ever text (SEC-6). */
-  let { log, label, empty }: { log: Log; label: string; empty: string } = $props()
+  let { log, label, empty, onreport }: {
+    log: Log
+    label: string
+    empty: string
+    /** The user wants to tell the admins about a message (MOD-2). */
+    onreport: (message: Reported) => void
+  } = $props()
 
   const time = new Intl.DateTimeFormat('en', { hour: 'numeric', minute: '2-digit' })
   const dayAndTime = new Intl.DateTimeFormat('en', {
@@ -99,8 +106,14 @@
     <div class="message" data-key={key} in:appear={{ y: 6 }}>
       <div class="author">
         <p><strong>{username}</strong> <time datetime={sent_at}>{timeOf(sent_at)}</time></p>
-        <!-- Nobody stores nearby messages, so there is nothing to delete. -->
-        {#if id !== null && username === live.username}
+        <!-- Nobody stores nearby messages, so there is nothing to delete or to report. -->
+        {#if id !== null && username !== live.username}
+          <button onclick={() => onreport({ username, message: { id, text } })}>
+            Report<span class="for-screen-readers"
+              >{` the message of ${username} from ${timeOf(sent_at)}`}</span
+            >
+          </button>
+        {:else if id !== null}
           <button
             aria-expanded={key === opened}
             onclick={() => (opened = key === opened ? undefined : key)}
