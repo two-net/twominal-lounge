@@ -80,7 +80,13 @@
 <!-- Beside what it is about, because the list is long. It is always there for screen readers,
   which only notice a change to what they know. -->
 {#snippet status(of: Action | 'all')}
-  <p role="status">{news?.of === of ? saver.problem || news?.text : ''}</p>
+  <p role="status">
+    {#if news?.of === of}
+      {saver.problem || news.text}
+    {:else if choosing === of}
+      <span class="for-screen-readers">Press the new key, or Escape to cancel.</span>
+    {/if}
+  </p>
 {/snippet}
 
 <div class="keys" role="group" aria-labelledby="{id}-name" aria-describedby="{id}-hint">
@@ -89,7 +95,8 @@
     Choose a key to change it, and press the new one, or Escape to cancel. One key cannot have two
     jobs. The arrow keys always walk too.
   </p>
-  <ul>
+  <!-- Safari only calls it a list with this role, because it has no bullets. -->
+  <ul role="list">
     {#each actions as action (action)}
       <li>
         <span id="{id}-{action}">{jobs[action]}</span>

@@ -40,6 +40,10 @@
     else enter(pet ?? null)
   }
 
+  function goBack() {
+    if (!isBusy) step = 'avatar'
+  }
+
   /** What was here before is gone, so tell screen readers about this. */
   function focus(heading: HTMLElement) {
     heading.focus()
@@ -67,18 +71,14 @@
     <PetPicker bind:pet bind:petNames />
     <p role="alert">{problem}</p>
     <div class="buttons">
-      <button disabled={isBusy}>{live.needsDeviceCheck ? 'Next' : 'Enter the lounge'}</button>
-      <button type="button" disabled={isBusy} onclick={() => enter(null)}>Skip</button>
-      <button type="button" disabled={isBusy} onclick={() => (step = 'avatar')}>Back</button>
+      <button aria-disabled={isBusy}>{live.needsDeviceCheck ? 'Next' : 'Enter the lounge'}</button>
+      <button type="button" aria-disabled={isBusy} onclick={() => enter(null)}>Skip</button>
+      <button type="button" aria-disabled={isBusy} onclick={goBack}>Back</button>
     </div>
   {/if}
 </form>
 
 <style>
-  h2:focus {
-    outline: none;
-  }
-
   [role='alert'] {
     font-weight: bold;
   }

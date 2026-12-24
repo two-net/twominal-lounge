@@ -1,5 +1,6 @@
 <script lang="ts">
   import { elsewhere } from './elsewhere.svelte'
+  import { keepFocus } from './focus'
   import { keysLabel } from './keys'
 
   /** Chooses the key for push to talk that works while another app is in front (PTT-7). */
@@ -15,6 +16,7 @@
   $effect(() => {
     if (isChoosing) return elsewhere.pause()
   })
+  let chooseButton: HTMLElement
   /** Those that they have pressed so far. */
   let pressed: string[] = []
   /** What has become of a change. */
@@ -60,7 +62,13 @@
   }
 </script>
 
-<div class="elsewhere" role="group" aria-labelledby="{id}-name" aria-describedby="{id}-hint">
+<div
+  class="elsewhere"
+  role="group"
+  aria-labelledby="{id}-name"
+  aria-describedby="{id}-hint"
+  {@attach keepFocus(() => chooseButton)}
+>
   <p id="{id}-name" class="name">Key while another app is in front: {label}</p>
   <p id="{id}-hint" class="hint">
     Hold it to talk while you use a game or another app, which gets the key too. It only works
@@ -80,6 +88,9 @@
       onkeydown={press}
       onkeyup={release}
       onblur={() => (isChoosing = false)}
+      {@attach (element) => {
+        chooseButton = element
+      }}
     >
       {isChoosing ? 'Hold the new key or keys, then let go' : 'Choose a key for other apps'}
     </button>
@@ -88,6 +99,9 @@
     {/if}
   </div>
   <p role="status">
+    {#if isChoosing}
+      <span class="for-screen-readers">Hold the new key or keys, then let go.</span>
+    {/if}
     {news}
     {#if elsewhere.codes.length && !elsewhere.isAllowed}
       macOS does not let Twominal Lounge notice this key yet. To allow it, open System Settings,

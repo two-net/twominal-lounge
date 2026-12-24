@@ -21,10 +21,6 @@
 </div>
 
 <style>
-  h2:focus {
-    outline: none;
-  }
-
   .buttons {
     margin-bottom: 2rem;
   }

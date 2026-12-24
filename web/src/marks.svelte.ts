@@ -185,6 +185,11 @@ export class Board {
     return this.people.find((member) => member.username === username)?.color ?? 0
   }
 
+  /** The color of the user, for {@link toCss}. */
+  get ownColor(): number {
+    return this.colorOf(this.#username)
+  }
+
   /** The user, if others see their cursor. */
   get me(): string | undefined {
     const username = this.#username

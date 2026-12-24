@@ -3,6 +3,7 @@
   import { tick } from 'svelte'
   import type { Log } from './chat.svelte'
   import { isDesktop } from './elsewhere.svelte'
+  import { keepFocus } from './focus'
   import { findLinks } from './links'
   import { live } from './live.svelte'
   import { appear } from './motion.svelte'
@@ -38,13 +39,9 @@
       ? undefined
       : elements.find((element) => stays(element) && element.getBoundingClientRect().bottom > top)
     const anchorTop = anchor?.getBoundingClientRect().top
-    // The focus would be lost with the message that it is in.
-    const focused = document.activeElement?.closest<HTMLElement>('.message')
-    const losesFocus = !!focused && list.contains(focused) && !stays(focused)
     tick().then(() => {
       if (isAtEnd) list.scrollTop = list.scrollHeight
       else if (anchor) list.scrollTop += anchor.getBoundingClientRect().top - anchorTop!
-      if (losesFocus) list.focus({ preventScroll: true })
     })
   })
 
@@ -83,6 +80,7 @@
   aria-label={label}
   tabindex="0"
   onscroll={noteScrolling}
+  {@attach keepFocus(() => list)}
   {@attach (element) => {
     list = element
     list.scrollTop = list.scrollHeight
@@ -95,7 +93,7 @@
   }}
 >
   {#if log.hasMore}
-    <button class="older" disabled={log.isLoading} onclick={() => log.load(true)}>Show older messages</button>
+    <button class="older" aria-disabled={log.isLoading} onclick={() => log.load(true)}>Show older messages</button>
   {/if}
   {#each log.messages as { key, id, username, text, sent_at } (key)}
     <div class="message" data-key={key} in:appear={{ y: 6 }}>
@@ -145,7 +143,6 @@
 
   /* Inside, because the panel cuts off what is around it. */
   .log:focus-visible {
-    outline: 3px solid Highlight;
     outline-offset: -3px;
   }
 

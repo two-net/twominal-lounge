@@ -168,7 +168,9 @@
       {cameraTest ? 'Stop the camera test' : 'Test camera'}
     </button>
     {#if cameraTest?.picture}
+      <!-- Without the tab index, Tab would stop at every video in Firefox. -->
       <video
+        tabindex="-1"
         autoplay
         playsinline
         muted

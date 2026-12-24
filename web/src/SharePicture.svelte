@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { paint, Pen, type Area } from './drawing'
+  import { KeyboardPen, paint, Pen, type Area } from './drawing'
   import type { Board } from './marks.svelte'
 
   /**
@@ -10,6 +10,7 @@
     stream,
     board,
     label,
+    help,
     isLarge = false,
   }: {
     stream: MediaStream | undefined
@@ -17,6 +18,8 @@
     board: Board | undefined
     /** What screen readers call the picture. Without one, they skip it. */
     label?: string
+    /** The ID of the text that says how to point and draw with the keyboard. */
+    help?: string
     isLarge?: boolean
   } = $props()
 
@@ -40,12 +43,21 @@
     pictureArea,
     () => board,
   )
+  const keyboardPen = new KeyboardPen(() => board)
 
   // The user is on another share now, or on none.
   $effect(() => {
     const last = board
-    return () => pen.drop(last)
+    return () => {
+      keyboardPen.stop()
+      pen.drop(last)
+    }
   })
+
+  function move(event: PointerEvent) {
+    keyboardPen.stop()
+    pen.move(event)
+  }
 
   /** Shows everything for as long as the share is on the page. */
   function start(element: HTMLCanvasElement) {
@@ -56,12 +68,15 @@
       hasCursors: () => isLarge,
       // The browser shows the pointer already, and faster than this could.
       hasOwnName: () => isLarge,
+      hasOwnArrow: () => keyboardPen.isInUse,
     })
   }
 </script>
 
-<div class="picture">
+{#snippet picture()}
+  <!-- Without the tab index, Tab would stop at every video in Firefox. -->
   <video
+    tabindex="-1"
     autoplay
     playsinline
     muted
@@ -72,21 +87,37 @@
       element.srcObject = source ?? null
     }}
   ></video>
-  <!-- Drawing is only possible with a pointer, and everything else has buttons. -->
-  {#if isLarge}
+{/snippet}
+
+{#if isLarge}
+  <!-- An application handles keys by itself, but Svelte does not know that. -->
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+  <div
+    class="picture on-picture"
+    tabindex="0"
+    role="application"
+    aria-label="Point at {label}"
+    aria-describedby={help}
+    onkeydown={(event) => keyboardPen.press(event)}
+    onblur={() => keyboardPen.leave()}
+  >
+    {@render picture()}
     <canvas
       class={{ drawing: board?.allowed.drawing }}
       aria-hidden="true"
       onpointerdown={(event) => pen.press(event)}
-      onpointermove={(event) => pen.move(event)}
+      onpointermove={move}
       onpointerleave={() => pen.leave()}
       onlostpointercapture={(event) => pen.release(event)}
       {@attach start}
     ></canvas>
-  {:else}
+  </div>
+{:else}
+  <div class="picture">
+    {@render picture()}
     <canvas aria-hidden="true" {@attach start}></canvas>
-  {/if}
-</div>
+  </div>
+{/if}
 
 <style>
   .picture {

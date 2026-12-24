@@ -1,6 +1,7 @@
 <script lang="ts">
   import DeviceCheck from './DeviceCheck.svelte'
   import FirstVisit from './FirstVisit.svelte'
+  import { keepFocus } from './focus'
   import { live } from './live.svelte'
   import Lounge from './Lounge.svelte'
   import { appMotion } from './motion.svelte'
@@ -19,6 +20,11 @@
   $effect(() => {
     document.documentElement.toggleAttribute('data-reduced-motion', appMotion.isReduced)
   })
+
+  // Where the next page begins, when the last one is gone
+  $effect(() =>
+    keepFocus(() => document.querySelector<HTMLElement>('main > [tabindex="-1"]'))(document.body),
+  )
 
   /** Also lets the voices play, if the browser has waited for this. */
   function act() {
@@ -54,7 +60,7 @@
     {:else if live.status === 'device_check'}
       <DeviceCheck />
     {:else}
-      <p role="status">
+      <p role="status" tabindex="-1">
         {#if live.status === 'connecting'}
           Connecting…
         {:else if live.status === 'insecure'}
@@ -119,6 +125,32 @@
       color var(--theme-fade);
   }
 
+  /* It has more than 3 to 1 on everything that has one color. Browsers have a color for this too,
+     but on a light page, it is hard to see. */
+  :global(:focus-visible) {
+    outline: 3px solid CanvasText;
+    outline-offset: 2px;
+  }
+
+  /* Inside and in two colors, for what has a picture below it, which can have any color. */
+  :global(.on-picture:focus-visible) {
+    outline: none;
+  }
+
+  :global(.on-picture:focus-visible)::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border: 3px solid #fff;
+    box-shadow: inset 0 0 0 3px #2e2636;
+    pointer-events: none;
+  }
+
+  /* Where a page begins. The focus is only there to have screen readers read it. */
+  :global([tabindex='-1']:is(h2, p):focus) {
+    outline: none;
+  }
+
   main {
     max-width: 40rem;
     margin: 20vh auto 0;
@@ -144,6 +176,12 @@
     padding: 0.5rem 1rem;
   }
 
+  /* For a moment, while something is on its way. A button that is really disabled would lose the
+     focus. */
+  :global([aria-disabled='true']) {
+    color: GrayText;
+  }
+
   :global(.buttons) {
     display: flex;
     flex-wrap: wrap;
@@ -151,12 +189,17 @@
     gap: 0.5rem;
   }
 
-  /* Long forms can be left from anywhere. */
   :global(form .buttons) {
-    position: sticky;
-    bottom: 0;
     padding-block: 1rem;
     background: Canvas;
+  }
+
+  /* Long forms can be left from anywhere, unless this would cover most of the window. */
+  @media (min-height: 30rem) {
+    :global(form .buttons) {
+      position: sticky;
+      bottom: 0;
+    }
   }
 
   /* What avatars and pets stand on. It is light in both themes, because their

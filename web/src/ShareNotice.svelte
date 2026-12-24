@@ -7,6 +7,8 @@
    * (CUR-4).
    */
 
+  let { height = $bindable() }: { height: number } = $props()
+
   const { marks, overlay, voice } = live
 
   let board = $derived(voice.share && marks.on(live.username))
@@ -26,7 +28,7 @@
   let what = $derived(names[voice.share?.surface ?? ''] ?? 'a screen or window')
 </script>
 
-<div class={{ notice: voice.share }}>
+<div class={{ notice: voice.share }} bind:offsetHeight={height}>
   <!-- This is always there, or screen readers would not say what is new in it. -->
   <p role="status">
     {#if voice.share}You are sharing {what} with everyone you are connected to.{/if}
@@ -79,13 +81,20 @@
     align-items: center;
     justify-content: center;
     gap: 0.25rem 0.75rem;
-    /* In a small window, the page scrolls, and this stays. */
-    position: sticky;
-    top: 0;
-    z-index: 1;
     padding: 0.375rem 1rem;
     background: #8f1d2c;
     color: #fff;
+    /* It looks the same in both themes, and so does everything in it. */
+    color-scheme: dark;
+  }
+
+  /* In a small window, the page scrolls, and this stays, unless it would cover most of it. */
+  @media (min-height: 30rem) {
+    .notice {
+      position: sticky;
+      top: 0;
+      z-index: 1;
+    }
   }
 
   p {

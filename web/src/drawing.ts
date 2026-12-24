@@ -1,3 +1,5 @@
+import { arrowKeys } from './keys'
+import { directions } from './map'
 import { PARTS, toCss, type Board, type Line, type Point } from './marks.svelte'
 
 /** Where the shared picture is on the canvas. There can be empty space around it. */
@@ -19,6 +21,9 @@ const EDGE = 1.25
  * milliseconds, and does not get too long for the service so soon.
  */
 const POINT_GAP_MS = 7
+
+/** How far an arrow key moves the cursor, as a part of the width or height, and with Shift. */
+const STEP = { small: 0.005, large: 0.05 }
 
 const FONT = '600 13px system-ui, sans-serif'
 
@@ -108,6 +113,60 @@ export class Pen {
   }
 }
 
+/** Lets the user do the same with the keyboard (ACS-1). */
+export class KeyboardPen {
+  /** Whether the user points with it. There is no pointer of the system then. */
+  isInUse = false
+  #isDrawing = false
+  #board: () => Board | undefined
+
+  constructor(board: () => Board | undefined) {
+    this.#board = board
+  }
+
+  press(event: KeyboardEvent) {
+    const board = this.#board()
+    // These belong to the browser.
+    if (!board || event.ctrlKey || event.metaKey || event.altKey) return
+    if (event.code === 'Escape') return this.leave()
+    const facing = arrowKeys[event.code]
+    if (!facing && event.code !== 'Space') return
+    // It would scroll the page.
+    event.preventDefault()
+    this.isInUse = true
+    const from = board.at ?? toPoint(0.5, 0.5)
+    if (!facing) {
+      if (!event.repeat) this.#toggleLine(board, from)
+      return
+    }
+    const step = event.shiftKey ? STEP.large : STEP.small
+    const { x, y } = directions[facing]
+    const to = toPoint(from[0] / PARTS + x * step, from[1] / PARTS + y * step)
+    if (this.#isDrawing) board.drag([to])
+    else board.pointAt(to)
+  }
+
+  #toggleLine(board: Board, at: Point) {
+    this.#isDrawing = !this.#isDrawing && board.allowed.drawing
+    board.pointAt(at)
+    if (this.#isDrawing) board.press(at)
+    else board.release()
+  }
+
+  /** The user goes on with something else, such as a mouse. */
+  stop() {
+    if (this.#isDrawing) this.#board()?.release()
+    this.#isDrawing = this.isInUse = false
+  }
+
+  /** The user does not point at the share any more. */
+  leave() {
+    if (!this.isInUse) return
+    this.stop()
+    this.#board()?.pointAt(null)
+  }
+}
+
 /** Turns parts of the width and the height into a spot, which is always on the picture. */
 export function toPoint(x: number, y: number): Point {
   const part = (value: number) => Math.round(Math.min(Math.max(value, 0), 1) * PARTS)
@@ -123,6 +182,8 @@ interface Subject {
   hasCursors: () => boolean
   /** Whether the name of the user goes along with their pointer. */
   hasOwnName: () => boolean
+  /** Whether they point without a pointer of the system, so that there has to be one here. */
+  hasOwnArrow: () => boolean
 }
 
 /** Keeps painting the cursors and lines on a share, until the returned function is called. */
@@ -137,7 +198,11 @@ export function paint(canvas: HTMLCanvasElement, subject: Subject): () => void {
     const now = performance.now()
     const [board, area] = [subject.board(), subject.area()]
     const { clientWidth, clientHeight } = canvas
-    const has = { cursors: subject.hasCursors(), ownName: subject.hasOwnName() }
+    const has = {
+      cursors: subject.hasCursors(),
+      ownName: subject.hasOwnName(),
+      ownArrow: subject.hasOwnArrow(),
+    }
     const latest = JSON.stringify([area, clientWidth, clientHeight, devicePixelRatio, has])
     const isStill = !board || board.isStill(now)
     if (isStill && latest === last && board === lastBoard) return
@@ -165,7 +230,9 @@ export function paint(canvas: HTMLCanvasElement, subject: Subject): () => void {
       }
     }
     const { me, at } = board
-    if (has.ownName && me && at) drawName(context, ...place(at), me, toCss(board.colorOf(me)))
+    if (!at) return
+    if (has.ownArrow) drawArrow(context, ...place(at), toCss(board.ownColor))
+    if (has.ownName && me) drawName(context, ...place(at), me, toCss(board.ownColor))
   })
   return () => cancelAnimationFrame(request)
 }

@@ -3,6 +3,7 @@
   import DeviceTests from './DeviceTests.svelte'
   import KeyChoices from './KeyChoices.svelte'
   import { appear, appMotion } from './motion.svelte'
+  import News from './News.svelte'
   import NotificationSwitch from './NotificationSwitch.svelte'
   import PushToTalk from './PushToTalk.svelte'
   import { appTheme } from './theme.svelte'
@@ -56,6 +57,7 @@
   <div class="buttons">
     <button onclick={() => dialog.close()}>Close</button>
   </div>
+  <News />
 </dialog>
 
 <style>

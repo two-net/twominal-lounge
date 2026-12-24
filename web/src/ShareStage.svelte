@@ -9,6 +9,8 @@
    * see that on the real screen instead (CUR-8). One is large and the others are small (SHR-2).
    */
 
+  const id = $props.id()
+
   const { marks, voice } = live
   const { compare } = new Intl.Collator('en')
 
@@ -70,15 +72,28 @@
       <SharePicture
         stream={large.stream}
         {board}
-        label={large.isOwn ? 'Your share' : `Share of ${large.username}`}
+        label={large.isOwn ? 'your share' : `the share of ${large.username}`}
+        help="{id}-keys"
         isLarge
       />
       <div class="bar">
         <span class="name">
           {large.isOwn ? 'Your share, as others see it.' : `Shared by ${large.username}.`}
-          {#if board}
-            {board.allowed.drawing ? 'Press and drag on it to draw.' : 'Drawing is turned off.'}
-          {/if}
+        </span>
+        <span class="either">
+          <span class="with-pointer">
+            {#if board}
+              {board.allowed.drawing ? 'Press and drag on it to draw.' : 'Drawing is turned off.'}
+            {/if}
+          </span>
+          <span class="with-keys" id="{id}-keys">
+            Arrow keys move your cursor, faster with Shift.
+            {#if board}
+              {board.allowed.drawing
+                ? 'Space starts and ends a line.'
+                : 'Drawing is turned off.'}
+            {/if}
+          </span>
         </span>
         <button onclick={() => board?.erase()}>Erase my lines</button>
         <button bind:this={fullScreenButton} onclick={toggleFullScreen}>
@@ -114,6 +129,8 @@
     min-height: 0;
     background: #211c2b;
     color: #fff;
+    /* It looks the same in both themes, and so does everything in it. */
+    color-scheme: dark;
   }
 
   .large {
@@ -129,18 +146,31 @@
     min-height: 0;
   }
 
+  /* As large as the longer one, so that the picture keeps its size when it gets the focus. */
+  .either {
+    display: grid;
+  }
+
+  .either > * {
+    grid-area: 1 / 1;
+  }
+
+  .large:not(:has(> :global(.picture:focus-visible))) .with-keys,
+  .large:has(> :global(.picture:focus-visible)) .with-pointer {
+    visibility: hidden;
+  }
+
   .bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: center;
-    gap: 0.75rem;
+    gap: 0.25rem 0.75rem;
     padding: 0.25rem 0.5rem;
   }
 
   .name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
 
   ul {
@@ -176,5 +206,27 @@
     padding: 0.125rem 0.375rem;
     background: #211c2b;
     font-size: 0.75rem;
+  }
+
+  /* The thumbnails go below it, and the page scrolls. */
+  @media (max-width: 40rem) {
+    section {
+      flex: none;
+      flex-direction: column;
+    }
+
+    .large > :global(.picture) {
+      flex: none;
+      aspect-ratio: 16 / 9;
+    }
+
+    ul {
+      flex-flow: row wrap;
+      width: auto;
+    }
+
+    li {
+      width: 7rem;
+    }
   }
 </style>

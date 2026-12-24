@@ -53,9 +53,12 @@ export function keysLabel(codes: string[]): string {
 /** Input fields that the user does not type in. */
 const controls = ['button', 'checkbox', 'color', 'file', 'image', 'radio', 'range', 'reset', 'submit']
 
-/** Whether keys write something there, and must not do anything else (SET-3). */
+/**
+ * Whether keys write something there, and must not do anything else (SET-3). In a list, they find
+ * the choice that begins with them.
+ */
 export function isTextField(target: EventTarget | null): boolean {
   if (target instanceof HTMLInputElement) return !controls.includes(target.type)
-  if (target instanceof HTMLTextAreaElement) return true
+  if (target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return true
   return target instanceof HTMLElement && target.isContentEditable
 }

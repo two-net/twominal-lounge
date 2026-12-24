@@ -3,6 +3,7 @@
   import AvatarPicker from './AvatarPicker.svelte'
   import { live } from './live.svelte'
   import { appear } from './motion.svelte'
+  import News from './News.svelte'
   import PetPicker from './PetPicker.svelte'
   import { post } from './post'
 
@@ -55,10 +56,11 @@
     {/if}
     <p role="alert">{problem}</p>
     <div class="buttons">
-      <button disabled={isBusy}>Save</button>
+      <button aria-disabled={isBusy}>Save</button>
       <button type="button" onclick={() => dialog.close()}>Cancel</button>
     </div>
   </form>
+  <News />
 </dialog>
 
 <style>

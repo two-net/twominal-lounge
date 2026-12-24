@@ -1,0 +1,168 @@
+import { check } from './checks'
+import {
+  expect,
+  FULL_LOUNGE,
+  map,
+  newName,
+  PASSWORD,
+  test,
+  walkIntoRoom,
+  walkTo,
+} from './lounge'
+
+/** Checks every page and panel around the map (ACS-1). */
+
+test('signing in', async ({ newPage }) => {
+  const page = await newPage()
+  await page.goto('/')
+  await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible()
+  await check(page, 'Sign in')
+
+  await page.getByLabel('Username').fill('nobody')
+  await page.getByLabel('Password').fill(PASSWORD)
+  await page.getByRole('button', { name: 'Sign in' }).click()
+  await expect(page.getByRole('alert')).not.toBeEmpty()
+  await check(page, 'Sign in, after a problem')
+
+  await page.getByRole('button', { name: 'Use your recovery code' }).click()
+  await check(page, 'Set a new password')
+})
+
+test('the first visit', async ({ newPage }) => {
+  const page = await newPage()
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Create an account' }).click()
+  await check(page, 'Create an account')
+
+  await page.getByLabel('Username').fill(newName('new'))
+  await page.getByLabel('Password').fill(PASSWORD)
+  await page.getByRole('button', { name: 'Create account' }).click()
+  await expect(page.getByRole('heading', { name: 'Save your recovery code' })).toBeVisible()
+  await page.getByRole('button', { name: 'Copy' }).click()
+  await check(page, 'Recovery code')
+
+  await page.getByRole('button', { name: 'I have saved it' }).click()
+  await expect(page.getByRole('heading', { name: 'Choose your avatar' })).toBeVisible()
+  await check(page, 'Avatar')
+
+  await page.getByRole('button', { name: 'Next' }).click()
+  await page.getByLabel('Hedgehog').check()
+  await page.getByLabel(/^Name of your hedgehog/).fill('A name that is far too long')
+  await check(page, 'Pet')
+
+  await page.getByRole('button', { name: 'Skip' }).click()
+  await expect(page.getByRole('heading', { name: /^Check your microphone/ })).toBeVisible()
+  await page.getByRole('button', { name: 'Test microphone' }).click()
+  await page.getByRole('button', { name: 'Test camera' }).click()
+  await expect(page.getByRole('meter')).toBeVisible()
+  await expect(page.getByLabel('Your camera')).toBeVisible()
+  await check(page, 'Device check')
+})
+
+test('waiting in line', async ({ enter }) => {
+  await enter('first', FULL_LOUNGE)
+  const { page } = await enter('second', FULL_LOUNGE)
+  await expect(page.getByText('You are first in line.')).toBeVisible()
+  await check(page, 'In line')
+  await page.getByRole('button', { name: 'Leave the line' }).click()
+  await check(page, 'Left the line')
+})
+
+test('losing the visit', async ({ enter }) => {
+  const { page } = await enter('twice')
+  const second = await page.context().newPage()
+  await second.goto('/')
+  await expect(map(second)).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Enter here' })).toBeVisible()
+  await check(page, 'Entered elsewhere')
+
+  await second.routeWebSocket('/live', (socket) => socket.close())
+  await second.reload()
+  await expect(second.getByRole('button', { name: 'Try again' })).toBeVisible()
+  await check(second, 'Disconnected')
+})
+
+test('the lounge and the people list', async ({ enter }) => {
+  const other = await enter('other')
+  const { page } = await enter('someone')
+  await check(page, 'Lounge')
+
+  await page.getByRole('button', { name: 'Do not disturb' }).click()
+  await page.getByRole('button', { name: /^People/ }).click()
+  await page.getByRole('button', { name: other.name }).click()
+  await check(page, 'People list')
+
+  await page.getByLabel('Find by name').fill('nobody has this name')
+  await check(page, 'People list, with nobody in it')
+})
+
+test('the chat', async ({ enter }) => {
+  const other = await enter('other')
+  const { page, name } = await enter('someone')
+  await page.getByRole('button', { name: /^Chat/ }).click()
+  const field = page.getByLabel('Your message')
+  await field.fill('Look at https://example.com/a/long/address/that/does/not/fit/on/one/line')
+  await field.press('Enter')
+  await page.getByRole('button', { name: /^Delete your message/ }).click()
+  await expect(page.getByRole('button', { name: 'Delete for everyone' })).toBeVisible()
+  await field.fill('a'.repeat(501))
+  await check(page, 'Lounge chat')
+
+  await page.getByRole('button', { name: 'Nearby' }).click()
+  await check(page, 'Nearby chat')
+
+  await page.getByRole('button', { name: /^Direct/ }).click()
+  await check(page, 'Direct chats, before the first one')
+
+  await page.getByLabel(/^Write to someone/).fill(other.name)
+  await page.getByRole('button', { name: 'Open chat' }).click()
+  await page.getByLabel('Your message').fill('Hello')
+  await page.getByLabel('Your message').press('Enter')
+  await check(page, 'Direct chat')
+
+  await expect(other.page.getByText('(1 unread)')).toBeVisible()
+  await other.page.getByRole('button', { name: /^Chat/ }).click()
+  await other.page.getByRole('button', { name: /^Direct/ }).click()
+  await expect(other.page.getByRole('button', { name: `${name} 1 unread` })).toBeVisible()
+  await check(other.page, 'Direct chats')
+})
+
+test('the dialogs', async ({ enter }) => {
+  const { page } = await enter('someone')
+  await page.getByRole('button', { name: 'Settings' }).click()
+  await page.getByRole('button', { name: 'Test microphone' }).click()
+  await page.getByRole('button', { name: 'Wave' }).click()
+  await page.keyboard.press('w')
+  await expect(page.getByText(/already has a job/)).toBeVisible()
+  await check(page, 'Settings')
+  await page.getByRole('button', { name: 'Close' }).click()
+
+  for (const name of ['Change avatar', 'Change pet', 'Delete account']) {
+    await page.getByRole('button', { name }).click()
+    await expect(page.getByRole('dialog')).toBeVisible()
+    await check(page, name)
+    await page.getByRole('button', { name: 'Cancel' }).click()
+  }
+})
+
+test('shares and cameras', async ({ enter }) => {
+  const other = await enter('other')
+  const user = await enter('someone')
+  const { page } = user
+  await walkTo(user, other)
+  for (const { page } of [user, other]) {
+    await page.getByRole('button', { name: 'Turn on camera' }).click()
+    await page.getByRole('button', { name: 'Share screen or window' }).click()
+  }
+  await expect(page.getByRole('button', { name: `Show the share of ${other.name} large` })).toBeVisible()
+  await expect(page.getByLabel(`Camera of ${other.name}`)).toBeVisible()
+  await check(page, 'Shares and cameras')
+})
+
+test('a meeting room', async ({ enter }) => {
+  const user = await enter('someone')
+  await walkIntoRoom(user)
+  await user.page.getByRole('button', { name: 'Lock the room' }).click()
+  await expect(user.page.getByRole('button', { name: 'Unlock the room' })).toBeVisible()
+  await check(user.page, 'Meeting room')
+})

@@ -2,6 +2,7 @@
   import { tick } from 'svelte'
   import ChatLog from './ChatLog.svelte'
   import { lengthOf, MAX_LENGTH, type ChatName } from './chat.svelte'
+  import { keepFocus } from './focus'
   import { live } from './live.svelte'
   import { appear } from './motion.svelte'
   import { notifications } from './notifications.svelte'
@@ -32,6 +33,11 @@
   let partnerStatus = $derived(
     live.people.find(({ username }) => username === chat.partner)?.status,
   )
+  let partnerNews = $derived(
+    partnerStatus
+      ? `${chat.partner} is in the lounge: ${statuses[partnerStatus].label}.`
+      : `${chat.partner} is offline, and will find your messages later.`,
+  )
   let isAlone = $derived(chat.name === 'nearby' && !voice.connections.length)
   let hint = $derived.by(() => {
     if (chat.name === 'lounge') return 'Everyone in the lounge can read this.'
@@ -40,9 +46,7 @@
         ? 'You are connected to nobody now. Walk up to someone to write to them here.'
         : 'Only the people you are connected to get this. It is not stored.'
     }
-    return partnerStatus
-      ? `${chat.partner} is in the lounge: ${statuses[partnerStatus].label}.`
-      : `${chat.partner} is offline, and will find your messages later.`
+    return partnerNews
   })
 
   let name = $state('')
@@ -52,10 +56,11 @@
   let section: HTMLElement
   let field: HTMLTextAreaElement | undefined
 
-  /** Goes to where the user can type, or choose someone. */
+  /** Where the user can type, or choose someone. */
+  const start = () => field ?? section.querySelector<HTMLElement>('.entry, .find input')
+
   export function focus() {
-    const target = field ?? section.querySelector<HTMLElement>('.entry, .find input')
-    target?.focus()
+    start()?.focus()
   }
 
   // Also when a notification or the people list opens another chat.
@@ -108,6 +113,7 @@
   {@attach (element) => {
     section = element
   }}
+  {@attach keepFocus(start)}
 >
   <header>
     <h2 id="chat-title">Chat</h2>
@@ -150,6 +156,8 @@
         onsubmit={(event) => {
           event.preventDefault()
           log.send()
+          // The button is disabled as soon as there is nothing more to send.
+          field?.focus()
         }}
       >
         <label for="chat-field" class="for-screen-readers">Your message</label>
@@ -170,6 +178,9 @@
         ></textarea>
         <button disabled={isAlone || !length || length > MAX_LENGTH}>Send</button>
       </form>
+      {#if chat.name === 'direct'}
+        <p class="for-screen-readers" role="status">{partnerNews}</p>
+      {/if}
       <p id="chat-hint" class="hint">{hint} Enter sends, and Shift+Enter starts a new line.</p>
       <p role="status">
         {#if length > MAX_LENGTH}
@@ -207,7 +218,7 @@
         spellcheck="false"
         bind:value={name}
       />
-      <button disabled={isFinding || !name.trim()}>Open chat</button>
+      <button disabled={!name.trim()} aria-disabled={isFinding}>Open chat</button>
     </form>
     <p role="alert">{nameProblem}</p>
   {/if}
@@ -225,6 +236,17 @@
     /* In a small window, there is not enough room for everything. */
     overflow-y: auto;
     border-inline-start: 1px solid GrayText;
+  }
+
+  /* Below the map, and not beside it. */
+  @media (max-width: 40rem) {
+    section {
+      flex: 0 0 26rem;
+      width: auto;
+      max-width: none;
+      border-block-start: 1px solid GrayText;
+      border-inline-start: 0;
+    }
   }
 
   section > * {
@@ -367,7 +389,6 @@
 
   /* Inside, because the list cuts off what is around it. */
   .entry:focus-visible {
-    outline: 3px solid Highlight;
     outline-offset: -3px;
   }
 </style>

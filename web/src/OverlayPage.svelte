@@ -67,6 +67,7 @@
       hasCursors: () => true,
       // At all other times, it would only be in the way.
       hasOwnName: () => isDrawing,
+      hasOwnArrow: () => false,
     })
   }
 </script>

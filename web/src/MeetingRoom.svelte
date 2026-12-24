@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { tick } from 'svelte'
   import { appKeys } from './keys.svelte'
   import { live } from './live.svelte'
 
@@ -7,11 +6,8 @@
    * What the user can do in a meeting room, or in the doorway of a closed one (MAP-9,
    * VOC-4).
    */
-  let { focusMap }: { focusMap: () => void } = $props()
 
   const names = new Intl.ListFormat('en')
-
-  let element: HTMLElement | undefined
 
   let door = $derived(live.doors.get(live.room ?? ''))
   /** Those who wait until someone in here lets them in. */
@@ -39,24 +35,9 @@
       ? 'You can go in now.'
       : 'You have knocked. Wait here until someone lets you in.'
   })
-
-  // A button can disappear while it has the focus, which would then be lost.
-  $effect.pre(() => {
-    void [live.room, live.canKnock, isFull, waiting]
-    const focused = document.activeElement
-    if (!focused || !element?.contains(focused)) return
-    tick().then(() => {
-      if (!focused.isConnected) focusMap()
-    })
-  })
 </script>
 
-<div
-  class="meeting-room"
-  {@attach (attached) => {
-    element = attached
-  }}
->
+<div class="meeting-room">
   <p role="status">{news}</p>
   {#if live.room}
     <button onclick={() => live.lock(!door)}>{door ? 'Unlock' : 'Lock'} the room</button>

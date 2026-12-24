@@ -1,6 +1,7 @@
 <script lang="ts">
   import { live } from './live.svelte'
   import { appear } from './motion.svelte'
+  import News from './News.svelte'
   import { post } from './post'
 
   /** Asks for the password, and then deletes the account. */
@@ -56,12 +57,13 @@
     />
     <p role="alert">{problem}</p>
     <div>
-      <button disabled={isBusy}>Delete account</button>
+      <button aria-disabled={isBusy}>Delete account</button>
       <button type="button" onclick={(event) => event.currentTarget.closest('dialog')?.close()}>
         Cancel
       </button>
     </div>
   </form>
+  <News />
 </dialog>
 
 <style>

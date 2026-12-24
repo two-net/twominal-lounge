@@ -74,11 +74,16 @@
     text-align: start;
   }
 
-  /* Stays in view, so that every change can be seen. */
   .preview {
-    position: sticky;
-    top: 1rem;
     padding: 0.75rem;
+  }
+
+  /* Stays in view, so that every change can be seen, unless it would cover most of the window. */
+  @media (min-height: 30rem) {
+    .preview {
+      position: sticky;
+      top: 1rem;
+    }
   }
 
   .picture {
@@ -110,6 +115,15 @@
       width: 6rem;
       margin: 0 auto;
       z-index: 1;
+    }
+
+    /* Below the preview, or that would cover what has the focus. */
+    label {
+      scroll-margin-top: 11rem;
+    }
+
+    input {
+      scroll-margin-top: 13rem;
     }
   }
 </style>

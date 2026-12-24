@@ -40,10 +40,6 @@
 <button type="button" onclick={onsaved}>I have saved it</button>
 
 <style>
-  h2:focus {
-    outline: none;
-  }
-
   code {
     font-size: 1.25rem;
     user-select: all;

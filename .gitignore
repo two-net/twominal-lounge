@@ -5,3 +5,5 @@
 /backups
 /desktop/gen
 /desktop/target
+/tests/browser/node_modules
+/tests/browser/test-results

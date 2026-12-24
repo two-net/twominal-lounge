@@ -5,6 +5,7 @@
   import ChatPanel from './ChatPanel.svelte'
   import DeleteAccount from './DeleteAccount.svelte'
   import { emotes } from './emotes'
+  import { keepFocus } from './focus'
   import { drawLock, margin } from './furniture'
   import { keyName } from './keys'
   import { appKeys, type Action } from './keys.svelte'
@@ -12,6 +13,7 @@
   import { character, doorways, height, isDummy, isFree, map, width, type Tile } from './map'
   import MeetingRoom from './MeetingRoom.svelte'
   import { appMotion } from './motion.svelte'
+  import News from './News.svelte'
   import PeopleList from './PeopleList.svelte'
   import type { Pet } from './pets'
   import { post } from './post'
@@ -68,6 +70,8 @@
   /** What has become of the walk to someone. */
   let walkNews = $state('')
   let chatPanel = $state<ChatPanel>()
+  /** The height of the share notice, which can be on top of what is below it. */
+  let noticeHeight = $state(0)
   let mapElement: HTMLElement
   let listButton: HTMLElement
   let chatButton: HTMLElement
@@ -480,9 +484,9 @@
   }
 </script>
 
-<main>
+<main style:--notice="{noticeHeight}px" {@attach keepFocus(() => mapElement)}>
   <h1 class="for-screen-readers">Twominal Lounge</h1>
-  <ShareNotice />
+  <ShareNotice bind:height={noticeHeight} />
   <div class={['row', { shares: live.voice.largeShare }]}>
     <div class="view">
       <ShareStage />
@@ -490,7 +494,7 @@
         <!-- An application handles keys and clicks by itself, but Svelte does not know that. -->
         <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
         <div
-          class="map"
+          class="map on-picture"
           tabindex="0"
           role="application"
           aria-label="Map of the lounge. Walk with the arrow keys or {letters}. Press {key('interact_key')} beside a chair or sofa to sit, at a locked door to knock, and beside a pet to play with it. Press {key('chat_key')} to chat. Press {key('mute_key')} to mute or unmute your microphone, also outside the map. Press {key('attack_key')} to attack someone in front of you, just for fun, or a dummy in the training room to earn EXP. Emotes: {emoteHint}."
@@ -524,7 +528,7 @@
   </div>
 
   <div class="panel">
-    <p class="user" role="status">
+    <p class="user">
       Signed in as {live.username}
       {#if live.me}
         <span><StatusIcon status={live.me.status} /> {statuses[live.me.status].label}</span>
@@ -559,7 +563,7 @@
     <p>Emotes: {emoteHint}</p>
     <p role="status">{walkNews}</p>
     <VoicePanel />
-    <MeetingRoom focusMap={() => mapElement.focus()} />
+    <MeetingRoom />
     <div class="buttons">
       <button
         aria-expanded={isListOpen}
@@ -591,17 +595,15 @@
       <button onclick={() => (doing = 'delete_account')}>Delete account</button>
     </div>
     <p role="alert">{problem}</p>
-    <p class="for-screen-readers" role="status">{chat.news}</p>
-    <p class="for-screen-readers" role="status">
-      {live.newLevel ? `You have reached level ${live.newLevel}.` : ''}
-    </p>
   </div>
 
-  {#if doing === 'delete_account'}
+  {#if !doing}
+    <News />
+  {:else if doing === 'delete_account'}
     <DeleteAccount {ondeleted} onclose={closeDialog} />
   {:else if doing === 'settings'}
     <Settings onclose={closeDialog} />
-  {:else if doing && live.me}
+  {:else if live.me}
     <ChangeAppearance
       part={doing === 'change_avatar' ? 'avatar' : 'pet'}
       current={live.me}
@@ -618,6 +620,12 @@
     inset: 0;
     /* Only in a window that is too small for the map and everything below it */
     overflow-y: auto;
+  }
+
+  @media (min-height: 30rem) {
+    main {
+      scroll-padding-top: var(--notice);
+    }
   }
 
   .row {
@@ -666,13 +674,21 @@
     pointer-events: none;
   }
 
-  /* Inside, because the map goes up to the edge of the page. */
-  .map:focus-visible::after {
-    border: 3px solid Highlight;
-  }
+  /* There is no room for a panel beside the map. */
+  @media (max-width: 40rem) {
+    .row {
+      flex: none;
+      flex-direction: column;
+    }
 
-  .map:focus {
-    outline: none;
+    .view {
+      flex: none;
+    }
+
+    .ground,
+    .shares .ground {
+      flex: 0 0 15rem;
+    }
   }
 
   /* The size of the page decides, not the size of the picture. */
@@ -705,6 +721,7 @@
 
   .user {
     gap: 0.75rem;
+    font-weight: bold;
   }
 
   progress {

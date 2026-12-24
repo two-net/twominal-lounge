@@ -1,22 +1,28 @@
 <script lang="ts">
   import { isDesktop } from './elsewhere.svelte'
+  import { keepFocus } from './focus'
   import { notifications } from './notifications.svelte'
   import { explainNotifications } from './permissions'
 
   /** Turns notifications on or off on this device (SET-1). */
 
   const id = $props.id()
+
+  let field: HTMLElement
 </script>
 
 <!-- The user may come back from allowing them. -->
 <svelte:window onfocus={() => notifications.refresh()} />
 
-<div class="notifications">
+<div class="notifications" {@attach keepFocus(() => field)}>
   <label>
     <input
       type="checkbox"
       aria-describedby="{id}-hint"
       bind:checked={() => notifications.isOn, (isOn) => notifications.turn(isOn)}
+      {@attach (element) => {
+        field = element
+      }}
     />
     Notifications
   </label>

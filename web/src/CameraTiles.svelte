@@ -18,7 +18,9 @@
 {#snippet tile(username: string, picture: MediaStream | undefined, isMe: boolean)}
   <li>
     <!-- The voice comes from somewhere else, so there is nothing to hear here. -->
+    <!-- Without the tab index, Tab would stop at every video in Firefox. -->
     <video
+      tabindex="-1"
       class={{ mirrored: isMe }}
       autoplay
       playsinline
@@ -100,8 +102,7 @@
   }
 
   .name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 </style>

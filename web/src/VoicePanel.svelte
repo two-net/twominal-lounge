@@ -94,7 +94,8 @@
   <!-- With push to talk, the key replaces it, and it only shows whether sound is sent (PTT-9). -->
   <button
     class={{ indicator: voice.isPushToTalk }}
-    disabled={voice.isAsking || voice.isPushToTalk}
+    disabled={voice.isPushToTalk}
+    aria-disabled={voice.isAsking}
     aria-keyshortcuts={voice.isPushToTalk || muteKey.length > 1 ? undefined : muteKey}
     onclick={() => voice.toggleMicrophone()}
   >
@@ -114,7 +115,7 @@
       {voice.isMuted ? 'Unmute' : 'Mute'} microphone
     {/if}
   </button>
-  <button disabled={voice.isAskingForCamera} onclick={() => voice.toggleCamera()}>
+  <button aria-disabled={voice.isAskingForCamera} onclick={() => voice.toggleCamera()}>
     <svg viewBox="0 0 16 16" aria-hidden="true">
       <rect x="1.5" y="4" width="8.5" height="8" rx="1.5" />
       <path class="lens" d="M11.5 7.5L14.5 5.25V10.75L11.5 8.5Z" />
@@ -123,7 +124,7 @@
     Turn {voice.camera ? 'off' : 'on'} camera
   </button>
   <button
-    disabled={voice.isAskingForShare}
+    aria-disabled={voice.isAskingForShare}
     onclick={() => (voice.share ? voice.stopShare() : voice.startShare())}
   >
     <svg viewBox="0 0 16 16" aria-hidden="true">

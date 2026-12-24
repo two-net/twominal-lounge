@@ -208,6 +208,17 @@
     border-inline-start: 1px solid GrayText;
   }
 
+  /* Below the map, and not beside it. */
+  @media (max-width: 40rem) {
+    section {
+      flex: 0 0 26rem;
+      width: auto;
+      max-width: none;
+      border-block-start: 1px solid GrayText;
+      border-inline-start: 0;
+    }
+  }
+
   section > :not(ul) {
     margin-inline: 0.75rem;
   }
@@ -279,7 +290,6 @@
 
   /* Inside, because the list cuts off what is around it. */
   .entry:focus-visible {
-    outline: 3px solid Highlight;
     outline-offset: -3px;
   }
 

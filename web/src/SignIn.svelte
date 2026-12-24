@@ -67,8 +67,8 @@
 {#if newCode}
   <RecoveryCode code={newCode} onsaved={goOn} />
 {:else}
-  <p role="status">{notice}</p>
-  <h2>{modes[mode].title}</h2>
+  <p id="notice" role="status">{notice}</p>
+  <h2 tabindex="-1" aria-describedby={notice ? 'notice' : undefined}>{modes[mode].title}</h2>
   <form onsubmit={submit}>
     <label for="username">Username</label>
     <input
@@ -123,7 +123,7 @@
     {/if}
 
     <p role="alert">{problem}</p>
-    <button disabled={isBusy}>{modes[mode].button}</button>
+    <button aria-disabled={isBusy}>{modes[mode].button}</button>
   </form>
   {#if mode === 'sign_in'}
     <p>

@@ -180,7 +180,7 @@ export class Chat {
   partner = $state<string>()
   /** The latest one comes first. */
   conversations = $state.raw<Conversation[]>([])
-  /** Tells screen readers about a new direct message. */
+  /** Tells screen readers about a new direct message. They only notice it if the text changes. */
   news = $state('')
   /** How many direct messages the user has not read yet. */
   unread = $derived(this.conversations.reduce((sum, { unread }) => sum + unread, 0))
@@ -352,7 +352,8 @@ export class Chat {
     this.conversations = [conversation, ...others]
     if (isMine) return
     if (this.#isLookingAt(partner)) return this.look()
-    this.news = `New message from ${partner}.`
+    const { unread } = conversation
+    this.news = `${unread === 1 ? 'New message' : `${unread} new messages`} from ${partner}.`
     notifications.show({
       id: id!,
       title: partner,
