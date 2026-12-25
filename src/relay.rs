@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use str0m::change::SdpOffer;
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid, Pt};
 use str0m::net::{Protocol, Receive, TcpType, Transmit};
-use str0m::rtp::{ExtensionValues, RtpPacket, RtpWrite, Vp8Descriptor};
+use str0m::rtp::{Extension, ExtensionValues, RtpPacket, RtpWrite, Vp8Descriptor};
 use str0m::{Candidate, IceConnectionState, Input, Output, Rtc, RtcConfig, RtcError, crypto};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -36,6 +36,9 @@ const VIDEO_TICKS_PER_MS: u32 = 90;
 /// Sound above this level is speech. It is measured in decibels below the loudest
 /// possible sound, after the browser has removed steady noise.
 const SPEECH_LEVEL: i8 = -50;
+
+/// Marks the colors in a packet, unless the app has another number for them.
+const COLOR_SPACE_ID: u8 = 8;
 
 /// How many packets of speech there have to be in a second, so that a click or a cough
 /// does not count. Browsers send one every 20 ms.
@@ -180,7 +183,10 @@ impl Relay {
             .clear_codecs()
             .enable_opus(true, false)
             // Every browser can send and show this one, so all of them see each other.
-            .enable_vp8(true);
+            .enable_vp8(true)
+            // What the numbers in a video mean as colors. Without it, browsers guess, and some
+            // shares are too bright.
+            .set_extension(COLOR_SPACE_ID, Extension::ColorSpace);
         Self {
             address,
             config,
@@ -702,9 +708,10 @@ impl Peer {
         let (mid, format) = (line.mid, line.format);
         let mut api = self.rtc.direct_api();
         if let Some(stream) = api.stream_tx_by_mid(mid, None) {
-            let level = ExtensionValues {
+            let about = ExtensionValues {
                 audio_level: packet.header.ext_vals.audio_level,
                 voice_activity: packet.header.ext_vals.voice_activity,
+                color_space: packet.header.ext_vals.color_space,
                 ..Default::default()
             };
             let payload = packet.payload.clone();
@@ -714,7 +721,7 @@ impl Peer {
                 .marker(marker)
                 // A lost packet of video would spoil all pictures until the next keyframe.
                 .nackable(is_video)
-                .ext_vals(level);
+                .ext_vals(about);
             stream.write_rtp(write);
         }
         needs_keyframe

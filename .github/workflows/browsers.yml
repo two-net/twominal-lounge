@@ -51,6 +51,17 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
+      # Without a sound device, Firefox does not even listen to the microphone. This one makes no
+      # sound.
+      - name: Make a sound device
+        if: matrix.browser == 'firefox'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends pulseaudio pulseaudio-utils
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink
+          pactl info
+
       - name: Visit the lounge
         env:
           BROWSER: ${{ matrix.browser }}

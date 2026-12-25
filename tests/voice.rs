@@ -17,7 +17,7 @@ use service::{LiveConnection, Service, next_of_any_kind, next_with_voice};
 use str0m::change::{SdpAnswer, SdpPendingOffer};
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::{Protocol, Receive, TcpType};
-use str0m::rtp::{ExtensionValues, RtpWrite};
+use str0m::rtp::{Extension, ExtensionValues, RtpWrite, VideoColorSpace};
 use str0m::{Candidate, Event, Input, Output, Rtc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -37,6 +37,18 @@ const PACKET_TIME: Duration = Duration::from_millis(20);
 
 /// How often the app sends a picture. Each one has two packets here.
 const PICTURE_TIME: Duration = Duration::from_millis(66);
+
+/// What every packet with video says about its colors, as Chrome does for some screens. Without
+/// this, whoever sees them would show them too bright.
+const COLORS: VideoColorSpace = VideoColorSpace {
+    primaries: 1,
+    transfer: 1,
+    matrix: 1,
+    range: 2,
+    chroma_siting_horizontal: 0,
+    chroma_siting_vertical: 0,
+    hdr_metadata: None,
+};
 
 /// Long enough for everything that is on its way.
 const MOMENT: Duration = Duration::from_millis(300);
@@ -172,6 +184,7 @@ impl Talker {
             .clear_codecs()
             .enable_opus(true, false)
             .enable_vp8(true)
+            .set_extension(8, Extension::ColorSpace)
             .build(Instant::now());
         let mut change = rtc.sdp_api();
         let mut add = |kind, own| {
@@ -311,7 +324,14 @@ impl Picture {
             let payload = [&header, contents].concat();
             let number = u64::from(self.number).into();
             let write = RtpWrite::new(format, number, time, Instant::now(), payload);
-            let write = write.marker(descriptor == 0).nackable(true);
+            let colors = ExtensionValues {
+                color_space: Some(COLORS),
+                ..Default::default()
+            };
+            let write = write
+                .marker(descriptor == 0)
+                .nackable(true)
+                .ext_vals(colors);
             let mut api = rtc.direct_api();
             let stream = api.stream_tx_by_mid(self.mid, None).unwrap();
             stream.write_rtp(write);
@@ -410,6 +430,7 @@ impl Line {
                             };
                             // A picture ends with its last packet, and only there.
                             assert_eq!(packet.header.marker, descriptor == 0);
+                            assert_eq!(packet.header.ext_vals.color_space, Some(COLORS));
                             let is_new = seen.insert(slot, name) != Some(name);
                             self.state.send_modify(|heard| {
                                 *heard.videos.entry((slot, name)).or_default() += 1;
@@ -430,6 +451,7 @@ impl Line {
                                 panic!("{packet:?}");
                             };
                             assert_eq!(packet.header.marker, descriptor == 0);
+                            assert_eq!(packet.header.ext_vals.color_space, Some(COLORS));
                             let share = (slot, name, is_sharp == 1);
                             let is_new = seen_shares.insert(slot, share) != Some(share);
                             self.state.send_modify(|heard| {

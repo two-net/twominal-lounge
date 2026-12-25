@@ -223,18 +223,20 @@ async function seeShare(user: User, other: User) {
   await read(user, `Shared by ${other.name}\\.`)
   const selector = '[aria-label="Shares"] .large video'
   await watch(user, `the share of ${other.name}`, selector, 1280)
-  await waitFor(
+  const color = await waitFor(
     user,
-    `the colors in the share of ${other.name}`,
+    `anything but black in the share of ${other.name}`,
     (selector) => {
       const context = document.createElement('canvas').getContext('2d')!
       context.drawImage(document.querySelector<HTMLVideoElement>(selector)!, 0, 0, 300, 150)
-      const { data } = context.getImageData(150, 100, 1, 1)
-      // As in `screen.ts`, but videos never have exactly the same ones.
-      return [0xf4, 0xf1, 0xea].every((value, part) => Math.abs(value - data[part]!) < 16)
+      const [red, green, blue] = context.getImageData(150, 100, 1, 1).data
+      return (red || green || blue) && [red!, green!, blue!]
     },
     selector,
   )
+  // As in `screen.ts`, but videos never have exactly the same ones.
+  const isClose = [0xf4, 0xf1, 0xea].every((value, part) => Math.abs(value - color[part]!) < 16)
+  assert(isClose, `the share of ${other.name} has the color ${color} for ${user.name}`)
 }
 
 /** Goes through everything that has to work, in both directions. */
