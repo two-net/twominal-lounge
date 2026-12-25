@@ -31,6 +31,12 @@ const PASSWORD = 'correct horse battery staple'
 /** How long anything can take. */
 const PATIENCE_MS = 20_000
 
+/** What Chrome and Edge share: a tab with this title, in the same colors as in `screen.ts`. */
+const TAB = 'Something to share'
+const TAB_PAGE = `<!doctype html><title>${TAB}</title>
+<body style="background: #f4f1ea; color: #333"><p></p>
+<script>setInterval(() => (document.querySelector('p').textContent = Date.now()), 100)</script>`
+
 const lounge = process.env.LOUNGE!
 
 // Selenium would send statistics about its use otherwise.
@@ -50,14 +56,20 @@ async function open(browser: Name, version: string): Promise<WebDriver> {
       .addArguments('-headless')
       .setPreference('media.navigator.streams.fake', true)
       .setPreference('media.navigator.permission.disabled', true)
-    builder.forBrowser(Browser.FIREFOX).setFirefoxOptions(options.setBrowserVersion(version))
+    options.setBrowserVersion(version)
+    builder.forBrowser(Browser.FIREFOX).setFirefoxOptions(options)
   } else {
     const fill = <Options extends chrome.Options | edge.Options>(options: Options) => {
       options.addArguments(
         '--headless=new',
         '--use-fake-device-for-media-stream',
-        '--use-fake-ui-for-media-stream',
+        `--auto-select-tab-capture-source-by-title=${TAB}`,
       )
+      // There is also an argument for this, but then nobody can share a tab.
+      options.setUserPreferences({
+        'profile.default_content_setting_values.media_stream_mic': 1,
+        'profile.default_content_setting_values.media_stream_camera': 1,
+      })
       options.setBrowserVersion(version)
       return options
     }
@@ -74,19 +86,30 @@ async function versionOf(driver: WebDriver): Promise<string> {
   return (await driver.getCapabilities()).getBrowserVersion()!
 }
 
+type Nothing = 0 | false | null | undefined
+
 /** Runs `look` in the page again and again until it finds something. */
 async function waitFor<Found>(
   { name, driver }: User,
   what: string,
-  look: (...args: any[]) => Found,
+  look: (...args: any[]) => Found | Nothing,
   ...args: unknown[]
 ): Promise<Found> {
   const end = Date.now() + PATIENCE_MS
   while (true) {
-    const found = await driver.executeScript<Found>(look, ...args)
+    const found = await driver.executeScript<Found | Nothing>(look, ...args)
     if (found) return found
     if (Date.now() > end) {
-      const text = await driver.executeScript<string>(() => document.body.innerText)
+      const text = await driver.executeScript<string>(() => {
+        const videos = [...document.querySelectorAll('video')].map((video) => {
+          const { ariaLabel, videoWidth, currentTime, readyState, paused } = video
+          const tracks = (video.srcObject as MediaStream | null)?.getTracks() ?? []
+          const states = tracks.map(({ readyState, muted }) => ({ readyState, muted }))
+          return { ariaLabel, videoWidth, currentTime, readyState, paused, states }
+        })
+        const { visibilityState } = document
+        return `${document.body.innerText}\n${JSON.stringify({ visibilityState, videos })}`
+      })
       throw new Error(`${name} has waited too long for this: ${what}. The page says:\n${text}`)
     }
     await sleep(50)
@@ -119,6 +142,19 @@ async function click(user: User, pattern: string) {
   await (button as unknown as WebElement).click()
 }
 
+/** Fills in a field, and checks that all of the text has arrived there. */
+async function type({ name, driver }: User, selector: string, text: string): Promise<WebElement> {
+  const field = await driver.findElement(By.css(selector))
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await field.clear()
+    await field.sendKeys(text)
+    const value = await field.getProperty('value')
+    if (value === text) return field
+    console.log(`  (${name} has typed "${text}", and "${value}" has arrived)`)
+  }
+  throw new Error(`${name} cannot type into ${selector}`)
+}
+
 /** Waits until a video shows moving pictures that are at least this wide. */
 async function watch(user: User, what: string, selector: string, width: number) {
   const time = await waitFor(
@@ -147,8 +183,8 @@ async function arrive(driver: WebDriver, label: string, address = lounge): Promi
   await driver.manage().window().setRect({ x: 0, y: 0, width: 1280, height: 900 })
   await driver.get(address)
   await click(user, '^Create an account$')
-  await driver.findElement(By.id('username')).sendKeys(user.name)
-  await driver.findElement(By.id('password')).sendKeys(PASSWORD)
+  await type(user, '#username', user.name)
+  await type(user, '#password', PASSWORD)
   await click(user, '^Create account$')
   await click(user, '^I have saved it$')
   await click(user, '^Next$')
@@ -165,8 +201,8 @@ async function arrive(driver: WebDriver, label: string, address = lounge): Promi
 async function signInAgain(user: User) {
   await click(user, '^Sign out$')
   await read(user, 'New here\\?')
-  await user.driver.findElement(By.id('username')).sendKeys(user.name)
-  await user.driver.findElement(By.id('password')).sendKeys(PASSWORD)
+  await type(user, '#username', user.name)
+  await type(user, '#password', PASSWORD)
   await click(user, '^Sign in$')
   await read(user, `Signed in as ${user.name}`)
 }
@@ -207,7 +243,7 @@ async function hear(user: User, other: User) {
 
 async function write(from: User, to: User) {
   const text = `Hello ${to.name}`
-  await from.driver.findElement(By.css('#chat textarea, #chat input')).sendKeys(text, Key.ENTER)
+  await (await type(from, '#chat textarea, #chat input', text)).sendKeys(Key.ENTER)
   for (const user of [from, to]) {
     await waitFor(
       user,
@@ -218,25 +254,60 @@ async function write(from: User, to: User) {
   }
 }
 
-/** Checks that someone gets the share of the other as large as it is, and with the right colors. */
-async function seeShare(user: User, other: User) {
+/**
+ * Gets something ready to share, which the browser then takes without asking. Returns the color
+ * that most of it has.
+ */
+async function prepareShare({ driver }: User): Promise<number[]> {
+  const color = [0xf4, 0xf1, 0xea]
+  const name = (await driver.getCapabilities()).getBrowserName()!.toLowerCase()
+  // It has a gray screen for every automated visit, as it has a camera.
+  if (name === 'safari') return [192, 192, 192]
+  // Firefox always waits for someone who chooses, so it gets a stand-in. So does Chrome beside
+  // Safari: macOS would ask whether it can record the screen, and take the focus from Safari.
+  if (name === 'firefox' || browser === 'safari') {
+    await driver.executeScript(shareCanvas)
+    return color
+  }
+  const app = await driver.getWindowHandle()
+  // In a window of its own, so that the lounge stays visible.
+  await driver.switchTo().newWindow('window')
+  // The picture is a little smaller, because some windows have a frame.
+  await driver.manage().window().setRect({ x: 0, y: 0, width: 1400, height: 900 })
+  await driver.get(`data:text/html,${encodeURIComponent(TAB_PAGE)}`)
+  await driver.switchTo().window(app)
+  return color
+}
+
+/**
+ * Finds out which color a PNG of a share has near the bottom. All shares are empty there, and it is
+ * between the bars that the app shows at the sides.
+ */
+async function readColor(png: string): Promise<number[]> {
+  const bytes = Uint8Array.from(atob(png), (character) => character.charCodeAt(0))
+  const image = await createImageBitmap(new Blob([bytes]))
+  const context = new OffscreenCanvas(image.width, image.height).getContext('2d')!
+  context.drawImage(image, 0, 0)
+  const [x, y] = [Math.round(image.width * 0.35), Math.round(image.height * 0.9)]
+  return [...context.getImageData(x, y, 1, 1).data].slice(0, 3)
+}
+
+/** Checks that someone sees the share of the other as large as it is, and in the right color. */
+async function seeShare(user: User, other: User, expected: number[], chrome: WebDriver) {
   await read(user, `Shared by ${other.name}\\.`)
   const selector = '[aria-label="Shares"] .large video'
   await watch(user, `the share of ${other.name}`, selector, 1280)
-  const color = await waitFor(
-    user,
-    `anything but black in the share of ${other.name}`,
-    (selector) => {
-      const context = document.createElement('canvas').getContext('2d')!
-      context.drawImage(document.querySelector<HTMLVideoElement>(selector)!, 0, 0, 300, 150)
-      const [red, green, blue] = context.getImageData(150, 100, 1, 1).data
-      return (red || green || blue) && [red!, green!, blue!]
-    },
-    selector,
-  )
-  // As in `screen.ts`, but videos never have exactly the same ones.
-  const isClose = [0xf4, 0xf1, 0xea].every((value, part) => Math.abs(value - color[part]!) < 16)
-  assert(isClose, `the share of ${other.name} has the color ${color} for ${user.name}`)
+  const video = await user.driver.findElement(By.css(selector))
+  // Videos never have exactly the same colors.
+  const isClose = (color: number[]) =>
+    expected.every((value, part) => Math.abs(value - color[part]!) < 16)
+  const end = Date.now() + PATIENCE_MS
+  let color: number[]
+  do {
+    // Safari cannot read any picture on the Macs of GitHub, so Chrome does this for everyone.
+    color = await chrome.executeScript(readColor, await video.takeScreenshot())
+  } while (!isClose(color) && Date.now() < end)
+  assert(isClose(color), `the share of ${other.name} has the color ${color} for ${user.name}`)
 }
 
 /** Goes through everything that has to work, in both directions. */
@@ -252,8 +323,15 @@ async function visit(driver: WebDriver, partner: WebDriver, address: string) {
   step('Signed in')
 
   await walkTo(user, other)
-  // From every entrance, this leads around the plants and out of the range of voices.
-  await walk(user, [Key.ARROW_LEFT, 3500], [Key.ARROW_UP, 2500])
+  // From every entrance, this leads around the plants and out of the range of voices. The computers
+  // of GitHub are sometimes so slow that part of it gets lost.
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    await walk(user, [Key.ARROW_LEFT, 3500], [Key.ARROW_UP, 2500])
+    await sleep(1000)
+    const text = await user.driver.executeScript<string>(() => document.body.innerText)
+    if (text.includes('Connected to nobody')) break
+    console.log(`  (${user.name} is still connected after walking away ${attempt} times)`)
+  }
   for (const user of users) await read(user, 'Connected to nobody')
   await walkTo(user, other)
   step('Walked away with the keys and back with a click')
@@ -275,9 +353,9 @@ async function visit(driver: WebDriver, partner: WebDriver, address: string) {
   step('Wrote to each other')
 
   for (const [from, to] of [users, [user, other]] as const) {
-    await from.driver.executeScript(shareCanvas)
+    const color = await prepareShare(from)
     await click(from, '^Share screen or window$')
-    await seeShare(to, from)
+    await seeShare(to, from, color, partner)
     await click(from, '^Stop sharing$')
   }
   step('Shared a screen with each other')
@@ -313,7 +391,9 @@ try {
   const current = parseInt(await check('stable'))
   if (browser !== 'safari') {
     const previous = parseInt(await check(String(current - 1)))
-    assert.equal(previous, current - 1, 'this is not the previous version')
+    // On a Mac, Edge also updates the copies that Selenium has downloaded.
+    const help = 'this is not the previous version, so delete ~/.cache/selenium and try again'
+    assert.equal(previous, current - 1, help)
   }
 } finally {
   encrypted?.close()

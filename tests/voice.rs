@@ -38,8 +38,8 @@ const PACKET_TIME: Duration = Duration::from_millis(20);
 /// How often the app sends a picture. Each one has two packets here.
 const PICTURE_TIME: Duration = Duration::from_millis(66);
 
-/// What every packet with video says about its colors, as Chrome does for some screens. Without
-/// this, whoever sees them would show them too bright.
+/// What every packet with video says about its colors, as Chrome does for pictures that a page has
+/// drawn. Without this, whoever sees them would show them too bright.
 const COLORS: VideoColorSpace = VideoColorSpace {
     primaries: 1,
     transfer: 1,

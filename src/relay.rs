@@ -184,8 +184,8 @@ impl Relay {
             .enable_opus(true, false)
             // Every browser can send and show this one, so all of them see each other.
             .enable_vp8(true)
-            // What the numbers in a video mean as colors. Without it, browsers guess, and some
-            // shares are too bright.
+            // What the numbers in a video mean as colors. Without it, browsers guess, and would
+            // show pictures that a page has drawn too bright.
             .set_extension(COLOR_SPACE_ID, Extension::ColorSpace);
         Self {
             address,

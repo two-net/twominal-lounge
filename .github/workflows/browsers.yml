@@ -62,6 +62,18 @@ jobs:
           pactl load-module module-null-sink
           pactl info
 
+      # The other person is always in Chrome. macOS would ask whether it can use the microphone and
+      # the local network, and nobody is there to answer.
+      - name: Allow the microphone and the local network in Chrome
+        if: matrix.browser == 'safari'
+        run: |
+          sqlite3 "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "INSERT OR REPLACE INTO
+            access VALUES('kTCCServiceMicrophone','com.google.Chrome',0,2,4,1,NULL,NULL,NULL,
+            'UNUSED',NULL,NULL,1736467200,NULL,NULL,'UNUSED',1736467200)"
+          cd tests/browser
+          pnpm install --frozen-lockfile
+          node allow.ts
+
       - name: Visit the lounge
         env:
           BROWSER: ${{ matrix.browser }}

@@ -118,13 +118,13 @@ safaridriver --enable
 BROWSER=safari cargo test --locked --test browsers -- --ignored --nocapture
 ```
 
-The first line is only needed once, and asks for the password of the Mac. The log says which version it was. While the script runs, leave the window of Safari alone. With `chrome`, `edge` or `firefox` instead of `safari`, it works on any computer, and downloads the versions that are missing.
+The first line is only needed once, and asks for the password of the Mac. The log says which version it was. While the script runs, leave the window of Safari alone. If the Mac asks whether Chrome can do something, allow it and start the script again, because Safari gets no clicks in the meantime. With `chrome`, `edge` or `firefox` instead of `safari`, it works on any computer, and downloads the versions that are missing.
 
 ### What to check by hand
 
-The script uses a microphone, a camera and a screen that do not exist. Do this with two people or two computers, once in each of the four browsers:
+The script uses a microphone and a camera that do not exist, and it never shares a real screen or window. It also cannot tell what the map looks like: Safari on the Macs of GitHub shows videos, but nothing else. Do this with two people or two computers, once in each of the four browsers:
 
-1. Sign in on a new profile, or after deleting the data of the page. The browser asks for the microphone and the camera, and the lounge explains what to do after a no.
+1. Sign in on a new profile, or after deleting the data of the page. The browser asks for the microphone and the camera, and the lounge explains what to do after a no. The map, everyone on it and all text and buttons show.
 2. Talk to each other with real microphones. The voice is clear, gets quieter with distance, and there is no echo without headphones.
 3. Change the microphone, the speaker and the camera in the settings during a conversation.
 4. Share a whole screen and then a window with the browser's own list. Small text is easy to read on the other side. Stop the share with the button of the browser.
