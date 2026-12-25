@@ -1,0 +1,59 @@
+# Goes through a whole visit in the browsers that people use. Start it by hand before a release.
+# OPERATING.md has the steps, and what it cannot check.
+
+name: Browsers
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  visit:
+    name: ${{ matrix.browser }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Each of these runs in the current version and in the one before.
+          - browser: chrome
+            system: ubuntu-latest
+          - browser: edge
+            system: ubuntu-latest
+          - browser: firefox
+            system: ubuntu-latest
+          # Only in the current version, because GitHub has no Mac with an older one.
+          - browser: safari
+            system: macos-latest
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The same versions as in the Dockerfile
+      - name: Install Rust and pnpm
+        run: |
+          rustup toolchain install 1.96 --profile minimal --no-self-update
+          rustup default 1.96
+          npm install --global pnpm@11.24.0
+
+      - name: Let Safari be automated
+        if: runner.os == 'macOS'
+        run: sudo safaridriver --enable
+
+      # Ubuntu only lets the browsers that it knows make a sandbox, and not those that are
+      # downloaded for this.
+      - name: Let downloaded browsers start
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Visit the lounge
+        env:
+          BROWSER: ${{ matrix.browser }}
+          # For downloading PostgreSQL, which GitHub limits for everyone without one
+          GITHUB_TOKEN: ${{ github.token }}
+        run: cargo test --locked --test browsers -- --ignored --nocapture

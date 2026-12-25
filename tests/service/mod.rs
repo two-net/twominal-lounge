@@ -48,14 +48,27 @@ impl Service {
         Self::on(TestDatabase::new(test).await, settings.to_owned()).await
     }
 
+    /// The same, but apps send voice to the address that this computer has in its network. Firefox
+    /// does not send any to 127.0.0.1.
+    pub async fn start_in_network(test: &str) -> Self {
+        let database = TestDatabase::new(test).await;
+        let mut config = Config::parse(&database.config()).unwrap();
+        config.voice.address = None;
+        Self::run(database, config, String::new()).await
+    }
+
     async fn on(database: TestDatabase, settings: String) -> Self {
         let config = Config::parse(&format!("{}{settings}", database.config())).unwrap();
+        Self::run(database, config, settings).await
+    }
+
+    async fn run(database: TestDatabase, config: Config, settings: String) -> Self {
         let db = database::open(&config.database).await.unwrap();
         let admins = Admins::find(&db, &config.admins).await.unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let voice = Voice::reserve(&config).await.unwrap();
-        let voice_address = SocketAddr::new(config.voice.address.unwrap(), config.voice.port);
+        let voice_address = voice.address();
         let (report, is_up) = watch::channel(true);
         let task = tokio::spawn({
             let db = db.clone();

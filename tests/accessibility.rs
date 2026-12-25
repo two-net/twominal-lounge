@@ -1,12 +1,13 @@
-//! Runs the checks in `tests/browser` against the service, with a real browser (ACS-1, ACS-2).
-//! This needs Node and pnpm, as building the web app does. The first run downloads the browser.
+//! Runs the checks in `tests/browser` against the service, with a real browser (ACS-1, ACS-2,
+//! PLT-4, PRF-4). This needs Node and pnpm, as building the web app does. The first run downloads
+//! the browser.
 
+mod pnpm;
 mod service;
 mod support;
 
-use std::process::Command;
-
 use futures_util::future::join_all;
+use pnpm::pnpm;
 use service::Service;
 use tokio::task::spawn_blocking;
 
@@ -24,28 +25,8 @@ async fn lounge(number: usize) -> Service {
     service.restart_with(&settings).await
 }
 
-fn pnpm(args: &[&str], variables: &[(&str, String)]) {
-    // On Windows, pnpm is a script, which only the command prompt can start.
-    let mut command = if cfg!(windows) {
-        let mut command = Command::new("cmd");
-        command.args(["/C", "pnpm"]);
-        command
-    } else {
-        Command::new("pnpm")
-    };
-    let status = command
-        .args(args)
-        .current_dir("tests/browser")
-        // Keeps pnpm from asking questions that nobody would see.
-        .env("CI", "true")
-        .envs(variables.iter().map(|(name, value)| (name, value)))
-        .status()
-        .expect("this test needs Node and pnpm");
-    assert!(status.success(), "`pnpm {}` failed", args.join(" "));
-}
-
 #[tokio::test]
-async fn everything_outside_the_map_is_accessible() {
+async fn the_checks_in_a_browser_pass() {
     let lounges = join_all((0..LOUNGES).map(lounge)).await;
     let full = Service::start("accessibility_line", "lounge.capacity = 1").await;
     let address = |service: &Service| format!("http://{}", service.address);

@@ -24,6 +24,41 @@
     <!-- There is no icon yet. Without this, browsers ask for one and get an error. -->
     <link rel="icon" href="data:," />
     <script type="module" src="/src/main.ts"></script>
+    <style>
+      /* It looks like the other pages without the map in src/App.svelte. */
+      #needs-computer {
+        max-width: 40rem;
+        margin: 20vh auto 0;
+        padding: 0 1rem;
+        text-align: center;
+        overflow-wrap: anywhere;
+      }
+    </style>
   </head>
-  <body></body>
+  <body>
+    <!-- What phones and tablets show instead of the app (PLT-4). It is not a part of the app, so it
+         also shows in browsers that are too old for that. -->
+    <main id="needs-computer" hidden>
+      <h1>Twominal Lounge</h1>
+      <p>The lounge needs a computer. It does not work on phones and tablets.</p>
+      <p>
+        Open <strong id="address">this page</strong> in Chrome, Edge, Firefox or Safari on a
+        computer.
+      </p>
+    </main>
+    <script>
+      {
+        const { userAgent } = navigator
+        const isMobile = /Android|iPhone|iPad|Mobi/.test(userAgent)
+        // iPads say that they are a Mac, and Android tablets can say that they have Linux. But only
+        // they are mostly used with a finger. Computers with Windows can be too, and they are fine.
+        const canBeTablet = /Macintosh|X11; Linux/.test(userAgent)
+        if (isMobile || (canBeTablet && matchMedia('(pointer: coarse)').matches)) {
+          document.querySelector('#address').textContent = location.host
+          // src/main.ts looks at this too.
+          document.querySelector('#needs-computer').hidden = false
+        }
+      }
+    </script>
+  </body>
 </html>

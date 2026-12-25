@@ -1,5 +1,12 @@
 import { randomBytes, randomInt } from 'node:crypto'
-import { test as base, expect, type BrowserContext, type Page } from '@playwright/test'
+import {
+  test as base,
+  expect,
+  type BrowserContext,
+  type BrowserContextOptions,
+  type Page,
+} from '@playwright/test'
+import { shareCanvas } from './screen.ts'
 
 export { expect }
 
@@ -23,8 +30,10 @@ export interface User {
 
 /** What each test can use. */
 interface Tools {
-  /** Opens a browser that nobody has used. */
-  newPage: () => Promise<Page>
+  /** Opens a browser that nobody has used, on a computer unless the options say something else. */
+  newPage: (options?: BrowserContextOptions) => Promise<Page>
+  /** Creates an account that can enter the lounge, and signs in the browser of a page. */
+  signUp: (page: Page, label: string, lounge?: string) => Promise<string>
   /** Creates an account, and enters the lounge with it. */
   enter: (name: string, lounge?: string) => Promise<User>
   /** Enters the lounge as its admin. */
@@ -38,12 +47,13 @@ export const test = base.extend<Tools>({
 
   newPage: async ({ browser, baseURL }, use) => {
     const contexts: BrowserContext[] = []
-    await use(async () => {
+    await use(async (options) => {
       // Each network address can only create a few accounts. The proxy reports it like this.
       const address = `10.${randomInt(256)}.${randomInt(256)}.${randomInt(256)}`
       const context = await browser.newContext({
         baseURL,
         extraHTTPHeaders: { 'x-forwarded-for': address },
+        ...options,
       })
       contexts.push(context)
       await context.addInitScript(shareCanvas)
@@ -53,9 +63,8 @@ export const test = base.extend<Tools>({
     for (const context of contexts) await context.close()
   },
 
-  enter: async ({ newPage, baseURL }, use) => {
-    await use(async (label, lounge = baseURL!) => {
-      const page = await newPage()
+  signUp: async ({ baseURL }, use) => {
+    await use(async (page, label, lounge = baseURL!) => {
       const name = newName(label)
       const { request } = page.context()
       const signedUp = await request.post(`${lounge}/sign-up`, {
@@ -73,7 +82,14 @@ export const test = base.extend<Tools>({
         data: { look, pet: { kind: 'cat', name: 'Miso' } },
       })
       expect(chosen.status()).toBe(204)
-      return visit(page, name, lounge)
+      return name
+    })
+  },
+
+  enter: async ({ newPage, signUp, baseURL }, use) => {
+    await use(async (label, lounge = baseURL!) => {
+      const page = await newPage()
+      return visit(page, await signUp(page, label, lounge), lounge)
     })
   },
 
@@ -151,24 +167,6 @@ export async function settle(page: Page) {
     })
     await Promise.allSettled(once.map((animation) => animation.finished))
   })
-}
-
-/** Stands in for the screen of the user, because browsers in tests cannot share a real one. */
-function shareCanvas() {
-  if (!navigator.mediaDevices) return
-  navigator.mediaDevices.getDisplayMedia = async () => {
-    const canvas = document.createElement('canvas')
-    ;[canvas.width, canvas.height] = [1280, 720]
-    const context = canvas.getContext('2d')!
-    let count = 0
-    setInterval(() => {
-      context.fillStyle = '#f4f1ea'
-      context.fillRect(0, 0, 1280, 720)
-      context.fillStyle = '#333'
-      context.fillRect(80, 80, 400 + (count++ % 10), 40)
-    }, 100)
-    return canvas.captureStream(10)
-  }
 }
 
 /**

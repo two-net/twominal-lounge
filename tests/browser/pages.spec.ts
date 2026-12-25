@@ -118,6 +118,8 @@ test('the chat', async ({ enter }) => {
   await page.getByRole('button', { name: 'Open chat' }).click()
   await page.getByLabel('Your message').fill('Hello')
   await page.getByLabel('Your message').press('Enter')
+  // It fades in, and has other colors until then.
+  await expect(page.getByRole('log').getByText('Hello')).toBeVisible()
   await check(page, 'Direct chat')
 
   await expect(other.page.getByText('(1 unread)')).toBeVisible()

@@ -100,6 +100,11 @@ impl Voice {
         })
     }
 
+    /// Where apps send voice and video.
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
     /// Notes in the log where apps send voice and video. Nobody would find out why it does not work
     /// otherwise.
     pub fn log_address(&self) {

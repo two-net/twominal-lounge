@@ -51,7 +51,7 @@ These steps are for one Linux server with systemd, Docker and the Docker Compose
 
 6. Let everyone reach port 8081, with both UDP and TCP. Voice, video and shares go through it, and they are encrypted. A firewall at your hosting provider may need a rule for this too.
 
-   To check it, open the lounge in two browsers that are in different networks, such as a computer and a phone with Wi-Fi turned off. Put both avatars next to each other, unmute the microphone and turn on the camera on one device, and listen and watch on the other.
+   To check it, open the lounge in two browsers that are in different networks, such as two computers, one of them connected through a phone with Wi-Fi turned off. The lounge does not open on the phone itself. Put both avatars next to each other, unmute the microphone and turn on the camera on one device, and listen and watch on the other.
 
    Video and shares need most of the bandwidth. The server sends up to about 2.5 Mbit/s to each user, when nine others near them have their cameras on. In a full lounge where everyone has nine cameras on screen, that is about 500 Mbit/s.
 
@@ -81,7 +81,9 @@ Nobody can sign up with a name that is in the list. The log has a line for each 
 
 ## Update
 
-Make a backup first, so that there is a way back:
+If the update changes the web app, [check the browsers](#check-the-browsers) first.
+
+Make a backup, so that there is a way back:
 
 ```sh
 docker compose exec backup sh /backup.sh /backups
@@ -93,6 +95,44 @@ docker compose restart backup
 If your server is from before the lounge had voice, add `voice.address` to `config.toml` first, and open port 8081. Steps 2 and 6 of the set-up explain both. Without them, everything but voice, video and shares works.
 
 The service applies new migrations by itself. An older version does not start with a database that a newer one has changed, so going back also means restoring that backup.
+
+## Check the browsers
+
+The web app has to work in the current and previous major versions of Chrome, Edge, Firefox and Safari on a computer. Check this before each update of the server that changes the web app.
+
+### What a script checks
+
+A script signs up, signs in, walks, talks, turns on the camera, writes and shares a screen, and checks that the other person gets all of it. That person uses Chrome. Start it on GitHub:
+
+```sh
+gh workflow run browsers.yml --repo two-net/twominal-lounge
+gh run list --workflow browsers.yml --repo two-net/twominal-lounge
+```
+
+All four jobs have to pass. Their logs say which versions they have checked: two of Chrome, Edge and Firefox each, and the current one of Safari.
+
+GitHub has no Mac with the previous Safari, so run the script on one that still has it, such as a Mac or a virtual machine that has not been updated. It needs Rust, Node, pnpm and this repository:
+
+```sh
+safaridriver --enable
+BROWSER=safari cargo test --locked --test browsers -- --ignored --nocapture
+```
+
+The first line is only needed once, and asks for the password of the Mac. The log says which version it was. While the script runs, leave the window of Safari alone. With `chrome`, `edge` or `firefox` instead of `safari`, it works on any computer, and downloads the versions that are missing.
+
+### What to check by hand
+
+The script uses a microphone, a camera and a screen that do not exist. Do this with two people or two computers, once in each of the four browsers:
+
+1. Sign in on a new profile, or after deleting the data of the page. The browser asks for the microphone and the camera, and the lounge explains what to do after a no.
+2. Talk to each other with real microphones. The voice is clear, gets quieter with distance, and there is no echo without headphones.
+3. Change the microphone, the speaker and the camera in the settings during a conversation.
+4. Share a whole screen and then a window with the browser's own list. Small text is easy to read on the other side. Stop the share with the button of the browser.
+
+Then, in any order:
+
+- Open the address on a phone and on a tablet. A short page says that the lounge needs a computer, and it is readable without zooming. Whoever is in the lounge with the same account stays there.
+- Open the address while signed in, on a connection with 20 Mbit/s and with an empty cache. You stand in the lounge within 5 seconds. In Chrome, the network tab of the developer tools can limit the speed with a profile of your own. `cargo test` checks this too, but without the way to the real server.
 
 ## Release the desktop app
 
