@@ -20,6 +20,12 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 notify-rust = "4.19"
+# Only to ask whether the service is up. The updater uses it already, and rustls too.
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls-no-provider",
+    "system-proxy",
+] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1", features = ["derive"] }
 # Only because `tauri::generate_context!` needs it for the settings of a plugin
 serde_json = "1"
@@ -30,6 +36,8 @@ tauri = { version = "2", features = ["macos-private-api"] }
 # Only for its function that opens a link
 tauri-plugin-opener = "2"
 tauri-plugin-updater = "2"
+# Only for its clock and its signals. Tauri runs on it already.
+tokio = { version = "1", features = ["sync", "time"] }
 
 # Tauri uses all of these already.
 [target.'cfg(target_os = "macos")'.dependencies]

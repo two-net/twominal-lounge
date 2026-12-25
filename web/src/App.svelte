@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { invoke } from '@tauri-apps/api/core'
   import BannedPage from './BannedPage.svelte'
   import DeviceCheck from './DeviceCheck.svelte'
+  import { isDesktop } from './elsewhere.svelte'
   import FirstVisit from './FirstVisit.svelte'
   import { keepFocus } from './focus'
   import { live } from './live.svelte'
@@ -15,6 +17,11 @@
 
   $effect(() => {
     if (live.status === 'connected' || live.status === 'in_line') isDeleted = false
+  })
+
+  // The splash screen of the desktop app stays until there is something to see here (SPL-3).
+  $effect(() => {
+    if (isDesktop && live.status !== 'connecting') invoke('finish_launch').catch(() => {})
   })
 
   // For the styles, which must not ask the device by themselves.

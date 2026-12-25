@@ -1,0 +1,82 @@
+<!doctype html>
+<!-- What the main window shows when the service cannot be reached, because the web app is not
+     there then (SPL-4). It looks like the page for that in web/src/App.svelte. src/pages.rs fills
+     in the theme. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Twominal Lounge</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        background: Canvas;
+        color: CanvasText;
+        font-family: system-ui, sans-serif;
+      }
+
+      :root[data-theme='dark'] {
+        color-scheme: dark;
+      }
+
+      :root[data-theme='light'] {
+        color-scheme: light;
+      }
+
+      main {
+        max-width: 40rem;
+        margin: 20vh auto 0;
+        padding: 0 1rem;
+        text-align: center;
+      }
+
+      button {
+        font: inherit;
+        padding: 0.5rem 1rem;
+      }
+
+      button:focus-visible {
+        outline: 3px solid CanvasText;
+        outline-offset: 2px;
+      }
+
+      /* A button that is really disabled would lose the focus. */
+      button[aria-disabled='true'] {
+        color: GrayText;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Twominal Lounge</h1>
+      <p role="status">Cannot reach the lounge.</p>
+      <button>Try again</button>
+    </main>
+    <script>
+      {
+        const { invoke } = window.__TAURI_INTERNALS__ ?? {}
+        const status = document.querySelector('[role="status"]')
+        const button = document.querySelector('button')
+
+        /** How long the lounge can take to replace this page before the user can try again. */
+        const PATIENCE_MS = 10_000
+
+        const show = (isTrying) => {
+          status.textContent = isTrying ? 'Connecting…' : 'Cannot reach the lounge.'
+          button.setAttribute('aria-disabled', isTrying)
+        }
+
+        button.addEventListener('click', async () => {
+          if (button.getAttribute('aria-disabled') === 'true') return
+          show(true)
+          // See src/launch.rs. If it is there, the app goes to it by itself.
+          const isThere = await invoke('try_again').catch(() => false)
+          if (isThere) await new Promise((resolve) => setTimeout(resolve, PATIENCE_MS))
+          show(false)
+        })
+
+        // The window can show now.
+        invoke?.('finish_launch')
+      }
+    </script>
+  </body>
+</html>

@@ -1,0 +1,115 @@
+<!doctype html>
+<!-- What the app shows while it gets ready (SPL-1), see src/splash.rs. src/pages.rs fills in the
+     rest: the theme, how much moves, and the version. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Twominal Lounge</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        background: Canvas;
+        color: CanvasText;
+        font-family: system-ui, sans-serif;
+        text-align: center;
+        cursor: default;
+        user-select: none;
+      }
+
+      :root[data-theme='dark'] {
+        color-scheme: dark;
+      }
+
+      :root[data-theme='light'] {
+        color-scheme: light;
+      }
+
+      body {
+        display: grid;
+        place-content: center;
+        min-height: 100vh;
+        margin: 0;
+      }
+
+      svg {
+        width: 7rem;
+        margin: 0 auto 1rem;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 1.5rem;
+      }
+
+      p {
+        /* The step is only there once the app has told it, and nothing should move then. */
+        min-height: 1.25rem;
+        margin: 0.5rem 0 0;
+        line-height: 1.25rem;
+      }
+
+      .version {
+        font-size: 0.8125rem;
+      }
+
+      /* One after the other, as if they were greeting each other */
+      .person {
+        animation: hop 1.6s infinite;
+      }
+
+      .second {
+        animation-delay: 0.8s;
+      }
+
+      @keyframes hop {
+        0%,
+        50%,
+        100% {
+          transform: none;
+          animation-timing-function: ease-out;
+        }
+
+        25% {
+          transform: translateY(-36px);
+          animation-timing-function: ease-in;
+        }
+      }
+
+      /* As in web/src/motion.svelte.ts: the choice of the user counts more than the device (ANI-5). */
+      :root[data-reduced-motion='on'] .person {
+        animation: none;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        :root:not([data-reduced-motion='off']) .person {
+          animation: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <!-- The same as icons/icon.png -->
+      <svg viewBox="50 50 412 412" aria-hidden="true">
+        <rect x="50" y="50" width="412" height="412" rx="92" fill="#33476b" />
+        <g class="person" fill="#ecdcc3">
+          <circle cx="195" cy="210" r="46" />
+          <path d="M115 360a80 80 0 0 1 160 0z" />
+        </g>
+        <g class="person second" fill="#9fc3a0">
+          <circle cx="317" cy="210" r="46" />
+          <path d="M237 360a80 80 0 0 1 160 0z" />
+        </g>
+      </svg>
+      <h1>Twominal Lounge</h1>
+      <p role="status"></p>
+      <p class="version">Version {version}</p>
+    </main>
+    <script>
+      /** Tells what is happening now (SPL-2). */
+      function say(step) {
+        document.querySelector('[role="status"]').textContent = step
+      }
+    </script>
+  </body>
+</html>

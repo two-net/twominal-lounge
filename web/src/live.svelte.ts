@@ -408,7 +408,7 @@ class Live {
           this.username = ''
           this.isAdmin = false
           this.chat.forget()
-          // Unlike the theme, only the account keeps these.
+          // Unlike the theme, these belong to the account, and somebody else may sign in next.
           appMotion.use('system')
           appVolumes.reset()
           appKeys.reset()

@@ -1,17 +1,17 @@
 //! The theme of the window around the web app (THM-3): its title bar, and what shows in it until
 //! the page is there. The web app decides which one, see `web/src/theme.svelte.ts`.
 //!
-//! The app keeps the choice in a file of its own. The web app can only tell it once the window is
-//! there, so the wrong theme would show for a moment at every launch (THM-5).
-
-use std::fs;
-use std::path::PathBuf;
+//! The app remembers the choice too. The web app can only tell it once the window is there, so the
+//! wrong theme would show for a moment at every launch (THM-5).
 
 use serde::Deserialize;
 use tauri::window::Color;
-use tauri::{AppHandle, Manager, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
-use crate::MAIN;
+use crate::{MAIN, memory};
+
+/// What the choice is remembered under.
+const NAME: &str = "theme";
 
 /// What the user has chosen. The service has the same ones in `src/models.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -23,7 +23,7 @@ pub enum Theme {
 }
 
 impl Theme {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::System => "system",
             Self::Dark => "dark",
@@ -39,7 +39,7 @@ impl Theme {
     }
 
     /// What Tauri calls it. Without one, a window follows the system (THM-2).
-    fn of_window(self) -> Option<tauri::Theme> {
+    pub fn of_window(self) -> Option<tauri::Theme> {
         match self {
             Self::System => None,
             Self::Dark => Some(tauri::Theme::Dark),
@@ -57,30 +57,24 @@ fn background(theme: tauri::Theme) -> Color {
     }
 }
 
-/// The file with the last choice on this device (THM-4).
-fn file(app: &AppHandle) -> tauri::Result<PathBuf> {
-    Ok(app.path().app_config_dir()?.join("theme"))
-}
-
-/// The last choice on this device. It is there before the web app and the service are.
+/// The last choice on this device (THM-4). It is there before the web app and the service are.
 pub fn last(app: &AppHandle) -> Theme {
-    let name = file(app)
-        .ok()
-        .and_then(|file| fs::read_to_string(file).ok());
+    let name = memory::recall(app, NAME);
     name.map_or(Theme::System, |name| Theme::read(&name))
 }
 
-/// Opens the window with the web app. Nothing of it shows before it has the right colors.
-pub fn open_main(app: &AppHandle) -> tauri::Result<()> {
+/// Opens the main window with a page, but does not show it yet. By then, it has the right colors.
+pub fn open_main(app: &AppHandle, page: WebviewUrl) -> tauri::Result<WebviewWindow> {
     let windows = &app.config().app.windows;
     let config = windows.iter().find(|window| window.label == MAIN);
-    let config = config.expect("tauri.conf.json has the main window");
-    let window = WebviewWindowBuilder::from_config(app, config)?
+    let mut config = config.expect("tauri.conf.json has the main window").clone();
+    config.url = page;
+    let window = WebviewWindowBuilder::from_config(app, &config)?
         .theme(last(app).of_window())
         .visible(false)
         .build()?;
     paint(&window)?;
-    window.show()
+    Ok(window)
 }
 
 /// Gives the window the background of its theme. Call this again whenever that changes.
@@ -94,16 +88,7 @@ pub fn set_theme(app: AppHandle, window: WebviewWindow, theme: Theme) -> Result<
     let change = || {
         window.set_theme(theme.of_window())?;
         paint(&window)?;
-        // The web app tells about it at every launch too.
-        if theme == last(&app) {
-            return Ok(());
-        }
-        let file = file(&app)?;
-        if let Some(folder) = file.parent() {
-            fs::create_dir_all(folder)?;
-        }
-        fs::write(file, theme.name())?;
-        Ok(())
+        memory::remember(&app, NAME, theme.name())
     };
     change().map_err(|error: tauri::Error| error.to_string())
 }

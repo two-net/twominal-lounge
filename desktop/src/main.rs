@@ -7,9 +7,15 @@ mod awake;
 #[cfg(target_os = "macos")]
 mod capture;
 mod key;
+mod launch;
 mod link;
+mod memory;
+mod motion;
 mod notification;
 mod overlay;
+mod pages;
+mod service;
+mod splash;
 mod theme;
 mod update;
 
@@ -22,12 +28,18 @@ const MAIN: &str = "main";
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .register_uri_scheme_protocol(pages::SCHEME, pages::answer)
         .manage(key::Watcher::default())
+        .manage(launch::Launch::default())
         .manage(overlay::Overlay::default())
+        .manage(splash::Splash::default())
         .invoke_handler(tauri::generate_handler![
             key::check_key,
             key::watch_key,
+            launch::finish_launch,
+            launch::try_again,
             link::open_link,
+            motion::set_reduced_motion,
             notification::notify,
             overlay::close_overlay,
             overlay::follow_share,
@@ -41,10 +53,17 @@ fn main() {
             #[cfg(target_os = "macos")]
             capture::stop_capture,
         ])
-        // The share was part of the page that is gone now, and so is everything about it.
         .on_page_load(|webview, load| {
-            if webview.label() == MAIN && load.event() == PageLoadEvent::Started {
-                end_share(webview.app_handle());
+            let app = webview.app_handle();
+            match (webview.label(), load.event()) {
+                (MAIN, PageLoadEvent::Started) => {
+                    // The share was part of the page that is gone now, and so is everything about
+                    // it.
+                    end_share(app);
+                    launch::note_page(app);
+                }
+                (splash::SPLASH, PageLoadEvent::Finished) => splash::show(app),
+                _ => {}
             }
         })
         .on_window_event(|window, event| {
@@ -79,32 +98,13 @@ fn main() {
             // Before the window, because this is asked for as soon as its page loads.
             #[cfg(target_os = "macos")]
             app.manage(capture::Capture::default());
-            tauri::async_runtime::spawn(launch(app.handle().clone()));
+            // Without it, the app still opens.
+            let _ = splash::open(app.handle());
+            tauri::async_runtime::spawn(launch::run(app.handle().clone()));
             Ok(())
         })
         .run(tauri::generate_context!())
         .expect("the desktop app cannot start");
-}
-
-/// Opens the lounge, once the app is the latest version.
-async fn launch(app: AppHandle) {
-    // While working on the app, it must not be replaced. If this fails, the version that is here
-    // still works.
-    if !cfg!(debug_assertions) {
-        let _ = update::install(&app).await;
-    }
-    if let Err(error) = open(&app) {
-        // Without a window, nobody would know that the app is running.
-        eprintln!("the desktop app cannot start: {error}");
-        app.exit(1);
-    }
-}
-
-fn open(app: &AppHandle) -> tauri::Result<()> {
-    theme::open_main(app)?;
-    #[cfg(target_os = "macos")]
-    capture::set_up(app)?;
-    Ok(())
 }
 
 /// Tells the page whether the window is minimized, so that it stops drawing the map (ANI-7). On

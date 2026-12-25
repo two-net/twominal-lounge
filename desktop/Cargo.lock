@@ -4040,6 +4040,8 @@ dependencies = [
  "objc2-core-video",
  "objc2-foundation",
  "objc2-screen-capture-kit",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "tao",
@@ -4047,6 +4049,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-opener",
  "tauri-plugin-updater",
+ "tokio",
  "windows",
 ]
 

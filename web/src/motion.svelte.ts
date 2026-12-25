@@ -1,5 +1,7 @@
+import { invoke } from '@tauri-apps/api/core'
 import { cubicOut } from 'svelte/easing'
 import type { TransitionConfig } from 'svelte/transition'
+import { isDesktop } from './elsewhere.svelte'
 
 /** Whether less moves in the app. With `'system'`, that is as the device says (ANI-5). */
 export type ReducedMotion = 'system' | 'on' | 'off'
@@ -30,6 +32,8 @@ class AppMotion {
   /** Changes this at once. The account keeps it, and the service tells it at every visit. */
   use(choice: ReducedMotion) {
     this.current = choice
+    // For the splash screen of the next launch, which shows before the service can tell
+    if (isDesktop) invoke('set_reduced_motion', { choice }).catch(() => {})
   }
 }
 

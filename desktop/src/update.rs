@@ -9,7 +9,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use tauri::AppHandle;
-use tauri_plugin_updater::UpdaterExt;
+use tauri_plugin_updater::{Result, Update, UpdaterExt};
 
 /// How long the lounge waits for the answer whether there is an update. Launching may take 5
 /// seconds in all (PRF-6).
@@ -18,15 +18,16 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long the lounge waits for the update itself. After that, the next launch tries again.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Installs the latest version if this one is older, and starts it. So this only returns if there
-/// is nothing to install, or if that did not work.
+/// Looks for a version that is later than this one.
+pub async fn find(app: &AppHandle) -> Result<Option<Update>> {
+    let updater = app.updater_builder().timeout(CHECK_TIMEOUT).build()?;
+    updater.check().await
+}
+
+/// Installs an update, and starts it. So this only returns if that did not work.
 ///
 /// This has to come before the lounge opens, because it would end the visit.
-pub async fn install(app: &AppHandle) -> tauri_plugin_updater::Result<()> {
-    let updater = app.updater_builder().timeout(CHECK_TIMEOUT).build()?;
-    let Some(mut update) = updater.check().await? else {
-        return Ok(());
-    };
+pub async fn install(app: &AppHandle, mut update: Update) -> Result<()> {
     update.timeout = Some(DOWNLOAD_TIMEOUT);
     // On Windows, the installer closes this app, and starts the new one by itself.
     update.download_and_install(|_, _| {}, || {}).await?;

@@ -124,7 +124,9 @@ The desktop app shows the web app from `https://lounge.twominal.net`, so changes
    ./twominal-lounge-windows-x64-setup.exe
    ```
 
-4. Publish the draft, and leave **Set as the latest release** on. From then on, everyone gets this version at the next launch. There is no way back to an older version, so a mistake needs a release with a higher one.
+4. Update the server first if it is older than the release. The splash screen of the app waits until the web app says that it is ready, and an old one never does. It would stay for 10 seconds at every launch.
+
+5. Publish the draft, and leave **Set as the latest release** on. From then on, everyone gets this version at the next launch. There is no way back to an older version, so a mistake needs a release with a higher one.
 
 People install the app with one line, which the text of each release has too. On macOS 26 or later:
 
