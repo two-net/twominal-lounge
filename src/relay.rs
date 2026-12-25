@@ -88,6 +88,12 @@ pub enum Command {
     },
     /// Whose share a user sees large from now on, and so gets sharp. They get all others small.
     Enlarge { user_id: u64, sharer: u64 },
+    /// Nobody hears the user until some time, or that has just ended (MOD-4). Their videos and
+    /// shares go on. This belongs to a visit, so it is forgotten when the user leaves.
+    Mute {
+        user_id: u64,
+        until: Option<Instant>,
+    },
     /// The visit of a user has ended.
     Leave { user_id: u64 },
 }
@@ -147,6 +153,8 @@ pub struct Relay {
     voices: HashMap<u64, Vec<Option<u64>>>,
     /// Whose share is large, by the ID of the user who sees it.
     enlarged: HashMap<u64, u64>,
+    /// Until when nobody hears someone, by their user ID. This can be over already.
+    muted: HashMap<u64, Instant>,
     /// Whose packets come from which address, so that not every packet needs a search.
     sources: HashMap<(Protocol, SocketAddr), u64>,
     /// Sound and video that have arrived and are not passed on yet, with who they are from.
@@ -179,6 +187,7 @@ impl Relay {
             peers: HashMap::new(),
             voices: HashMap::new(),
             enlarged: HashMap::new(),
+            muted: HashMap::new(),
             sources: HashMap::new(),
             arrived: VecDeque::new(),
             waiting: HashSet::new(),
@@ -231,10 +240,27 @@ impl Relay {
                 }
                 self.waiting.insert(user_id);
             }
+            Command::Mute { user_id, until } => {
+                match until {
+                    Some(until) => self.muted.insert(user_id, until),
+                    None => self.muted.remove(&user_id),
+                };
+                // The voice begins anew after this, or apps would wait for all that they missed.
+                let listeners = self.voices.get(&user_id).cloned().unwrap_or_default();
+                for listener in listeners.into_iter().flatten() {
+                    if let Some(slot) = self.slot(listener, user_id)
+                        && let Some(peer) = self.peers.get_mut(&listener)
+                        && let Some(line) = peer.line(slot, Kind::Voice)
+                    {
+                        line.stream.source = None;
+                    }
+                }
+            }
             Command::Leave { user_id } => {
                 self.peers.remove(&user_id);
                 self.voices.remove(&user_id);
                 self.enlarged.remove(&user_id);
+                self.muted.remove(&user_id);
             }
         }
         self.pass_on(now);
@@ -359,6 +385,11 @@ impl Relay {
     /// Passes on the sound, the video and the shares that have arrived.
     fn pass_on(&mut self, now: Instant) {
         while let Some((sender, kind, packet)) = self.arrived.pop_front() {
+            // Whatever the app of someone who is muted does, their voice ends here.
+            let muted_until = self.muted.get(&sender);
+            if kind == Kind::Voice && muted_until.is_some_and(|&until| now < until) {
+                continue;
+            }
             let packet = Arrived {
                 sender,
                 kind,

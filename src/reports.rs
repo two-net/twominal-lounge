@@ -5,7 +5,8 @@
 //! comes from the database and never from the app, so nobody can make up what someone else has
 //! written. That is why nearby messages cannot be reported: nobody stores them (DAT-2).
 //!
-//! The one who is reported is not told.
+//! The one who is reported is not told, also if they are an admin. [`crate::admins`] has what the
+//! admins can do about a report.
 //!
 //! Notes and message text must never get into the log (REL-6).
 
@@ -21,7 +22,7 @@ use toasty::Db;
 use crate::accounts::{Accounts, Refusal, lock_both};
 use crate::chat::{Chat, visible};
 use crate::limit::Limit;
-use crate::models::{Report, ReportReason};
+use crate::models::{Message, Report, ReportReason};
 
 /// Reports that each user can send within [`REPORT_WINDOW`] (SEC-5).
 const MAX_REPORTS: usize = 5;
@@ -69,14 +70,14 @@ impl Reports {
     async fn send(&self, headers: &HeaderMap, complaint: Complaint) -> Result<(), Refusal> {
         let user = self.chat.user(headers).await?;
         let note = clean(complaint.note)?;
-        let (reported_id, message_text) = match complaint.about {
+        let (reported_id, message) = match complaint.about {
             About::Person { username } => {
                 let other = self.accounts.find_other(&user, &username).await?;
                 (other.id, None)
             }
             About::Message { id } => {
                 let message = self.chat.received(&user, id).await?;
-                (message.sender_id, Some(message.text))
+                (message.sender_id, Some(message))
             }
         };
 
@@ -86,7 +87,7 @@ impl Reports {
         }
         let reason = complaint.reason;
         let result = self
-            .store(user.id, reported_id, reason, note, message_text)
+            .store(user.id, reported_id, reason, note, message)
             .await;
         if result.is_err() {
             self.sent.give_back(&user.id, now);
@@ -100,8 +101,9 @@ impl Reports {
         reported_id: u64,
         reason: ReportReason,
         note: Option<String>,
-        message_text: Option<String>,
+        message: Option<Message>,
     ) -> Result<(), Refusal> {
+        let (message_id, message_text) = message.map(|message| (message.id, message.text)).unzip();
         let mut db = self.db.clone();
         let mut transaction = db.transaction().await?;
         // Both accounts can have been deleted in the meantime.
@@ -112,6 +114,7 @@ impl Reports {
             reason: reason,
             note: note,
             message_text: message_text,
+            message_id: message_id,
         })
         .exec(&mut transaction)
         .await?;

@@ -151,13 +151,22 @@ impl IntoResponse for Refusal {
             | Self::InvalidPetName
             | Self::InvalidMessage
             | Self::InvalidNote
+            | Self::InvalidOutcome
+            | Self::InvalidLength
             | Self::OwnUsername => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::UsernameTaken | Self::Blocked | Self::NobodyNearby | Self::NotInLounge => {
-                StatusCode::CONFLICT
-            }
-            Self::UnknownUsername | Self::UnknownMessage | Self::MessageGone => {
-                StatusCode::NOT_FOUND
-            }
+            Self::UsernameTaken
+            | Self::Blocked
+            | Self::NobodyNearby
+            | Self::NotInLounge
+            | Self::NotHere
+            | Self::IsAdmin
+            | Self::NoPetName => StatusCode::CONFLICT,
+            Self::UnknownUsername
+            | Self::UnknownMessage
+            | Self::MessageGone
+            | Self::AlreadyGone
+            | Self::UnknownReport => StatusCode::NOT_FOUND,
+            Self::Banned | Self::NotAdmin => StatusCode::FORBIDDEN,
             Self::WrongPassword
             | Self::WrongOwnPassword
             | Self::WrongRecoveryCode

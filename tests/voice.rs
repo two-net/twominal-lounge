@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
+use jiff::{SignedDuration, Timestamp};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use service::{LiveConnection, Service, next_of_any_kind, next_with_voice};
@@ -731,6 +732,83 @@ async fn nobody_is_heard_late_after_they_were_muted() {
         one.voice.mute();
         sleep(SECOND).await;
     }
+}
+
+/// Mutes someone for ten minutes, or ends that, as an admin does.
+async fn set_mute(service: &Service, admin: &str, username: &str, is_muted: bool) {
+    let headers = [("content-type", "application/json"), ("cookie", admin)];
+    let length = match is_muted {
+        true => json!({ "minutes": 10 }),
+        false => json!("over"),
+    };
+    let mute = json!({ "username": username, "length": length });
+    let response = service
+        .post("/admin/mute", &headers, mute.to_string())
+        .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn nobody_hears_someone_who_an_admin_has_muted() {
+    let service = Service::start("voice_admin_mute", "").await;
+    let admin = service.new_user("user_a").await;
+    let settings = format!("admins = ['user_a']\n{CONFIG}");
+    let service = service.restart_with(&settings).await;
+    let cookie = service.new_user("user_1").await;
+    let mut one = User::enter_from(&service, &cookie, b'1', Protocol::Udp).await;
+    let two = User::enter(&service, b'2', Protocol::Udp).await;
+    // Their app does not have to take part in it.
+    one.voice.talk();
+    one.turn_camera(true).await;
+    assert!(two.voice.listen().await.voices[&(0, b'1')] >= 20);
+
+    set_mute(&service, &admin, "user_1", true).await;
+    // What was sent before that can still be on its way.
+    sleep(MOMENT / 4).await;
+    let heard = two.voice.listen().await;
+    assert!(heard.voices.is_empty(), "{heard:?}");
+    // It is only about the voice.
+    assert!(heard.videos.keys().any(|key| key.1 == b'1'), "{heard:?}");
+
+    // Neither a new connection nor a new visit helps.
+    one.voice = Talker::open(&mut one.app, b'1', 4, Protocol::Udp).await;
+    one.voice.connected().await;
+    one.voice.talk();
+    let heard = two.voice.listen().await;
+    assert!(heard.voices.is_empty(), "{heard:?}");
+    let one = User::enter_from(&service, &cookie, b'1', Protocol::Udp).await;
+    one.voice.talk();
+    let heard = two.voice.listen().await;
+    assert!(heard.voices.is_empty(), "{heard:?}");
+
+    set_mute(&service, &admin, "user_1", false).await;
+    sleep(MOMENT).await;
+    let heard = two.voice.listen().await;
+    let voices: usize = heard.voices.values().sum();
+    assert!(voices >= 20, "{heard:?}");
+    // What nobody has heard is not missing, or browsers would wait for it.
+    assert_eq!(heard.largest_gap, 1);
+}
+
+#[tokio::test]
+async fn someone_can_be_heard_again_at_the_moment_when_a_mute_ends() {
+    let service = Service::start("voice_mute_ends", CONFIG).await;
+    let cookie = service.new_user("user_1").await;
+    let two = User::enter(&service, b'2', Protocol::Udp).await;
+    let until = Timestamp::now() + SignedDuration::from_secs(3);
+    let update = twominal_lounge::models::User::filter_by_username_lower("user_1").update();
+    let update = update.muted_until(Some(until));
+    update.exec(&mut service.db.clone()).await.unwrap();
+
+    let one = User::enter_from(&service, &cookie, b'1', Protocol::Udp).await;
+    one.voice.talk();
+    let heard = two.voice.listen().await;
+    assert!(Timestamp::now() < until, "this computer is too slow");
+    assert!(heard.voices.is_empty(), "{heard:?}");
+    let left = until.duration_since(Timestamp::now());
+    sleep(Duration::try_from(left).unwrap() + MOMENT).await;
+    let heard = two.voice.listen().await;
+    assert!(heard.voices.values().sum::<usize>() >= 20, "{heard:?}");
 }
 
 /// Two people meet at the entrance and turn their cameras on. A third one comes nearer, and

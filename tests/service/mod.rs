@@ -16,6 +16,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Message, handshake};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use twominal_lounge::admins::Admins;
 use twominal_lounge::config::Config;
 use twominal_lounge::models::User;
 use twominal_lounge::voice::Voice;
@@ -50,6 +51,7 @@ impl Service {
     async fn on(database: TestDatabase, settings: String) -> Self {
         let config = Config::parse(&format!("{}{settings}", database.config())).unwrap();
         let db = database::open(&config.database).await.unwrap();
+        let admins = Admins::find(&db, &config.admins).await.unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let voice = Voice::reserve(&config).await.unwrap();
@@ -60,7 +62,7 @@ impl Service {
             let relay = voice.commands();
             async move {
                 tokio::select! {
-                    result = web::serve(listener, &config, db, is_up, relay) => result.unwrap(),
+                    result = web::serve(listener, &config, db, admins, is_up, relay) => result.unwrap(),
                     never = voice.run() => never,
                 }
             }
@@ -78,8 +80,15 @@ impl Service {
 
     /// Stops the service and starts it again with the same database.
     pub async fn restart(self) -> Self {
+        let settings = self.settings.clone();
+        self.restart_with(&settings).await
+    }
+
+    /// The same with other settings in the config file. Admins need this, because they have to sign
+    /// up before they are in the list.
+    pub async fn restart_with(self, settings: &str) -> Self {
         self.task.abort();
-        Self::on(self.database, self.settings).await
+        Self::on(self.database, settings.to_owned()).await
     }
 
     pub async fn get(&self, path: &str) -> Response {

@@ -16,7 +16,7 @@ export interface Said {
 export type Delivery = Said &
   ({ chat: 'lounge' | 'nearby' } | { chat: 'direct'; /** The other one of the two. */ with: string })
 
-/** A lounge or direct message that its author has deleted (CHT-6). */
+/** A lounge or direct message that its author or an admin has deleted (CHT-6, MOD-4). */
 export interface Deletion {
   id: number
   is_direct: boolean
@@ -153,10 +153,10 @@ export class Log {
     if (!problem) this.draft = ''
   }
 
-  /** Deletes a message of the user for everyone (CHT-6). */
-  async delete(id: number) {
+  /** Deletes a message for everyone. Only admins can do that with those of others (CHT-6, MOD-4). */
+  async delete(id: number, isOwn: boolean) {
     this.problem = ''
-    const { problem } = await post('/chat/delete', { id })
+    const { problem } = await post(isOwn ? '/chat/delete' : '/admin/delete-message', { id })
     // As for a new message, this app hears about it with everyone else.
     this.problem = problem
   }
@@ -252,7 +252,7 @@ export class Chat {
     }
   }
 
-  /** Takes away a message that its author has deleted (CHT-6). */
+  /** Takes away a message that its author or an admin has deleted (CHT-6, MOD-4). */
   remove({ id, is_direct }: Deletion) {
     this.#deleted.add(id)
     if (!is_direct) return this.#lounge.remove(id)

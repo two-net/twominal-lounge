@@ -137,6 +137,10 @@ async fn people_and_messages_can_be_reported_and_nobody_else_hears_of_it() {
         .map(|report| {
             assert_eq!((report.reporter_id, report.reported_id), (2, 1));
             assert_eq!(report.outcome, None);
+            let copied = report.message_text.as_deref();
+            let original = [("rude to all", to_all), ("rude to two", to_two)];
+            let original = original.iter().find(|(text, _)| Some(*text) == copied);
+            assert_eq!(report.message_id, original.map(|(_, id)| *id));
             let [note, text] = [&report.note, &report.message_text].map(Option::as_deref);
             (report.reason, note, text)
         })

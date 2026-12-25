@@ -17,6 +17,7 @@ use tokio::sync::{Semaphore, broadcast};
 use tokio::task::spawn_blocking;
 use tokio_postgres::error::SqlState;
 
+use crate::admins::Admins;
 use crate::cleanup::days_before;
 use crate::config::{Config, is_username};
 use crate::database::has_code;
@@ -152,8 +153,18 @@ struct PetChoice {
     name: Option<String>,
 }
 
-/// Why someone cannot do something with an account, in the chat or with a report, ready to show to
-/// them.
+/// Everything about a user that matters when they enter the lounge.
+pub struct Arrival {
+    pub user: User,
+    /// How they appear, and all pets that they have ever had out. Empty until they have been
+    /// through the steps before the first visit (ACC-5).
+    pub appearance: Option<(Appearance, Vec<NamedPet>)>,
+    /// See [`Accounts::blocks`].
+    pub blocks: HashMap<u64, String>,
+}
+
+/// Why someone cannot do something with an account, in the chat, with a report or as an admin,
+/// ready to show to them.
 #[derive(Debug)]
 pub enum Refusal {
     InvalidUsername,
@@ -185,6 +196,20 @@ pub enum Refusal {
     Blocked,
     NobodyNearby,
     NotInLounge,
+    /// From someone who cannot enter the lounge now either. The app shows until when.
+    Banned,
+    /// From someone who wants to do what only admins can.
+    NotAdmin,
+    /// Everything from here on is only for admins. This is about someone who is one too.
+    IsAdmin,
+    /// About someone else, unlike [`Refusal::NotInLounge`].
+    NotHere,
+    UnknownReport,
+    /// About a message of anyone, unlike [`Refusal::UnknownMessage`].
+    AlreadyGone,
+    NoPetName,
+    InvalidOutcome,
+    InvalidLength,
     /// Not their fault. The reason is only for the log.
     Database(toasty::Error),
 }
@@ -235,6 +260,18 @@ impl Display for Refusal {
             // Someone can be near all the same, so this must not say anything else.
             Self::NobodyNearby => "You are connected to nobody now, so nobody would get this.",
             Self::NotInLounge => "You are not in the lounge.",
+            Self::Banned => "An admin has banned you from the lounge.",
+            Self::NotAdmin => "Only admins can do this.",
+            Self::IsAdmin => {
+                "This person is an admin too. Whoever runs the lounge can take them off the list of \
+                 admins."
+            }
+            Self::NotHere => "This person is not in the lounge now.",
+            Self::UnknownReport => "This report is gone.",
+            Self::AlreadyGone => "This message is gone already.",
+            Self::NoPetName => "This pet has no name any more.",
+            Self::InvalidOutcome => "An outcome has 1 to 500 characters.",
+            Self::InvalidLength => "This cannot last that long.",
             Self::Database(_) => "The lounge has a problem. Try again later.",
         })
     }
@@ -250,6 +287,7 @@ impl From<toasty::Error> for Refusal {
 
 pub struct Accounts {
     db: Db,
+    admins: Admins,
     session_days: u32,
     /// By user ID.
     wrong_passwords: Limit<u64>,
@@ -263,10 +301,11 @@ pub struct Accounts {
 }
 
 impl Accounts {
-    pub fn new(db: Db, config: &Config) -> Self {
+    pub fn new(db: Db, config: &Config, admins: Admins) -> Self {
         let cores = available_parallelism().map_or(1, usize::from);
         Self {
             db,
+            admins,
             session_days: config.session.days,
             wrong_passwords: Limit::new(MAX_WRONG_PASSWORDS, Duration::from_secs(60)),
             wrong_codes: Limit::new(MAX_WRONG_CODES, Duration::from_secs(60)),
@@ -274,6 +313,10 @@ impl Accounts {
             hashing: Arc::new(Semaphore::new(cores)),
             sign_outs: broadcast::Sender::new(SIGN_OUT_BACKLOG),
         }
+    }
+
+    pub fn admins(&self) -> &Admins {
+        &self.admins
     }
 
     /// Creates an account and signs the device in to it.
@@ -288,7 +331,9 @@ impl Accounts {
             return Err(Refusal::InvalidUsername);
         }
         check_password(&password)?;
-        if self.find(username).await?.is_some() {
+        // The same answer for the name of an admin who has no account, or it would tell who the
+        // admins are.
+        if self.admins.has_listed(username) || self.find(username).await?.is_some() {
             return Err(Refusal::UsernameTaken);
         }
 
@@ -518,6 +563,20 @@ impl Accounts {
         let pets: Vec<_> = pets.into_iter().map(NamedPet::from).collect();
         let pet = out.map(|index| pets[index].clone());
         Ok(Some((Appearance { look, pet }, pets)))
+    }
+
+    /// Looks up a user who is about to enter, as they are now. There is none if the account has
+    /// been deleted.
+    pub async fn arrival(&self, user_id: u64) -> toasty::Result<Option<Arrival>> {
+        let user = User::filter_by_id(user_id).first();
+        let Some(user) = user.exec(&mut self.db.clone()).await? else {
+            return Ok(None);
+        };
+        Ok(Some(Arrival {
+            appearance: self.appearance(&user).await?,
+            blocks: self.blocks(user_id).await?,
+            user,
+        }))
     }
 
     /// Changes how the user of a device appears to others. Returns who that is, and how they

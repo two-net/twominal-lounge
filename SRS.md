@@ -306,7 +306,7 @@ How to read it:
 - **MOD-1** A user can block another user. The two are then never connected, and they cannot message or attack each other. The blocked person is not told.
 - **MOD-2** A user can report another user or a message, with a reason and an optional note. A reported message is copied into the report. Nearby messages cannot be reported, because they are never stored.
 - **MOD-3** Admins are the usernames listed under `admins` in the config file. The list applies to accounts that exist when the service starts. A listed name that has no account cannot be registered, so nobody can claim an admin's name. A new admin therefore signs up first and is added to the list afterwards.
-- **MOD-4** Admins can read reports, delete messages, clear a pet's name, mute a user for everyone, remove a user from the lounge, and ban a user for a set time or for good.
+- **MOD-4** Admins can read reports, delete messages, clear a pet's name, mute a user for everyone, remove a user from the lounge, and ban a user for a set time or for good. A mute only stops the voice. Admins can end a mute or a ban early, and cannot mute, remove or ban each other. An admin does not see reports about themselves.
 - **MOD-5** Every admin action is logged with who did it, to whom and when.
 
 ## 4. Data
@@ -335,7 +335,7 @@ How to read it:
 | Pet | Owner, kind, name, whether it is out |
 | Message | Sender, recipient or lounge, text, time sent, when a direct message was read, whether a block kept it from the recipient |
 | Block | Who blocked whom |
-| Report | Who reported whom, reason, note, copied message, time, outcome |
+| Report | Who reported whom, reason, note, copied message and the ID of the original, time, outcome |
 
 - **DAT-2** Voice, video, shares, cursors, drawings, nearby messages, positions and fights are never recorded or stored.
 - **DAT-3** Level is worked out from total EXP and is not stored, so the level numbers can change later without touching user data.

@@ -5,7 +5,7 @@
 //! [`crate::live`]. An app that has just entered loads the lounge and the direct messages
 //! after that, so it misses nothing. It can get some twice, and knows them by their IDs.
 //!
-//! The live connection also tells them when someone has deleted a message (CHT-6). What they
+//! The live connection also tells them when someone has deleted a message (CHT-6, MOD-4). What they
 //! load can be from just before that, so they have to remember which ones are gone.
 //!
 //! The web app has the same types in `web/src/chat.svelte.ts`, so change both together.
@@ -79,7 +79,7 @@ pub enum Delivery {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Handed {
     Message(Delivery),
-    /// A direct message is gone (CHT-6).
+    /// A direct message is gone (CHT-6, MOD-4).
     Deleted {
         id: u64,
     },
@@ -166,11 +166,16 @@ impl Chat {
         }
     }
 
-    /// Whose device a request comes from.
+    /// Whose device a request comes from. Someone who is banned from the lounge has no part in what
+    /// people write there either.
     pub async fn user(&self, headers: &HeaderMap) -> Result<User, Refusal> {
         let token = sign_in::token(headers).ok_or(Refusal::SignedOut)?;
         let user = self.accounts.resume(&token).await?;
-        user.ok_or(Refusal::SignedOut)
+        let user = user.ok_or(Refusal::SignedOut)?;
+        match user.ban() {
+            Some(_) => Err(Refusal::Banned),
+            None => Ok(user),
+        }
     }
 
     async fn send(&self, user: User, Draft { to, text }: Draft) -> Result<(), Refusal> {
@@ -365,16 +370,35 @@ impl Chat {
     /// Deletes a message that the user has written, for everyone (CHT-6). Reports have a copy
     /// of their own, which stays.
     async fn delete(&self, user: User, Unwanted { id }: Unwanted) -> Result<(), Refusal> {
-        let mut db = self.db.clone();
         let message = Message::filter_by_id(id)
             .filter(Message::fields().sender_id().eq(user.id))
             .first()
-            .exec(&mut db)
+            .exec(&mut self.db.clone())
             .await?
             .ok_or(Refusal::UnknownMessage)?;
+        self.discard(message).await
+    }
+
+    /// Deletes a message of anyone for everyone, which only admins can do (MOD-4). Returns the name
+    /// of the author.
+    pub async fn delete_any(&self, id: u64) -> Result<String, Refusal> {
+        let message = Message::filter_by_id(id)
+            .include(Message::fields().sender())
+            .first()
+            .exec(&mut self.db.clone())
+            .await?
+            .ok_or(Refusal::AlreadyGone)?;
+        let author = message.sender.get().username.clone();
+        self.discard(message).await?;
+        Ok(author)
+    }
+
+    /// Deletes a message, and tells everyone who has it.
+    async fn discard(&self, message: Message) -> Result<(), Refusal> {
+        let (id, sender_id) = (message.id, message.sender_id);
         let recipient = message.recipient.clone();
         let is_withheld = message.is_withheld == Some(true);
-        message.delete().exec(&mut db).await?;
+        message.delete().exec(&mut self.db.clone()).await?;
 
         match recipient {
             Recipient::Lounge => self.visits.take_back(id),
@@ -382,7 +406,7 @@ impl Chat {
                 if !is_withheld {
                     self.visits.take_back_from(other_id, id);
                 }
-                self.visits.take_back_from(user.id, id);
+                self.visits.take_back_from(sender_id, id);
             }
         }
         Ok(())
@@ -489,7 +513,7 @@ pub async fn delete(
 }
 
 /// An answer that the browser does not keep a copy of.
-fn private(answer: impl Serialize) -> Response {
+pub fn private(answer: impl Serialize) -> Response {
     ([(CACHE_CONTROL, "no-store")], Json(answer)).into_response()
 }
 

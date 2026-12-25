@@ -56,6 +56,7 @@ type ServiceMessage =
   | {
       type: 'welcome'
       username: string
+      is_admin: boolean
       settings: AppSettings
       push_to_talk: boolean
       keys: Keys
@@ -65,6 +66,7 @@ type ServiceMessage =
       progress: Progress
       pets: NamedPet[]
       blocked: string[]
+      muted_until: string | null
       people: (Person & Condition & Spot)[]
       doors: Door[]
       dummies: DummyState[]
@@ -84,9 +86,12 @@ type ServiceMessage =
   | ({ type: 'message' } & Delivery)
   | ({ type: 'deleted' } & Deletion)
   | ({ type: 'marks' } & Marked)
+  | { type: 'muted'; until: string | null }
   | { type: 'first_visit' }
   | { type: 'signed_out' }
   | { type: 'entered_elsewhere' }
+  | { type: 'removed' }
+  | { type: 'banned'; until: string | null }
 
 type Status =
   | 'connecting'
@@ -108,6 +113,10 @@ type Status =
    * (ACC-7).
    */
   | 'entered_elsewhere'
+  /** An admin has removed the user, who can enter again (MOD-4). */
+  | 'removed'
+  /** An admin has banned the user, who cannot enter now (MOD-4). */
+  | 'banned'
 
 /** How near a pet has to be to play with it with a key, in tiles. This has all tiles around. */
 const PLAY_REACH = 1.5
@@ -118,8 +127,12 @@ const DEVICE_CHECK = 'device_check'
 /** The live connection to the service. */
 class Live {
   status = $state<Status>('connecting')
-  /** Set from the first time the app is connected. */
+  /** Set from the first time the app is connected, until the user signs out. */
   username = $state('')
+  /** Whether to show what only admins can do. The service checks it again each time (MOD-3). */
+  isAdmin = $state(false)
+  /** When a ban ends, or `null` if it is for good. It only means something while there is one. */
+  bannedUntil = $state<string | null>(null)
   /** Set from the first time the app is connected. */
   settings = $state.raw<AppSettings>()
   /** The place of the user in line, where 1 is next. Not set once they are in the lounge. */
@@ -279,6 +292,7 @@ class Live {
       case 'welcome':
         this.placeInLine = undefined
         this.username = message.username
+        this.isAdmin = message.is_admin
         this.settings = message.settings
         this.progress = message.progress
         this.people = message.people
@@ -306,6 +320,7 @@ class Live {
         this.status = 'connected'
         this.marks.forget()
         this.voice.open(message.settings.voice)
+        this.voice.setMutedUntil(message.muted_until)
         this.chat.start()
         break
       case 'person':
@@ -376,14 +391,22 @@ class Live {
       case 'deleted':
         this.chat.remove(message)
         break
+      case 'muted':
+        this.voice.setMutedUntil(message.until)
+        break
       case 'signed_out':
       case 'first_visit':
       case 'entered_elsewhere':
+      case 'removed':
+      case 'banned':
         // The service hangs up now, which is not a problem to report.
         this.#socket = undefined
         this.status = message.type
         this.#leaveOthers()
+        if (message.type === 'banned') this.bannedUntil = message.until
         if (message.type === 'signed_out') {
+          this.username = ''
+          this.isAdmin = false
           this.chat.forget()
           // Unlike the theme, only the account keeps these.
           appMotion.use('system')
@@ -451,6 +474,17 @@ class Live {
     this.blocked = new Set(isBlocked ? [...others, username] : others)
     this.chat.followBlock(username)
     return ''
+  }
+
+  /** Signs the device out. If that did not work, this returns what to tell the user. */
+  async signOut(): Promise<string> {
+    try {
+      const response = await fetch('/sign-out', { method: 'POST' })
+      if (response.ok) return ''
+    } catch {
+      // The service did not answer.
+    }
+    return 'You are still signed in, because the lounge did not answer. Try again.'
   }
 
   /** Keeps the user from being away. Call this whenever they do something (STA-1). */

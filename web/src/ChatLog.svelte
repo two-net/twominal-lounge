@@ -53,10 +53,10 @@
   })
 
   /** The message disappears when the service tells everyone. */
-  async function remove(id: number) {
+  async function remove(id: number, isOwn: boolean) {
     if (isDeleting) return
     isDeleting = true
-    await log.delete(id)
+    await log.delete(id, isOwn)
     isDeleting = false
   }
 
@@ -69,6 +69,12 @@
     const date = new Date(sentAt)
     const isToday = date.toDateString() === new Date().toDateString()
     return (isToday ? time : dayAndTime).format(date)
+  }
+
+  /** Which message a button is about, for screen readers. */
+  function describe(username: string, sentAt: string) {
+    const whose = username === live.username ? 'your message' : `the message of ${username}`
+    return `${whose} from ${timeOf(sentAt)}`
   }
 
   /** The window of the desktop app only ever shows the lounge. */
@@ -107,19 +113,23 @@
       <div class="author">
         <p><strong>{username}</strong> <time datetime={sent_at}>{timeOf(sent_at)}</time></p>
         <!-- Nobody stores nearby messages, so there is nothing to delete or to report. -->
-        {#if id !== null && username !== live.username}
-          <button onclick={() => onreport({ username, message: { id, text } })}>
-            Report<span class="for-screen-readers"
-              >{` the message of ${username} from ${timeOf(sent_at)}`}</span
-            >
-          </button>
-        {:else if id !== null}
-          <button
-            aria-expanded={key === opened}
-            onclick={() => (opened = key === opened ? undefined : key)}
-          >
-            Delete<span class="for-screen-readers">{` your message from ${timeOf(sent_at)}`}</span>
-          </button>
+        {#if id !== null}
+          <div class="tools">
+            {#if username !== live.username}
+              <button onclick={() => onreport({ username, message: { id, text } })}>
+                Report<span class="for-screen-readers">{` ${describe(username, sent_at)}`}</span>
+              </button>
+            {/if}
+            <!-- Admins can also delete what others have written (MOD-4). -->
+            {#if username === live.username || live.isAdmin}
+              <button
+                aria-expanded={key === opened}
+                onclick={() => (opened = key === opened ? undefined : key)}
+              >
+                Delete<span class="for-screen-readers">{` ${describe(username, sent_at)}`}</span>
+              </button>
+            {/if}
+          </div>
         {/if}
       </div>
       <!-- Its own direction must not change the order of what is around it. -->
@@ -134,7 +144,7 @@
       {#if id !== null && key === opened}
         <div class="actions" {@attach (element) => element.scrollIntoView({ block: 'nearest' })}>
           <span>You cannot get it back.</span>
-          <button onclick={() => remove(id)}>Delete for everyone</button>
+          <button onclick={() => remove(id, username === live.username)}>Delete for everyone</button>
         </div>
       {/if}
     </div>
@@ -188,6 +198,11 @@
 
   .actions {
     margin-top: 0.25rem;
+  }
+
+  .tools {
+    display: flex;
+    gap: 0.25rem;
   }
 
   /* Smaller than others, because there can be many, but still large enough to hit (ACS-1). */

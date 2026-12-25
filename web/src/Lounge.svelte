@@ -1,4 +1,5 @@
 <script lang="ts">
+  import AdminTools from './AdminTools.svelte'
   import { pets } from './appearance'
   import CameraTiles from './CameraTiles.svelte'
   import ChangeAppearance from './ChangeAppearance.svelte'
@@ -71,6 +72,8 @@
    * it was opened, because the person or the message can go away from there in the meantime.
    */
   let reported = $state.raw<Reported>()
+  /** Set while an admin uses their tools, with the person that this is about, if any (MOD-4). */
+  let moderating = $state.raw<{ username: string }>()
   /** There is only room for one of them beside the map, and the chat wins. */
   let wantsList = $state(false)
   let isListOpen = $derived(wantsList && !chat.isOpen)
@@ -94,13 +97,7 @@
   /** The live connection notices when it worked. */
   async function signOut() {
     problem = ''
-    const failed = 'You are still signed in, because the lounge did not answer. Try again.'
-    try {
-      const response = await fetch('/sign-out', { method: 'POST' })
-      if (!response.ok) problem = failed
-    } catch {
-      problem = failed
-    }
+    problem = await live.signOut()
   }
 
   /** The service then shows the change to everyone, and to this app too. */
@@ -120,8 +117,8 @@
   }
 
   /** The browser has given the focus back by now, unless the button is gone. */
-  function closeReport() {
-    reported = undefined
+  function closeOther() {
+    reported = moderating = undefined
     if (!document.activeElement || document.activeElement === document.body) mapElement.focus()
   }
 
@@ -542,6 +539,7 @@
         onwalk={walkToPerson}
         onmessage={writeTo}
         onreport={(username) => (reported = { username })}
+        onmoderate={(username) => (moderating = { username })}
         onclose={closeList}
       />
     {/if}
@@ -611,6 +609,9 @@
       <button onclick={() => (doing = 'change_avatar')}>Change avatar</button>
       <button onclick={() => (doing = 'change_pet')}>Change pet</button>
       <button onclick={() => (doing = 'settings')}>Settings</button>
+      {#if live.isAdmin}
+        <button onclick={() => (moderating = { username: '' })}>Admin tools</button>
+      {/if}
       <button onclick={signOut}>Sign out</button>
       <button onclick={() => (doing = 'delete_account')}>Delete account</button>
     </div>
@@ -618,7 +619,9 @@
   </div>
 
   {#if reported}
-    <ReportDialog {reported} onclose={closeReport} />
+    <ReportDialog {reported} onclose={closeOther} />
+  {:else if moderating}
+    <AdminTools username={moderating.username} onclose={closeOther} />
   {:else if !doing}
     <News />
   {:else if doing === 'delete_account'}

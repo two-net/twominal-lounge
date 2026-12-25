@@ -57,6 +57,28 @@ These steps are for one Linux server with systemd, Docker and the Docker Compose
 
    Each user who looks at a share gets up to about 3 Mbit/s more, and 0.15 Mbit/s for each thumbnail of another one. A share that nine others look at adds up to 27 Mbit/s. In a full lounge where everyone looks at a share, that is about 600 Mbit/s. Shares need much less while nothing moves in them. The cursors and lines on a share go through the https address, and add about 0.03 Mbit/s to each user for everyone else who points or draws at that moment.
 
+## Choose the admins
+
+Admins read the reports, and can delete messages, clear the names of pets, and mute, remove or ban people. They have an **Admin tools** button in the lounge.
+
+1. Let them sign up in the lounge first.
+
+2. Add their usernames with `sudoedit config.toml`:
+
+   ```toml
+   admins = ["first_admin", "second_admin"]
+   ```
+
+3. Restart the service, which ends all visits for a moment:
+
+   ```sh
+   docker compose restart lounge
+   ```
+
+To take the role away from someone, remove the name and restart the service again. Admins cannot mute, remove or ban each other, so this is also the first step against an admin who misuses the role.
+
+Nobody can sign up with a name that is in the list. The log has a line for each name there that has no account, for example because of a typing mistake.
+
 ## Update
 
 Make a backup first, so that there is a way back:
@@ -81,7 +103,14 @@ sudo journalctl -t twominal-lounge-lounge-1
 sudo journalctl -t twominal-lounge-lounge-1 --since yesterday --grep ERROR
 ```
 
-The log has the starts, the migrations and the errors, each with its time in UTC. It never contains passwords, recovery codes, sign-in tokens or message text.
+The log has the starts, the migrations, the errors and what admins have done, each with its time in UTC. It never contains passwords, recovery codes, sign-in tokens or message text.
+
+Each action of an admin is one line with both usernames, such as `Admin two has banned bob until 2026-08-01T12:00:00Z`. This shows all of them, or only those about one person:
+
+```sh
+sudo journalctl -t twominal-lounge-lounge-1 --grep 'Admin \S+ has'
+sudo journalctl -t twominal-lounge-lounge-1 --grep 'Admin \S+ has .*\bbob\b'
+```
 
 For the other two containers, use `twominal-lounge-database-1` and `twominal-lounge-backup-1`.
 

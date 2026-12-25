@@ -50,7 +50,8 @@ database.password = ""
 # --- People ---
 
 # Usernames that have the admin role, such as ["first_admin", "second_admin"].
-# Sign up first, then add the name here.
+# Sign up first, then add the name here and restart the service. Nobody can sign
+# up with a name that is in this list.
 #admins = []
 
 # Most people in the lounge at once. Everyone else waits in line until someone

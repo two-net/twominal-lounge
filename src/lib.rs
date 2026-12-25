@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod admins;
 pub mod chat;
 pub mod cleanup;
 pub mod combat;

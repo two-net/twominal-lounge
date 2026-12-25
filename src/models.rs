@@ -25,6 +25,10 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use toasty::{Deferred, Embed, Json, Model};
 
+/// When a ban ends that is for good: the start of the year 9999. It is not the latest time that
+/// there is, because PostgreSQL would round that one up to one that nothing can read.
+pub const FOR_GOOD: Timestamp = Timestamp::constant(253_370_764_800, 0);
+
 #[derive(Debug, Model)]
 pub struct User {
     #[key]
@@ -52,7 +56,9 @@ pub struct User {
     #[default(Timestamp::now())]
     pub signed_up_at: Timestamp,
     pub last_visit_at: Option<Timestamp>,
+    /// Can be over already, see [`User::mute`].
     pub muted_until: Option<Timestamp>,
+    /// Can be over already, see [`User::ban`]. It is [`FOR_GOOD`] for one that never ends.
     pub banned_until: Option<Timestamp>,
 
     #[has_many]
@@ -69,6 +75,34 @@ pub struct User {
     pub reports_made: Deferred<Vec<Report>>,
     #[has_many(pair = reported)]
     pub reports_received: Deferred<Vec<Report>>,
+}
+
+impl User {
+    /// Until when nobody hears the user, if an admin has muted them and it is not over (MOD-4).
+    pub fn mute(&self) -> Option<Timestamp> {
+        self.muted_until.filter(|&until| until > Timestamp::now())
+    }
+
+    /// The ban that keeps the user out of the lounge, if there is one and it is not over (MOD-4).
+    pub fn ban(&self) -> Option<Ban> {
+        let until = self.banned_until.filter(|&until| until > Timestamp::now());
+        until.map(Ban::new)
+    }
+}
+
+/// A ban, as the apps are told about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Ban {
+    /// Not set if it is for good.
+    pub until: Option<Timestamp>,
+}
+
+impl Ban {
+    pub fn new(until: Timestamp) -> Self {
+        Self {
+            until: (until < FOR_GOOD).then_some(until),
+        }
+    }
 }
 
 /// How a user appears to everyone in the lounge.
@@ -449,9 +483,12 @@ pub struct Report {
     pub note: Option<String>,
     /// A copy of the reported message, which stays after the original is gone.
     pub message_text: Option<String>,
+    /// The ID of the original, so that an admin can delete it. This is not a relation, because the
+    /// report outlives the message. Empty for reports from before this was stored.
+    pub message_id: Option<u64>,
     #[default(Timestamp::now())]
     pub reported_at: Timestamp,
-    /// Empty until an admin has dealt with the report.
+    /// What has become of it, in the words of an admin. Empty until one has dealt with the report.
     pub outcome: Option<String>,
 }
 

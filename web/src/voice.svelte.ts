@@ -125,6 +125,12 @@ export class Voice {
   isBlocked = $state(false)
   /** What the user should know about the microphone. */
   notice = $state('')
+  /**
+   * Until when an admin has muted the user for everyone, if they have (MOD-4). The microphone stays
+   * off until then, because the service would not pass on anything. Change it with
+   * {@link setMutedUntil}.
+   */
+  mutedUntil = $state<string>()
   /** What the camera shows. It is off on every arrival, and there is none then (VOC-5). */
   camera = $state.raw<MediaStream>()
   /** Whether the browser is asking the user for the camera. */
@@ -208,6 +214,7 @@ export class Voice {
     this.stopShare()
     this.largeShare = undefined
     this.isInterrupted = this.isBlocked = false
+    this.mutedUntil = undefined
     this.notice = this.cameraNotice = this.shareNotice = ''
   }
 
@@ -261,6 +268,18 @@ export class Voice {
     if (username) this.#surroundings.enlarge(username)
   }
 
+  /** An admin has muted the user for everyone. With `null`, that is over. */
+  setMutedUntil(until: string | null) {
+    const wasMuted = !!this.mutedUntil
+    this.mutedUntil = until ?? undefined
+    if (until) {
+      this.mute()
+      this.notice = ''
+    } else if (wasMuted) {
+      this.notice = 'You are not muted by an admin any more.'
+    }
+  }
+
   /** Mutes or unmutes the microphone. The browser asks the user the first time. */
   toggleMicrophone() {
     if (this.isMuted) this.#openMicrophone()
@@ -308,7 +327,7 @@ export class Voice {
   }
 
   #openMicrophone() {
-    if (this.isAsking) return
+    if (this.isAsking || this.mutedUntil) return
     this.notice = ''
     if (this.#microphone) return this.#unmute()
     this.isAsking = true

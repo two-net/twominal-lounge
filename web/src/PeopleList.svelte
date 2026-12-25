@@ -7,13 +7,15 @@
 
   /**
    * Everyone in the lounge, and what the user can do with each of them (MAP-6, VOC-8, MOD-1,
-   * MOD-2).
+   * MOD-2, MOD-4).
    */
-  let { id, onwalk, onmessage, onreport, onclose }: {
+  let { id, onwalk, onmessage, onreport, onmoderate, onclose }: {
     id: string
     onwalk: (username: string) => void
     onmessage: (username: string) => void
     onreport: (username: string) => void
+    /** An admin wants to do something about someone. */
+    onmoderate: (username: string) => void
     onclose: () => void
   } = $props()
 
@@ -199,6 +201,11 @@
                 {live.blocked.has(person.username) ? 'Unblock' : 'Block'} {person.username}
               </button>
               <button onclick={() => onreport(person.username)}>Report {person.username}</button>
+              {#if live.isAdmin}
+                <button onclick={() => onmoderate(person.username)}>
+                  Moderate {person.username}
+                </button>
+              {/if}
               <label>
                 Volume for me
                 <input

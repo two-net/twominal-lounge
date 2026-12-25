@@ -5,6 +5,9 @@ export { expect }
 
 export const PASSWORD = 'correct horse battery staple'
 
+/** The admin of each lounge but the full one. `tests/accessibility.rs` has signed them up. */
+const ADMIN = 'the_admin'
+
 /** The one where only one person fits in. */
 export const FULL_LOUNGE = process.env.FULL_LOUNGE!
 
@@ -24,6 +27,8 @@ interface Tools {
   newPage: () => Promise<Page>
   /** Creates an account, and enters the lounge with it. */
   enter: (name: string, lounge?: string) => Promise<User>
+  /** Enters the lounge as its admin. */
+  enterAsAdmin: () => Promise<User>
 }
 
 export const test = base.extend<Tools>({
@@ -68,26 +73,41 @@ export const test = base.extend<Tools>({
         data: { look, pet: { kind: 'cat', name: 'Miso' } },
       })
       expect(chosen.status()).toBe(204)
-      await page.addInitScript(() => localStorage.setItem('device_check', '"done"'))
-      const start = new Promise<User['start']>((resolve) => {
-        page.on('websocket', (socket) => {
-          socket.on('framereceived', ({ payload }) => {
-            const message = JSON.parse(String(payload))
-            if (message.type !== 'welcome') return
-            resolve(message.people.find((one: { username: string }) => one.username === name))
-          })
-        })
+      return visit(page, name, lounge)
+    })
+  },
+
+  enterAsAdmin: async ({ newPage, baseURL }, use) => {
+    await use(async () => {
+      const page = await newPage()
+      const signedIn = await page.context().request.post(`${baseURL}/sign-in`, {
+        data: { username: ADMIN, password: PASSWORD },
       })
-      await page.goto(lounge)
-      const heard = () => page.evaluate(() => (window as unknown as { heard: string[] }).heard)
-      const user = { name, page, heard }
-      // Whoever has to wait in line does not arrive anywhere yet.
-      const map = page.getByRole('application', { name: /^Map/ })
-      await expect(map.or(page.getByRole('button', { name: 'Leave the line' }))).toBeVisible()
-      return { ...user, start: (await map.isVisible()) ? await start : { x: 0, y: 0 } }
+      expect(signedIn.status()).toBe(200)
+      return visit(page, ADMIN, baseURL!)
     })
   },
 })
+
+/** Opens the lounge with a page that is signed in. */
+async function visit(page: Page, name: string, lounge: string): Promise<User> {
+  await page.addInitScript(() => localStorage.setItem('device_check', '"done"'))
+  const start = new Promise<User['start']>((resolve) => {
+    page.on('websocket', (socket) => {
+      socket.on('framereceived', ({ payload }) => {
+        const message = JSON.parse(String(payload))
+        if (message.type !== 'welcome') return
+        resolve(message.people.find((one: { username: string }) => one.username === name))
+      })
+    })
+  })
+  await page.goto(lounge)
+  const heard = () => page.evaluate(() => (window as unknown as { heard: string[] }).heard)
+  // Whoever has to wait in line does not arrive anywhere yet.
+  const isThere = map(page)
+  await expect(isThere.or(page.getByRole('button', { name: 'Leave the line' }))).toBeVisible()
+  return { name, page, heard, start: (await isThere.isVisible()) ? await start : { x: 0, y: 0 } }
+}
 
 /** A username that no other test has. */
 export function newName(label: string): string {

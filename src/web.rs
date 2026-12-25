@@ -1,5 +1,5 @@
 //! The network port, and what the service answers on it: the web app, signing in,
-//! the live connection, the chat, reports and whether it is up.
+//! the live connection, the chat, reports, what admins do and whether it is up.
 //!
 //! The service speaks plain http. The hosting in front of it provides the https
 //! address, which encrypts the web app and the live connection alike (SEC-1).
@@ -25,6 +25,7 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 use crate::accounts::Accounts;
+use crate::admins::{self, Admins, Desk};
 use crate::chat::{self, Chat};
 use crate::config::{self, Config};
 use crate::database::reason;
@@ -117,10 +118,11 @@ pub async fn serve(
     listener: TcpListener,
     config: &Config,
     db: Db,
+    admins: Admins,
     is_up: watch::Receiver<bool>,
     relay: UnboundedSender<Command>,
 ) -> io::Result<()> {
-    let accounts = Arc::new(Accounts::new(db.clone(), config));
+    let accounts = Arc::new(Accounts::new(db.clone(), config, admins));
     let live = Live::new(accounts.clone(), config, relay);
     let visits = live.visits();
     let router = router(config, db.clone(), is_up, accounts, live);
@@ -144,7 +146,18 @@ fn router(
         live.visits(),
         config,
     ));
-    let reports = Arc::new(Reports::new(db, accounts.clone(), chat.clone()));
+    let reports = Arc::new(Reports::new(db.clone(), accounts.clone(), chat.clone()));
+    let desk = Desk::new(db, accounts.clone(), chat.clone(), live.clone());
+    let desk = Router::new()
+        .route("/reports", post(admins::reports))
+        .route("/outcome", post(admins::close))
+        .route("/person", post(admins::look_up))
+        .route("/delete-message", post(admins::delete_message))
+        .route("/clear-pet-name", post(admins::clear_pet_name))
+        .route("/mute", post(admins::mute))
+        .route("/ban", post(admins::ban))
+        .route("/remove", post(admins::remove))
+        .with_state(Arc::new(desk));
     let chat = Router::new()
         .route("/send", post(chat::send))
         .route("/history", post(chat::history))
@@ -177,6 +190,7 @@ fn router(
         .route("/volumes", post(live::set_volumes).with_state(live))
         .nest("/chat", chat)
         .route("/report", post(reports::send).with_state(reports))
+        .nest("/admin", desk)
         .route("/sign-up", post(sign_in::sign_up))
         .route("/sign-in", post(sign_in::sign_in))
         .route("/sign-out", post(sign_in::sign_out))

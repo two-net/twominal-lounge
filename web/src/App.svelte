@@ -1,4 +1,5 @@
 <script lang="ts">
+  import BannedPage from './BannedPage.svelte'
   import DeviceCheck from './DeviceCheck.svelte'
   import FirstVisit from './FirstVisit.svelte'
   import { keepFocus } from './focus'
@@ -59,6 +60,8 @@
       <FirstVisit />
     {:else if live.status === 'device_check'}
       <DeviceCheck />
+    {:else if live.status === 'banned'}
+      <BannedPage ondeleted={() => (isDeleted = true)} />
     {:else}
       <p role="status" tabindex="-1">
         {#if live.status === 'connecting'}
@@ -78,6 +81,8 @@
         {:else if live.status === 'entered_elsewhere'}
           Your visit here has ended, because your account entered the lounge from another device or
           tab.
+        {:else if live.status === 'removed'}
+          An admin has removed you from the lounge. You can enter again.
         {:else}
           Cannot reach the lounge.
         {/if}
@@ -89,7 +94,7 @@
         your place.
       </p>
       <button onclick={() => live.leaveLine()}>Leave the line</button>
-    {:else if live.status === 'left_line'}
+    {:else if live.status === 'left_line' || live.status === 'removed'}
       <button onclick={() => live.connect()}>Enter the lounge</button>
     {:else if live.status === 'disconnected'}
       <button onclick={() => live.connect()}>Try again</button>

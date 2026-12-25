@@ -29,6 +29,7 @@ export default defineConfig({
       '/volumes': 'http://localhost:8080',
       '/chat': 'http://localhost:8080',
       '/report': 'http://localhost:8080',
+      '/admin': 'http://localhost:8080',
     },
   },
 })

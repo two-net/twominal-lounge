@@ -14,12 +14,13 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::SinkExt;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{self, UnboundedSender};
-use tokio::sync::{RwLock, broadcast, watch};
+use tokio::sync::{OwnedRwLockWriteGuard, RwLock, broadcast, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, sleep_until, timeout};
 
-use crate::accounts::{Accounts, Choice, Refusal, Token, TokenHash};
+use crate::accounts::{Accounts, Arrival, Choice, Refusal, Token, TokenHash};
 use crate::chat::{Delivery, Handed};
 use crate::combat::{Condition, Fighting};
 use crate::config::Config;
@@ -29,11 +30,11 @@ use crate::doors::Door;
 use crate::level::Progress;
 use crate::map::Map;
 use crate::marks::{Action, Change};
-use crate::models::{Appearance, Keys, NamedPet, ReducedMotion, Theme, User, Volumes};
+use crate::models::{Ban, Keys, NamedPet, ReducedMotion, Theme, Volumes};
 use crate::relay::{self, Command};
 use crate::sign_in;
 use crate::training::{DummyState, Training};
-use crate::visits::{Connection, Emote, Hit, Marked, News, Person, Spot, Visits};
+use crate::visits::{Connection, Emote, Ending, Hit, Marked, Newcomer, News, Person, Spot, Visits};
 
 /// Proxies often close a connection that is quiet for 60 seconds.
 const PING_INTERVAL: Duration = Duration::from_secs(25);
@@ -165,6 +166,9 @@ enum ServiceMessage<'a> {
     /// device has missed something, and then replaces everything before it.
     Welcome {
         username: &'a str,
+        /// Whether to show what only admins can do. The service checks it again each time, see
+        /// [`crate::admins`].
+        is_admin: bool,
         settings: AppSettings,
         /// As it was when the device connected. Only its app can have changed it since then,
         /// and knows about it.
@@ -185,6 +189,8 @@ enum ServiceMessage<'a> {
         /// Everyone who the user has blocked, also those who are not here. These are as they were
         /// when the device connected too. Nobody else is told (MOD-1).
         blocked: Vec<&'a str>,
+        /// See [`ServiceMessage::Muted`].
+        muted_until: Option<Timestamp>,
         /// Everyone in the lounge, with the user of this device.
         people: Vec<Person>,
         /// The meeting rooms that are locked. All others are open.
@@ -251,8 +257,8 @@ enum ServiceMessage<'a> {
     /// Someone has written to the user, or the user to someone. Lounge and direct messages
     /// from before a [`ServiceMessage::Welcome`] have to be loaded, see [`crate::chat`].
     Message(Delivery),
-    /// The author of a lounge or direct message has deleted it (CHT-6). The app may not have it,
-    /// or may get it only after this, from what it is loading.
+    /// The author of a lounge or direct message has deleted it, or an admin has (CHT-6, MOD-4).
+    /// The app may not have it, or may get it only after this, from what it is loading.
     Deleted {
         id: u64,
         is_direct: bool,
@@ -266,6 +272,13 @@ enum ServiceMessage<'a> {
         #[serde(flatten)]
         change: &'a Change,
     },
+    /// An admin has muted the user for everyone, or that is over (MOD-4). The service passes on
+    /// nothing from the microphone until then, so the app must not look as if it did. Nobody else
+    /// is told.
+    Muted {
+        /// Not set once the user can be heard again. The app hears of that too.
+        until: Option<Timestamp>,
+    },
     /// The user has to go through the steps before the first visit (ACC-5).
     /// Always the last message.
     FirstVisit,
@@ -274,6 +287,21 @@ enum ServiceMessage<'a> {
     /// The account has entered the lounge from another device, which ends the
     /// visit on this one (ACC-7). Always the last message.
     EnteredElsewhere,
+    /// An admin has removed the user, who can come back (MOD-4). Always the last message.
+    Removed,
+    /// An admin has banned the user, who cannot enter until that is over (MOD-4). Always the last
+    /// message.
+    Banned(Ban),
+}
+
+impl From<Ending> for ServiceMessage<'_> {
+    fn from(why: Ending) -> Self {
+        match why {
+            Ending::EnteredElsewhere => Self::EnteredElsewhere,
+            Ending::Removed => Self::Removed,
+            Ending::Banned(ban) => Self::Banned(ban),
+        }
+    }
 }
 
 /// The settings that the apps need, since they have no config file (CFG-7).
@@ -312,10 +340,10 @@ struct CombatSettings {
 pub struct Live {
     accounts: Arc<Accounts>,
     visits: Arc<Visits>,
-    /// Held while a block is saved and then applied to the visit of the user, and shared by those
-    /// who enter with what the database has. Otherwise, someone who does both at once could enter
-    /// without the block.
-    blocking: Arc<RwLock<()>>,
+    /// Held while a block, an appearance, a mute or a ban is saved and then applied to the visit of
+    /// a user, and shared by those who enter with what the database has. Otherwise, someone who
+    /// enters at that moment could do so without it.
+    changes: Arc<RwLock<()>>,
     settings: AppSettings,
     /// How long someone does nothing until they are away.
     away_after: Duration,
@@ -350,7 +378,7 @@ impl Live {
         Self {
             accounts,
             visits: Arc::new(visits),
-            blocking: Arc::default(),
+            changes: Arc::default(),
             settings,
             away_after: Duration::from_secs(60 * u64::from(config.presence.away_minutes)),
         }
@@ -359,6 +387,12 @@ impl Live {
     /// Who is in the lounge.
     pub fn visits(&self) -> Arc<Visits> {
         self.visits.clone()
+    }
+
+    /// Keeps everyone from entering until something new about a user is saved and applied to their
+    /// visit.
+    pub async fn changing(&self) -> OwnedRwLockWriteGuard<()> {
+        self.changes.clone().write_owned().await
     }
 
     /// Whether a sign-in has ended while its device was connected.
@@ -383,11 +417,14 @@ pub async fn change_appearance(
     let Some(token) = sign_in::token(&headers) else {
         return Refusal::SignedOut.into_response();
     };
-    match live.accounts.set_appearance(&token, choice).await {
-        Ok((user_id, appearance)) => {
-            live.visits.change(user_id, appearance);
-            StatusCode::NO_CONTENT.into_response()
-        }
+    // On its own, so that it does not end halfway if the app hangs up.
+    let change = tokio::spawn(async move {
+        let _guard = live.changing().await;
+        let changed = live.accounts.set_appearance(&token, choice).await;
+        changed.map(|(user_id, appearance)| live.visits.change(user_id, appearance))
+    });
+    match change.await.expect("changing an appearance has no fault") {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(refusal) => refusal.into_response(),
     }
 }
@@ -426,7 +463,7 @@ pub async fn set_block(
     };
     // On its own, so that it does not end halfway if the app hangs up.
     let change = tokio::spawn(async move {
-        let _guard = live.blocking.write().await;
+        let _guard = live.changing().await;
         let ids = live.accounts.set_block(&token, &username, is_blocked).await;
         ids.map(|(user_id, other_id)| live.visits.set_block(user_id, other_id, is_blocked))
     });
@@ -541,19 +578,9 @@ pub async fn connect(
             let _ = say_goodbye(&mut socket, &ServiceMessage::SignedOut).await;
         });
     };
-    let appearance = match live.accounts.appearance(&user).await {
-        Ok(appearance) => appearance,
-        Err(error) => return Refusal::from(error).into_response(),
-    };
     let cookie = sign_in::keep(&token);
-    let connection = upgrade.on_upgrade(move |mut socket| async move {
-        let _ = match appearance {
-            Some((appearance, pets)) => {
-                let arrival = (user, appearance, pets);
-                run(socket, live, token, arrival, sign_outs).await
-            }
-            None => say_goodbye(&mut socket, &ServiceMessage::FirstVisit).await,
-        };
+    let connection = upgrade.on_upgrade(move |socket| async move {
+        let _ = run(socket, live, token, user.id, sign_outs).await;
     });
     ([cookie], connection).into_response()
 }
@@ -563,35 +590,60 @@ async fn run(
     mut socket: WebSocket,
     live: Live,
     token: Token,
-    (user, appearance, pets): (User, Appearance, Vec<NamedPet>),
+    user_id: u64,
     mut sign_outs: broadcast::Receiver<TokenHash>,
 ) -> Result<(), axum::Error> {
-    let username = user.username.clone();
-    let exp = user.total_exp;
-    let do_not_disturb = user.settings.0.do_not_disturb;
     // Only now, because the app decides how long it takes to get here.
-    let guard = live.blocking.read().await;
-    let blocks = match live.accounts.blocks(user.id).await {
-        Ok(blocks) => blocks,
+    let guard = live.changes.read().await;
+    let arrival = match live.accounts.arrival(user_id).await {
+        Ok(arrival) => arrival,
         Err(error) => {
-            tracing::error!("Cannot look up blocks: {}", reason(&error));
+            tracing::error!("Cannot look up who enters: {}", reason(&error));
             // The app says that the connection is lost, and offers to try again.
             return Ok(());
         }
     };
-    let blocked = blocks.keys().copied().collect();
-    let visit = live
-        .visits
-        .enter(user.id, username, appearance, exp, do_not_disturb, blocked);
+    let arrival = match arrival {
+        // The account has been deleted since the last look-up.
+        None => Err(ServiceMessage::SignedOut),
+        Some(Arrival {
+            user,
+            appearance,
+            blocks,
+        }) => match (user.ban(), appearance) {
+            (Some(ban), _) => Err(ServiceMessage::Banned(ban)),
+            (None, None) => Err(ServiceMessage::FirstVisit),
+            (None, Some((appearance, pets))) => Ok((user, appearance, pets, blocks)),
+        },
+    };
+    let (user, appearance, pets, blocks) = match arrival {
+        Ok(arrival) => arrival,
+        Err(why) => {
+            drop(guard);
+            return say_goodbye(&mut socket, &why).await;
+        }
+    };
+    let newcomer = Newcomer {
+        username: user.username.clone(),
+        appearance,
+        stored_exp: user.total_exp,
+        do_not_disturb: user.settings.0.do_not_disturb,
+        blocks: blocks.keys().copied().collect(),
+        muted_until: user.mute(),
+    };
+    let visit = live.visits.enter(user.id, newcomer);
     drop(guard);
+    let is_admin = live.accounts.admins().has(user.id);
     let mut place_in_line = visit.place_in_line();
     let mut progress = visit.progress();
     let mut connected = visit.connected();
+    let mut muted_until = visit.muted_until();
     let mut messages = visit.messages();
     let (voice, mut voice_events) = mpsc::unbounded_channel();
     // Tells the app where the user is. From the lounge, there are news after that.
     let arrive = |place_in_line: &mut watch::Receiver<Option<usize>>,
-                  progress: &mut watch::Receiver<Progress>| {
+                  progress: &mut watch::Receiver<Progress>,
+                  muted_until: &mut watch::Receiver<Option<Timestamp>>| {
         // On a line of its own, because this stays locked for as long as it is
         // borrowed, and `watch` waits for those who change it.
         let place = *place_in_line.borrow_and_update();
@@ -601,8 +653,10 @@ async fn run(
         let (people, doors, news) = live.visits.watch();
         // Only now, because the news do not have this.
         let progress = *progress.borrow_and_update();
+        let muted_until = *muted_until.borrow_and_update();
         let welcome = ServiceMessage::Welcome {
             username: &user.username,
+            is_admin,
             settings: live.settings,
             push_to_talk: user.settings.0.push_to_talk,
             keys: &user.settings.0.keys,
@@ -612,13 +666,14 @@ async fn run(
             progress,
             pets: &pets,
             blocked: blocks.values().map(String::as_str).collect(),
+            muted_until: muted_until.filter(|&until| until > Timestamp::now()),
             people,
             doors,
             dummies: live.visits.dummies(),
         };
         (welcome, Some(news))
     };
-    let (message, mut news) = arrive(&mut place_in_line, &mut progress);
+    let (message, mut news) = arrive(&mut place_in_line, &mut progress, &mut muted_until);
     send(&mut socket, &message).await?;
     let mut marks = visit.marks();
 
@@ -633,9 +688,12 @@ async fn run(
     let mut away_at = Some(Instant::now() + live.away_after);
     // Set while there are news that wait for more.
     let mut send_news_at: Option<Instant> = None;
+    // Set while an admin has muted the user.
+    let mut unmute_at = end_of(user.mute());
     let why = loop {
         let news_time = send_news_at.unwrap_or_else(Instant::now);
         let away_time = away_at.unwrap_or_else(Instant::now);
+        let unmute_time = unmute_at.unwrap_or_else(Instant::now);
         let is_signed_out = tokio::select! {
             message = socket.recv() => match message {
                 Some(message) => {
@@ -693,7 +751,7 @@ async fn run(
             },
             Ok(()) = place_in_line.changed() => {
                 let message;
-                (message, news) = arrive(&mut place_in_line, &mut progress);
+                (message, news) = arrive(&mut place_in_line, &mut progress, &mut muted_until);
                 if news.is_some() {
                     // These can be here already, but the app only takes them after the welcome.
                     connected.mark_changed();
@@ -720,7 +778,7 @@ async fn run(
                     // There were too many at once, so start over.
                     Err(_) => {
                         let message;
-                        (message, news) = arrive(&mut place_in_line, &mut progress);
+                        (message, news) = arrive(&mut place_in_line, &mut progress, &mut muted_until);
                         // The app has forgotten these too.
                         connected.mark_changed();
                         marks = visit.marks();
@@ -738,7 +796,7 @@ async fn run(
                     // As above. The app then loads all but the nearby messages again.
                     Err(_) => {
                         let message;
-                        (message, news) = arrive(&mut place_in_line, &mut progress);
+                        (message, news) = arrive(&mut place_in_line, &mut progress, &mut muted_until);
                         connected.mark_changed();
                         marks = visit.marks();
                         message
@@ -755,6 +813,18 @@ async fn run(
             Ok(()) = progress.changed() => {
                 let latest = *progress.borrow_and_update();
                 send(&mut socket, &ServiceMessage::Progress(latest)).await?;
+                false
+            }
+            Ok(()) = muted_until.changed() => {
+                let until = *muted_until.borrow_and_update();
+                unmute_at = end_of(until);
+                send(&mut socket, &ServiceMessage::Muted { until }).await?;
+                false
+            }
+            // The relay has the same time, and passes on the voice again by itself.
+            () = sleep_until(unmute_time), if unmute_at.is_some() => {
+                unmute_at = None;
+                send(&mut socket, &ServiceMessage::Muted { until: None }).await?;
                 false
             }
             marked = marks.recv() => {
@@ -794,7 +864,7 @@ async fn run(
                 false
             }
             _ = renewals.tick() => live.has_ended(&token).await,
-            () = visit.ended() => break ServiceMessage::EnteredElsewhere,
+            why = visit.ended() => break why.into(),
         };
         if is_signed_out {
             break ServiceMessage::SignedOut;
@@ -803,6 +873,12 @@ async fn run(
     // Nobody stays in the lounge while the app takes its time to hang up.
     drop(visit);
     say_goodbye(&mut socket, &why).await
+}
+
+/// When a mute ends, if there is one and it is not over.
+fn end_of(until: Option<Timestamp>) -> Option<Instant> {
+    let left = until?.duration_since(Timestamp::now());
+    Some(Instant::now() + Duration::try_from(left).ok()?)
 }
 
 /// Waits for the next news from the lounge. Someone in line does not get any.

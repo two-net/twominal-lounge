@@ -13,6 +13,17 @@ use tokio::task::spawn_blocking;
 /// How many checks run at once. Each one has a lounge for itself.
 const LOUNGES: usize = 4;
 
+/// The same name as in `tests/browser/lounge.ts`.
+const ADMIN: &str = "the_admin";
+
+/// A lounge with an admin, who has to sign up before they are in the list.
+async fn lounge(number: usize) -> Service {
+    let service = Service::start(&format!("accessibility_{number}"), "").await;
+    service.new_user(ADMIN).await;
+    let settings = format!("admins = ['{ADMIN}']");
+    service.restart_with(&settings).await
+}
+
 fn pnpm(args: &[&str], variables: &[(&str, String)]) {
     // On Windows, pnpm is a script, which only the command prompt can start.
     let mut command = if cfg!(windows) {
@@ -35,8 +46,7 @@ fn pnpm(args: &[&str], variables: &[(&str, String)]) {
 
 #[tokio::test]
 async fn everything_outside_the_map_is_accessible() {
-    let names = (0..LOUNGES).map(|number| format!("accessibility_{number}"));
-    let lounges = join_all(names.map(async |name| Service::start(&name, "").await)).await;
+    let lounges = join_all((0..LOUNGES).map(lounge)).await;
     let full = Service::start("accessibility_line", "lounge.capacity = 1").await;
     let address = |service: &Service| format!("http://{}", service.address);
     let addresses: Vec<_> = lounges.iter().map(address).collect();

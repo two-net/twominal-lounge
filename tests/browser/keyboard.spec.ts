@@ -240,6 +240,73 @@ test('reporting a person and a message', async ({ enter }) => {
   await expectFocus(page, 'after closing a report about a message that is gone')
 })
 
+test('acting on a report and a person as an admin', async ({ enter, enterAsAdmin }) => {
+  const others = [await enter('first'), await enter('second')]
+  const [first, second] = others as [(typeof others)[0], (typeof others)[0]]
+  for (const [{ page }, { name }] of [
+    [first, second],
+    [second, first],
+  ] as const) {
+    const report = { about: 'person', username: name, reason: 'spam', note: 'All day' }
+    const sent = await page.context().request.post('/report', { data: report })
+    expect(sent.status()).toBe(204)
+  }
+  const { page, heard } = await enterAsAdmin()
+  await press(page, 'Admin tools')
+  await expect(page.getByRole('article', { name: `Spam or scam: ${first.name}` })).toBeVisible()
+  await tabThrough(page, 'Admin tools')
+
+  // The report goes away with its button, so the focus moves on to the next one.
+  const latest = page.getByRole('article', { name: `Spam or scam: ${first.name}` })
+  await latest.getByLabel('Outcome').focus()
+  await page.keyboard.type('Talked to them')
+  await press(page, 'Close the report')
+  const told = `You have recorded the outcome of the report about ${first.name}.`
+  await expect.poll(heard).toContain(told)
+  await expect(latest).toBeHidden()
+  await expect(page.getByRole('heading', { name: `Spam or scam: ${second.name}` })).toBeFocused()
+
+  await press(page, `Moderate ${second.name}`)
+  await expect(page.getByRole('button', { name: 'Find a person' })).toBeFocused()
+  await expect(page.getByRole('heading', { name: second.name, exact: true })).toBeVisible()
+  await tabThrough(page, 'Tools for a person')
+  await press(page, 'Remove from the lounge')
+  await press(page, `Remove ${second.name} now`)
+  await expect.poll(heard).toContain(`You have removed ${second.name} from the lounge.`)
+  await expect(page.getByRole('heading', { name: second.name, exact: true })).toBeFocused()
+  await expect(second.page.getByText(/^An admin has removed you/)).toBeFocused()
+  await second.page.keyboard.press('Tab')
+  await second.page.keyboard.press('Enter')
+  await expect(map(second.page)).toBeFocused()
+
+  // It also opens from the people list, and gives the focus back there.
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('button', { name: 'Admin tools' })).toBeFocused()
+  await press(page, /^People/)
+  await page.getByRole('button', { name: first.name }).first().focus()
+  await page.keyboard.press('Enter')
+  await press(page, `Moderate ${first.name}`)
+  await press(page, `Mute ${first.name} for everyone`)
+  await expect
+    .poll(() => first.heard())
+    .toContainEqual(expect.stringMatching(/^An admin has muted you for everyone until /))
+  await first.page.keyboard.press('m')
+  await expect(first.page.getByRole('button', { name: 'Muted by an admin' })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('button', { name: `Moderate ${first.name}` })).toBeFocused()
+
+  // Admins can delete what others have written.
+  await first.page.getByRole('button', { name: /^Chat/ }).click()
+  await first.page.getByLabel('Your message').fill('Something rude')
+  await first.page.getByLabel('Your message').press('Enter')
+  await page.keyboard.press('Escape')
+  await press(page, /^Chat/)
+  await press(page, `Delete the message of ${first.name}`)
+  await press(page, 'Delete for everyone')
+  await expect(first.page.getByRole('log').getByText('Something rude')).toBeHidden()
+  await expectFocus(page, 'after deleting the message of someone else')
+})
+
 test('pointing and drawing on a share', async ({ enter }) => {
   const other = await enter('other')
   const user = await enter('someone')

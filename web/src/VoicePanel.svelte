@@ -4,6 +4,7 @@
   import { isTextField, keyName } from './keys'
   import { appKeys } from './keys.svelte'
   import { live } from './live.svelte'
+  import { describeEnd } from './time'
 
   /** The microphone, the camera, sharing, and who can hear and see the user. */
 
@@ -71,7 +72,7 @@
   })
 
   $effect(() => {
-    if (elsewhere.isWatched) untrack(() => voice.prepare())
+    if (elsewhere.isWatched && !voice.mutedUntil) untrack(() => voice.prepare())
   })
 
   /** The app does not always lose the focus when it is hidden, but the key is gone (PTT-6). */
@@ -95,7 +96,7 @@
   <button
     class={{ indicator: voice.isPushToTalk }}
     disabled={voice.isPushToTalk}
-    aria-disabled={voice.isAsking}
+    aria-disabled={voice.isAsking || !!voice.mutedUntil}
     aria-keyshortcuts={voice.isPushToTalk || muteKey.length > 1 ? undefined : muteKey}
     onclick={() => voice.toggleMicrophone()}
   >
@@ -104,7 +105,9 @@
       <path d="M3 7.5a5 5 0 0 0 10 0M8 12.5V15" />
       {#if voice.isMuted}<path class="gap" d="M2 2l12 12" /><path d="M2 2l12 12" />{/if}
     </svg>
-    {#if voice.isPushToTalk}
+    {#if voice.mutedUntil}
+      Muted by an admin
+    {:else if voice.isPushToTalk}
       <span class="either">
         <span class={{ hidden: !voice.isMuted }}>
           Hold {appKeys.label('push_to_talk_key')} to talk
@@ -135,6 +138,9 @@
   </button>
   <p role="status">
     {#if voice.isInterrupted}Voice and video are interrupted. Connecting again…{/if}
+    {#if voice.mutedUntil}
+      An admin has muted you for everyone {describeEnd(voice.mutedUntil)}.
+    {/if}
     {#if voice.isBlocked}Click anywhere or press a key to hear others.{/if}
     {voice.notice}
     {voice.cameraNotice}

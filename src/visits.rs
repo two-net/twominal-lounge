@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::mem;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
@@ -32,7 +32,7 @@ use crate::doors::Door;
 use crate::level::Progress;
 use crate::map::{AreaKind, Facing, Map, Tile};
 use crate::marks::{self, Action, Board, Change, Guest};
-use crate::models::Appearance;
+use crate::models::{Appearance, Ban, PetKind};
 use crate::relay::{self, Command};
 use crate::training::{Dummy, DummyState, Ledger, Training};
 
@@ -221,7 +221,7 @@ pub enum News {
         author: u64,
         said: Said,
     },
-    /// A message to everyone is gone (CHT-6).
+    /// A message to everyone is gone (CHT-6, MOD-4).
     Deleted {
         id: u64,
     },
@@ -246,6 +246,55 @@ pub struct Marked {
     /// The username of the one who shares it.
     pub sharer: String,
     pub change: Arc<Change>,
+}
+
+/// Someone who begins a visit, and what the database has about them.
+pub struct Newcomer {
+    pub username: String,
+    pub appearance: Appearance,
+    /// This can be a bit old, see [`crate::training`].
+    pub stored_exp: u64,
+    pub do_not_disturb: bool,
+    /// Those who they have blocked, by user ID.
+    pub blocks: HashSet<u64>,
+    /// Until when nobody hears them, if an admin has muted them.
+    pub muted_until: Option<Timestamp>,
+}
+
+/// Where in the service someone is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Whereabouts {
+    InLounge,
+    InLine,
+}
+
+/// Why a visit has ended although the device is still there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    /// The account has entered from another device (ACC-7).
+    EnteredElsewhere,
+    /// An admin has removed the user, who can come back (MOD-4).
+    Removed,
+    /// An admin has banned the user (MOD-4).
+    Banned(Ban),
+}
+
+/// Tells a visit that it has ended. Each visit has one of its own, which also tells it apart from
+/// the others of the same account.
+#[derive(Default)]
+struct End {
+    notify: Notify,
+    why: OnceLock<Ending>,
+}
+
+impl End {
+    /// This also reaches a visit that is not waiting for it right now.
+    fn tell(&self, why: Ending) {
+        // It only ends once, and the first reason is the right one.
+        let _ = self.why.set(why);
+        self.notify.notify_one();
+    }
 }
 
 pub struct Visits {
@@ -300,12 +349,13 @@ struct Arrival {
     progress: watch::Sender<Progress>,
     /// Tells the visit who the user is connected to.
     connected: watch::Sender<Vec<Connection>>,
+    /// Until when nobody hears the user, if an admin has muted them. This also tells the visit.
+    muted_until: watch::Sender<Option<Timestamp>>,
     /// Hands nearby and direct messages to the visit.
     messages: broadcast::Sender<Handed>,
     /// Hands the cursors and lines on shares to the visit.
     marks: broadcast::Sender<Marked>,
-    /// Tells the visit that it has ended.
-    end: Arc<Notify>,
+    end: Arc<End>,
 }
 
 /// What an account has while it is in the lounge.
@@ -328,6 +378,8 @@ struct Place {
     progress: watch::Sender<Progress>,
     /// Tells the visit about those the user is connected to.
     connected: watch::Sender<Vec<Connection>>,
+    /// Until when nobody hears the user, if an admin has muted them. This also tells the visit.
+    muted_until: watch::Sender<Option<Timestamp>>,
     /// Hands nearby and direct messages to the visit.
     messages: broadcast::Sender<Handed>,
     /// Hands the cursors and lines on shares to the visit.
@@ -354,8 +406,7 @@ struct Place {
     recent_switches: Recent,
     /// When their app may ask for another connection for voice.
     voice_ready_at: Instant,
-    /// Tells the visit that it has ended.
-    end: Arc<Notify>,
+    end: Arc<End>,
 }
 
 impl Place {
@@ -431,22 +482,22 @@ impl Visits {
     /// one already, that one ends at this moment, even if its device takes a while to
     /// notice, and the new one takes over its place in the lounge or in line.
     ///
-    /// Whoever begins a visit is not away. `stored_exp` is what the database has for them, and
-    /// that can be a bit old. `blocks` are those who they have blocked, and has to be up to date.
-    pub fn enter(
-        &self,
-        user_id: u64,
-        username: String,
-        appearance: Appearance,
-        stored_exp: u64,
-        do_not_disturb: bool,
-        blocks: HashSet<u64>,
-    ) -> Visit<'_> {
-        let end = Arc::new(Notify::new());
+    /// Whoever begins a visit is not away. Everything about them but the EXP has to be up to date.
+    pub fn enter(&self, user_id: u64, newcomer: Newcomer) -> Visit<'_> {
+        let Newcomer {
+            username,
+            appearance,
+            stored_exp,
+            do_not_disturb,
+            blocks,
+            muted_until,
+        } = newcomer;
+        let end = Arc::new(End::default());
         let (sender, place_in_line) = watch::channel(None);
         let progress = self.training.levels.progress(stored_exp);
         let (progress_sender, progress) = watch::channel(progress);
         let (connected_sender, connected) = watch::channel(Vec::new());
+        let (muted_sender, muted_until) = watch::channel(muted_until);
         let messages = broadcast::Sender::new(MESSAGE_BACKLOG);
         let marks = broadcast::Sender::new(MARK_BACKLOG);
         let arrival = Arrival {
@@ -462,6 +513,7 @@ impl Visits {
             place_in_line: sender,
             progress: progress_sender,
             connected: connected_sender,
+            muted_until: muted_sender,
             messages: messages.clone(),
             marks: marks.clone(),
             end: end.clone(),
@@ -475,7 +527,7 @@ impl Visits {
             .find(|other| other.user_id == user_id)
         {
             let last = mem::replace(waiting, arrival);
-            last.end.notify_one();
+            last.end.tell(Ending::EnteredElsewhere);
         } else {
             current.line.push_back(arrival);
         }
@@ -487,10 +539,46 @@ impl Visits {
             place_in_line,
             progress,
             connected,
+            muted_until,
             messages,
             marks,
             end,
         }
+    }
+
+    /// Ends the visit of someone at this moment, in the lounge or in line, whatever their device
+    /// does. Returns whether there was one.
+    pub fn remove(&self, user_id: u64, why: Ending) -> bool {
+        let mut current = self.current.lock().unwrap();
+        let place = current.people.get(&user_id).map(|place| &place.end);
+        let waiting = || current.line.iter().find(|other| other.user_id == user_id);
+        let end = place.or_else(|| Some(&waiting()?.end));
+        let Some(end) = end.cloned() else {
+            return false;
+        };
+        end.tell(why);
+        self.leave(&mut current, user_id, &end);
+        true
+    }
+
+    /// Takes a visit out of the lounge or the line, unless it belongs to another device by now, and
+    /// tells everyone.
+    fn leave(&self, current: &mut Current, user_id: u64, end: &Arc<End>) {
+        let place = current.people.get(&user_id);
+        if place.is_some_and(|place| Arc::ptr_eq(&place.end, end))
+            && let Some(Place { person, .. }) = current.people.remove(&user_id)
+        {
+            let Person { username, spot, .. } = person;
+            self.announce(News::Left {
+                username: username.clone(),
+            });
+            self.tidy_up(current, &username, spot.tile);
+            self.tell_relay(Command::Leave { user_id });
+        }
+        let line = &mut current.line;
+        line.retain(|arrival| !Arc::ptr_eq(&arrival.end, end));
+        self.let_in(current);
+        self.reconnect(current);
     }
 
     /// Lets in as many from the line as there is room for, and tells the others their
@@ -546,6 +634,7 @@ impl Visits {
             share: None,
             progress: arrival.progress,
             connected: arrival.connected,
+            muted_until: arrival.muted_until,
             messages: arrival.messages,
             marks: arrival.marks,
             ready_at: now,
@@ -560,13 +649,13 @@ impl Visits {
             voice_ready_at: now,
             end: arrival.end,
         };
-        let last = current.people.insert(arrival.user_id, place);
+        let user_id = arrival.user_id;
+        let muted_until = *place.muted_until.borrow();
+        let last = current.people.insert(user_id, place);
         self.announce(News::Person(person));
         if let Some(last) = last {
-            // This also reaches a visit that is not waiting for it right now.
-            last.end.notify_one();
+            last.end.tell(Ending::EnteredElsewhere);
             self.tidy_up(current, &last.person.username, last.person.spot.tile);
-            let user_id = arrival.user_id;
             self.tell_relay(Command::Leave { user_id });
             // Those who stay connected would not hear of it otherwise.
             if last.has_camera || last.share.is_some() {
@@ -578,11 +667,24 @@ impl Visits {
                 });
             }
         }
+        // Only now, because the relay forgets it with every visit.
+        if muted_until.is_some() {
+            self.mute_voice(user_id, muted_until);
+        }
     }
 
     fn tell_relay(&self, command: Command) {
         // An error only means that the service is stopping.
         let _ = self.relay.send(command);
+    }
+
+    /// Tells the relay until when nobody hears someone, which can be over already.
+    fn mute_voice(&self, user_id: u64, until: Option<Timestamp>) {
+        // Nothing here depends on the clock on the wall, which can change.
+        let left = until.map(|until| until.duration_since(Timestamp::now()));
+        let left = left.and_then(|left| Duration::try_from(left).ok());
+        let until = left.map(|left| Instant::now() + left);
+        self.tell_relay(Command::Mute { user_id, until });
     }
 
     /// Works out again who is connected, and tells the relay and everyone for whom that has
@@ -668,6 +770,37 @@ impl Visits {
             self.announce(News::Person(place.person(Instant::now())));
         } else if let Some(waiting) = line.iter_mut().find(|other| other.user_id == user_id) {
             waiting.appearance = appearance;
+        }
+    }
+
+    /// Shows everyone that the pet of a user has no name any more, if they are in the lounge and it
+    /// is out. If they are in line, they will enter with it.
+    pub fn clear_pet_name(&self, user_id: u64, kind: PetKind) {
+        let mut current = self.current.lock().unwrap();
+        let Current { people, line, .. } = &mut *current;
+        let clear = |appearance: &mut Appearance| {
+            let pet = appearance.pet.as_mut().filter(|pet| pet.kind == kind);
+            pet.map(|pet| pet.name = None).is_some()
+        };
+        if let Some(place) = people.get_mut(&user_id) {
+            if clear(&mut place.person.appearance) {
+                self.announce(News::Person(place.person(Instant::now())));
+            }
+        } else if let Some(waiting) = line.iter_mut().find(|other| other.user_id == user_id) {
+            clear(&mut waiting.appearance);
+        }
+    }
+
+    /// Keeps everyone from hearing a user from now on until some time, or ends that (MOD-4). If
+    /// they are in line, they will enter with it.
+    pub fn set_mute(&self, user_id: u64, until: Option<Timestamp>) {
+        let mut current = self.current.lock().unwrap();
+        let Current { people, line, .. } = &mut *current;
+        if let Some(place) = people.get_mut(&user_id) {
+            place.muted_until.send_replace(until);
+            self.mute_voice(user_id, until);
+        } else if let Some(waiting) = line.iter_mut().find(|other| other.user_id == user_id) {
+            waiting.muted_until.send_replace(until);
         }
     }
 
@@ -833,6 +966,17 @@ impl Visits {
         self.current.lock().unwrap().people.contains_key(&user_id)
     }
 
+    /// Where a user is, if they have a visit.
+    pub fn find(&self, user_id: u64) -> Option<Whereabouts> {
+        let current = self.current.lock().unwrap();
+        if current.people.contains_key(&user_id) {
+            return Some(Whereabouts::InLounge);
+        }
+        let mut line = current.line.iter();
+        let is_waiting = line.any(|waiting| waiting.user_id == user_id);
+        is_waiting.then_some(Whereabouts::InLine)
+    }
+
     /// Shows everyone in the lounge what someone has written to them, but for those who have
     /// blocked the author.
     pub fn say(&self, author: u64, said: Said) {
@@ -921,9 +1065,10 @@ pub struct Visit<'a> {
     place_in_line: watch::Receiver<Option<usize>>,
     progress: watch::Receiver<Progress>,
     connected: watch::Receiver<Vec<Connection>>,
+    muted_until: watch::Receiver<Option<Timestamp>>,
     messages: broadcast::Sender<Handed>,
     marks: broadcast::Sender<Marked>,
-    end: Arc<Notify>,
+    end: Arc<End>,
 }
 
 impl Visit<'_> {
@@ -942,6 +1087,12 @@ impl Visit<'_> {
     /// nobody.
     pub fn connected(&self) -> watch::Receiver<Vec<Connection>> {
         self.connected.clone()
+    }
+
+    /// Until when nobody hears the user, and every change to that by an admin. It does not change
+    /// when that time has come.
+    pub fn muted_until(&self) -> watch::Receiver<Option<Timestamp>> {
+        self.muted_until.clone()
     }
 
     /// The nearby and direct messages for the user, from this moment on, and which direct ones
@@ -1326,30 +1477,17 @@ impl Visit<'_> {
         place.filter(|place| Arc::ptr_eq(&place.end, &self.end))
     }
 
-    /// Returns once the account has entered from another device.
-    pub async fn ended(&self) {
-        self.end.notified().await;
+    /// Returns once the visit is over for a reason that the device does not know about.
+    pub async fn ended(&self) -> Ending {
+        self.end.notify.notified().await;
+        *self.end.why.get().expect("there is a reason for each end")
     }
 }
 
 impl Drop for Visit<'_> {
     fn drop(&mut self) {
         let mut current = self.visits.current.lock().unwrap();
-        if self.place(&mut current.people).is_some()
-            && let Some(Place { person, .. }) = current.people.remove(&self.user_id)
-        {
-            let Person { username, spot, .. } = person;
-            self.visits.announce(News::Left {
-                username: username.clone(),
-            });
-            self.visits.tidy_up(&mut current, &username, spot.tile);
-            let user_id = self.user_id;
-            self.visits.tell_relay(Command::Leave { user_id });
-        }
-        let line = &mut current.line;
-        line.retain(|arrival| !Arc::ptr_eq(&arrival.end, &self.end));
-        self.visits.let_in(&mut current);
-        self.visits.reconnect(&mut current);
+        self.visits.leave(&mut current, self.user_id, &self.end);
     }
 }
 
@@ -1536,8 +1674,22 @@ mod tests {
         username: &str,
         blocks: &[u64],
     ) -> Visit<'a> {
-        let blocks = blocks.iter().copied().collect();
-        visits.enter(user_id, username.to_owned(), APPEARANCE, 0, false, blocks)
+        let newcomer = Newcomer {
+            blocks: blocks.iter().copied().collect(),
+            ..newcomer(username)
+        };
+        visits.enter(user_id, newcomer)
+    }
+
+    fn newcomer(username: &str) -> Newcomer {
+        Newcomer {
+            username: username.to_owned(),
+            appearance: APPEARANCE,
+            stored_exp: 0,
+            do_not_disturb: false,
+            blocks: HashSet::new(),
+            muted_until: None,
+        }
     }
 
     fn enter_with_exp<'a>(
@@ -1546,9 +1698,11 @@ mod tests {
         username: &str,
         stored_exp: u64,
     ) -> Visit<'a> {
-        let blocks = HashSet::new();
-        let username = username.to_owned();
-        visits.enter(user_id, username, APPEARANCE, stored_exp, false, blocks)
+        let newcomer = Newcomer {
+            stored_exp,
+            ..newcomer(username)
+        };
+        visits.enter(user_id, newcomer)
     }
 
     const UNHURT: Condition = Condition {
@@ -3766,12 +3920,126 @@ mod tests {
                 Command::Open { user_id, offer, .. } => format!("{user_id} opens {offer}"),
                 Command::Hear { user_id, voices } => format!("{user_id} hears {voices:?}"),
                 Command::Enlarge { user_id, sharer } => format!("{user_id} enlarges {sharer}"),
+                Command::Mute { user_id, until } => match until {
+                    Some(_) => format!("{user_id} is muted"),
+                    None => format!("{user_id} is not muted"),
+                },
                 Command::Leave { user_id } => format!("{user_id} leaves"),
             })
             .collect();
         // Those for different people can come in any order.
         told.sort();
         told
+    }
+
+    /// A lounge for two people, and what its relay is told.
+    fn small_lounge() -> (Visits, mpsc::UnboundedReceiver<Command>) {
+        let (relay, commands) = mpsc::unbounded_channel();
+        let visits = Visits {
+            relay,
+            ..visits_for(2)
+        };
+        (visits, commands)
+    }
+
+    #[test]
+    fn the_relay_learns_who_is_muted_again_with_each_visit() {
+        let (visits, mut commands) = small_lounge();
+        let in_an_hour = Timestamp::now() + Duration::from_secs(3600);
+        let muted = |username| Newcomer {
+            muted_until: Some(in_an_hour),
+            ..newcomer(username)
+        };
+        let first = visits.enter(1, muted("one"));
+        assert_eq!(told(&mut commands), ["1 is muted"]);
+        // It forgets everything about the last visit.
+        let again = visits.enter(1, muted("one"));
+        assert_eq!(told(&mut commands), ["1 is muted", "1 leaves"]);
+        assert_eq!(first.ended().now_or_never(), Some(Ending::EnteredElsewhere));
+
+        let mut until = again.muted_until();
+        assert_eq!(*until.borrow_and_update(), Some(in_an_hour));
+        visits.set_mute(1, None);
+        assert_eq!(told(&mut commands), ["1 is not muted"]);
+        assert!(until.has_changed().unwrap());
+        assert_eq!(*until.borrow_and_update(), None);
+
+        // Someone in line enters with it, and nobody has to know about those who are not here.
+        let _second = enter(&visits, 2, "two");
+        let waiting = enter(&visits, 3, "three");
+        told(&mut commands);
+        visits.set_mute(3, Some(in_an_hour));
+        visits.set_mute(4, Some(in_an_hour));
+        assert_eq!(told(&mut commands), [""; 0]);
+        drop(again);
+        let told = told(&mut commands);
+        assert!(told.contains(&"3 is muted".to_owned()), "{told:?}");
+        assert_eq!(*waiting.muted_until().borrow(), Some(in_an_hour));
+    }
+
+    #[test]
+    fn removing_someone_ends_their_visit_and_no_later_one() {
+        let (visits, mut commands) = small_lounge();
+        let _first = enter(&visits, 1, "one");
+        let second = enter(&visits, 2, "two");
+        let waiting = enter(&visits, 3, "three");
+        let last = enter(&visits, 4, "four");
+        assert_eq!(visits.find(2), Some(Whereabouts::InLounge));
+        assert_eq!(visits.find(4), Some(Whereabouts::InLine));
+        let ban = Ending::Banned(Ban { until: None });
+        assert!(visits.remove(4, ban));
+        assert_eq!(visits.find(4), None);
+        assert_eq!(last.ended().now_or_never(), Some(ban));
+        assert!(waiting.ended().now_or_never().is_none());
+
+        // The next one in line does not wait for the app of the one who is gone.
+        let (_, _, mut news) = visits.watch();
+        told(&mut commands);
+        assert!(visits.remove(2, Ending::Removed));
+        assert!(!visits.remove(2, Ending::Removed));
+        assert_eq!(second.ended().now_or_never(), Some(Ending::Removed));
+        let username = "two".to_owned();
+        assert_eq!(news.try_recv(), Ok(News::Left { username }));
+        assert!(told(&mut commands).contains(&"2 leaves".to_owned()));
+        assert_eq!(visits.find(3), Some(Whereabouts::InLounge));
+
+        // They come back before the last visit is cleaned up, which must not end this one.
+        let _again = enter(&visits, 2, "two");
+        drop(second);
+        assert_eq!(visits.find(2), Some(Whereabouts::InLine));
+        drop(waiting);
+        assert_eq!(visits.find(2), Some(Whereabouts::InLounge));
+    }
+
+    #[test]
+    fn only_the_pet_that_is_meant_loses_its_name() {
+        let (visits, _commands) = small_lounge();
+        let with_pet = |username| {
+            let mut newcomer = newcomer(username);
+            newcomer.appearance.pet = Some(NamedPet {
+                kind: PetKind::Cat,
+                name: Some("Miso".to_owned()),
+            });
+            newcomer
+        };
+        let _first = visits.enter(1, with_pet("one"));
+        let second = visits.enter(2, with_pet("two"));
+        let _waiting = visits.enter(3, with_pet("three"));
+        let (_, _, mut news) = visits.watch();
+        visits.clear_pet_name(1, PetKind::Dog);
+        assert!(news.try_recv().is_err());
+        let name = |news| match news {
+            Ok(News::Person(person)) => person.appearance.pet.unwrap().name,
+            other => panic!("unexpected news: {other:?}"),
+        };
+        visits.clear_pet_name(1, PetKind::Cat);
+        assert_eq!(name(news.try_recv()), None);
+        // Someone in line enters without it.
+        visits.clear_pet_name(3, PetKind::Cat);
+        assert!(news.try_recv().is_err());
+        drop(second);
+        assert!(matches!(news.try_recv(), Ok(News::Left { .. })));
+        assert_eq!(name(news.try_recv()), None);
     }
 
     #[test]
