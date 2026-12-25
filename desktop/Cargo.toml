@@ -3,10 +3,13 @@
 # To try it on Windows, start the service on this computer, and then run `cargo tauri dev` here.
 #
 # On macOS, users only stay signed in if the address starts with https, so put a proxy in front
-# of the service. Permissions would go to the terminal with `cargo tauri dev`, so make an app:
+# of the service. Permissions would go to the terminal with `cargo tauri dev`, so make an app.
+# Without the last line, it opens the real lounge:
 #
 #     cargo tauri build --debug --bundles app \
 #         --config '{"build":{"frontendDist":"https://YOUR-ADDRESS"}}'
+#
+# OPERATING.md has the steps to release a new version.
 [package]
 name = "twominal-lounge-desktop"
 version = "0.1.0"
@@ -18,12 +21,15 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 notify-rust = "4.19"
 serde = { version = "1", features = ["derive"] }
+# Only because `tauri::generate_context!` needs it for the settings of a plugin
+serde_json = "1"
 # Only for its table of keys. Tauri uses it already.
 tao = { version = "0.38", default-features = false, features = ["rwh_06", "serde"] }
 # A window can only be transparent on macOS with this feature.
 tauri = { version = "2", features = ["macos-private-api"] }
 # Only for its function that opens a link
 tauri-plugin-opener = "2"
+tauri-plugin-updater = "2"
 
 # Tauri uses all of these already.
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -114,4 +120,6 @@ windows = { version = "0.62", features = [
 [profile.release]
 codegen-units = 1
 lto = true
-strip = true
+# Rust 1.96 leaves files behind that macOS 27 refuses to load. That includes parts of the compiler
+# that are built on the way, so the build would fail there.
+strip = false

@@ -1,0 +1,123 @@
+# Builds the desktop app for macOS and Windows, and puts it into the draft of a release. Nobody
+# gets it before someone publishes the draft. OPERATING.md has the steps.
+
+name: Desktop app
+
+on:
+  push:
+    tags: ['desktop-v*']
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Before the builds, because both would make a draft of their own if they finish together.
+  draft:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check the version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' desktop/Cargo.toml)
+          if [ "$GITHUB_REF_NAME" != "desktop-v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but desktop/Cargo.toml has version $version"
+            exit 1
+          fi
+      - name: Make the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # It is there already if this runs again.
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 && exit
+          scripts=https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/desktop
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "Twominal Lounge ${GITHUB_REF_NAME#desktop-v} for macOS and Windows" \
+            --notes-file - <<END
+          Whoever has the app gets this version at the next launch. To install it, copy one line.
+
+          **macOS 26 or later**, in the Terminal:
+
+          \`\`\`sh
+          curl -fsSL $scripts/install.sh | sh
+          \`\`\`
+
+          **Windows 10 (version 2004) or later**, in PowerShell:
+
+          \`\`\`powershell
+          irm $scripts/install.ps1 | iex
+          \`\`\`
+
+          The systems may refuse to open the files below if a browser has downloaded them.
+          END
+
+  build:
+    needs: draft
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # For Apple silicon and Intel, which macOS 26 still runs on
+          - system: macos-26
+            target: universal-apple-darwin
+          - system: windows-2025
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.system }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The same version as in the Dockerfile
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.96 --profile minimal --no-self-update
+          rustup default 1.96
+          if [ "$RUNNER_OS" = macOS ]; then
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          fi
+
+      - name: Test
+        working-directory: desktop
+        run: cargo test --locked
+
+      # Nobody has to trust this certificate. But macOS sees that each version comes from whoever
+      # made the last one, and so the user does not have to allow the microphone again.
+      - name: Prepare the certificate
+        if: runner.os == 'macOS'
+        env:
+          CERTIFICATE: ${{ secrets.DESKTOP_CERTIFICATE }}
+          KEY_PASSWORD: ${{ secrets.DESKTOP_KEY_PASSWORD }}
+        run: |
+          keychain=$RUNNER_TEMP/desktop.keychain-db
+          password=$(openssl rand -hex 32)
+          base64 --decode <<<"$CERTIFICATE" >"$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$password" "$keychain"
+          # Without this, it locks itself after a few minutes.
+          security set-keychain-settings "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$KEY_PASSWORD" \
+            -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" \
+            "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          rm "$RUNNER_TEMP/certificate.p12"
+          echo "APPLE_SIGNING_IDENTITY=Twominal Lounge" >>"$GITHUB_ENV"
+
+      # By its commit, because it gets the key that every installed app trusts
+      - uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.DESKTOP_UPDATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.DESKTOP_KEY_PASSWORD }}
+        with:
+          projectPath: desktop
+          # Older ones, such as 2.11, do not sign the version, and then apps refuse the update because
+          # of requireSignedVersion.
+          tauriScript: npx --yes @tauri-apps/cli@2.13.1
+          args: --target ${{ matrix.target }} --config tauri.release.json
+          tagName: ${{ github.ref_name }}
+          releaseDraft: true
+          # The install scripts go by these names, so there is no version in them. Without [arch],
+          # running this again would leave the old file in latest.json.
+          releaseAssetNamePattern: twominal-lounge-[platform]-[arch][setup][ext]

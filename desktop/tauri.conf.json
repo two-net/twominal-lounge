@@ -4,7 +4,7 @@
   "identifier": "com.twominal.lounge",
   "build": {
     "devUrl": "http://localhost:8080",
-    "frontendDist": "http://localhost:8080"
+    "frontendDist": "https://lounge.twominal.net"
   },
   "app": {
     "macOSPrivateApi": true,
@@ -22,10 +22,20 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["app", "nsis"],
     "icon": ["icons/icon.png", "icons/icon.icns", "icons/icon.ico"],
     "macOS": {
-      "minimumSystemVersion": "26.0"
+      "minimumSystemVersion": "26.0",
+      "entitlements": "Entitlements.plist"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/two-net/twominal-lounge/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDc4QkZDMzlDOTJCQUMxMjQKUldRa3dicVNuTU8vZUgxQXhHbWlSb2R3YzFZM0NxTndBQUs2dDExaDRNQmZLUzIrL0FQdUVLRHEK",
+      "requireSignedVersion": true
     }
   }
 }

@@ -94,6 +94,62 @@ If your server is from before the lounge had voice, add `voice.address` to `conf
 
 The service applies new migrations by itself. An older version does not start with a database that a newer one has changed, so going back also means restoring that backup.
 
+## Release the desktop app
+
+The desktop app shows the web app from `https://lounge.twominal.net`, so changes to the interface reach it with an update of the server. A release is only needed for changes in the `desktop` folder.
+
+1. Raise `version` in `desktop/Cargo.toml`, run `cargo check` in that folder, which copies it to `Cargo.lock`, and commit both.
+
+2. Push a tag with the same version:
+
+   ```sh
+   git tag desktop-v0.2.0
+   git push origin main desktop-v0.2.0
+   ```
+
+   GitHub builds the app for macOS and Windows, which takes a while, and puts it into a draft on the [releases page](https://github.com/two-net/twominal-lounge/releases). If one of the two fails, run it again from the Actions page.
+
+3. Try the draft on a Mac and on Windows. In the Terminal on a Mac:
+
+   ```sh
+   gh release download desktop-v0.2.0 --repo two-net/twominal-lounge --pattern '*.app.tar.gz'
+   tar -xzf twominal-lounge-darwin-universal.app.tar.gz
+   open 'Twominal Lounge.app'
+   ```
+
+   In PowerShell on Windows:
+
+   ```powershell
+   gh release download desktop-v0.2.0 --repo two-net/twominal-lounge --pattern '*.exe'
+   ./twominal-lounge-windows-x64-setup.exe
+   ```
+
+4. Publish the draft, and leave **Set as the latest release** on. From then on, everyone gets this version at the next launch. There is no way back to an older version, so a mistake needs a release with a higher one.
+
+People install the app with one line, which the text of each release has too. On macOS 26 or later:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/two-net/twominal-lounge/main/desktop/install.sh | sh
+```
+
+On Windows 10 (version 2004) or later, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/two-net/twominal-lounge/main/desktop/install.ps1 | iex
+```
+
+The app is not signed by a developer that Apple or Microsoft knows. This is why there are scripts: the systems warn about such an app if a browser has downloaded it, or refuse to open it. Windows 11 refuses in any case while Smart App Control is on.
+
+### The keys of the desktop app
+
+| File | What it is for | Secret on GitHub |
+|---|---|---|
+| `twominal-lounge.key` | Signs the updates | `DESKTOP_UPDATE_KEY` |
+| `twominal-lounge.p12` | Signs the app on macOS, so that updates keep the permissions for the microphone, the camera and the push-to-talk key | `DESKTOP_CERTIFICATE`, in Base64 |
+| `twominal-lounge.password` | Opens both | `DESKTOP_KEY_PASSWORD` |
+
+They were made in `~/.tauri` on the computer of whoever set this up. **Keep a copy in a safe place, because nobody can read them back from GitHub.** Installed apps only accept updates that are signed with the first one. Without it, everyone has to install the app again by hand. Whoever has it and can publish releases can run anything on the computers of all users.
+
 ## Read the log
 
 The system's journal keeps the log, also after an update has replaced a container:

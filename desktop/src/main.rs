@@ -11,6 +11,7 @@ mod link;
 mod notification;
 mod overlay;
 mod theme;
+mod update;
 
 use tauri::webview::{PageLoadEvent, PermissionKind, PermissionResponse};
 use tauri::{AppHandle, Manager, WindowEvent};
@@ -20,6 +21,7 @@ const MAIN: &str = "main";
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(key::Watcher::default())
         .manage(overlay::Overlay::default())
         .invoke_handler(tauri::generate_handler![
@@ -77,13 +79,32 @@ fn main() {
             // Before the window, because this is asked for as soon as its page loads.
             #[cfg(target_os = "macos")]
             app.manage(capture::Capture::default());
-            theme::open_main(app.handle())?;
-            #[cfg(target_os = "macos")]
-            capture::set_up(app.handle())?;
+            tauri::async_runtime::spawn(launch(app.handle().clone()));
             Ok(())
         })
         .run(tauri::generate_context!())
         .expect("the desktop app cannot start");
+}
+
+/// Opens the lounge, once the app is the latest version.
+async fn launch(app: AppHandle) {
+    // While working on the app, it must not be replaced. If this fails, the version that is here
+    // still works.
+    if !cfg!(debug_assertions) {
+        let _ = update::install(&app).await;
+    }
+    if let Err(error) = open(&app) {
+        // Without a window, nobody would know that the app is running.
+        eprintln!("the desktop app cannot start: {error}");
+        app.exit(1);
+    }
+}
+
+fn open(app: &AppHandle) -> tauri::Result<()> {
+    theme::open_main(app)?;
+    #[cfg(target_os = "macos")]
+    capture::set_up(app)?;
+    Ok(())
 }
 
 /// Tells the page whether the window is minimized, so that it stops drawing the map (ANI-7). On
